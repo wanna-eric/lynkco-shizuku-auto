@@ -23,6 +23,15 @@
   ],
   "popup_dismiss_rules": [
     {
+      "name": "privacy_policy_agree",
+      "category": "privacy",
+      "enabled": true,
+      "allowed_packages": ["com.lynkco.customer"],
+      "resource_id": "com.lynkco.customer:id/agree_text",
+      "clickable_only": true,
+      "wait_after_sec": 2.0
+    },
+    {
       "name": "splash_skip_countdown",
       "category": "splash",
       "enabled": true,

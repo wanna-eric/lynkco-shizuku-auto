@@ -686,6 +686,20 @@ class TestPopupInterceptor(unittest.TestCase):
             self.assertTrue(Path(events[0]["screenshot"]).is_file())
             raw.click.assert_called_once_with(450, 1650)
 
+            # 3) 冷启动隐私政策更新须知弹窗命中 com.lynkco.customer:id/agree_text 自动同意
+            privacy_xml = (
+                "<?xml version='1.0' encoding='UTF-8'?>"
+                '<hierarchy><node package="com.lynkco.customer" bounds="[0,0][1344,2992]">'
+                '<node resource-id="com.lynkco.customer:id/title_text" text="隐私政策更新须知" bounds="[452,938][892,1012]" clickable="false" />'
+                '<node resource-id="com.lynkco.customer:id/disagree_text" text="不同意" bounds="[176,2141][671,2293]" clickable="true" />'
+                '<node resource-id="com.lynkco.customer:id/agree_text" text="同意" bounds="[673,2141][1168,2293]" clickable="true" />'
+                "</node></hierarchy>"
+            )
+            events_priv = interceptor.intercept(run_dir, stage="privacy", xml_text=privacy_xml)
+            self.assertEqual(len(events_priv), 1)
+            self.assertEqual(events_priv[0]["rule"], "privacy_policy_agree")
+            self.assertEqual(raw.click.call_args.args, (920, 2217))
+
     def test_timeout_dismisses_late_popup_and_retries_without_press_back(self) -> None:
         clean_xml = (
             "<?xml version='1.0' encoding='UTF-8'?>"
