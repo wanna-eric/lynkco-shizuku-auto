@@ -25,7 +25,7 @@ from loguru import logger
 from PIL import Image
 
 from src.lynkco import common
-from src.ui_auto import config, daily_state, device, dump_ui, runner, selectors, unlock, workflow
+from src.ui_auto import config, daily_state, device, dump_ui, mdns_adb, runner, selectors, unlock, workflow
 
 SAMPLE_XML = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
 <hierarchy rotation="0">
@@ -1241,6 +1241,51 @@ class TestLoopbackAndTermuxCompat(unittest.TestCase):
                         mock.MagicMock(), [], tmp_path / "preview.png"
                     )
                 self.assertIn("Pillow", str(ctx.exception))
+
+    def test_mdns_adb_parses_compressed_srv_packet_and_discovers_ports(self) -> None:
+        import struct
+
+        # 构造含 DNS 名称压缩指针的真实风格 mDNS 响应包：
+        # PTR: _adb-tls-connect._tcp.local -> adb-46111FDAS001FR-3JjKSq._adb-tls-connect._tcp.local
+        # SRV: adb-46111FDAS001FR-3JjKSq._adb-tls-connect._tcp.local -> port 41961
+        svc_name = mdns_adb.encode_dns_name("_adb-tls-connect._tcp.local")
+        inst_prefix = b"\x19adb-46111FDAS001FR-3JjKSq"
+        header = struct.pack("!HHHHHH", 0, 0x8400, 0, 2, 0, 0)
+        # RR1 (PTR) at offset 12 -> service name starts at offset 12
+        ptr_rdata = inst_prefix + struct.pack("!H", 0xC000 | 12)
+        rr1 = svc_name + struct.pack("!HHIH", mdns_adb.DNS_TYPE_PTR, 1, 120, len(ptr_rdata)) + ptr_rdata
+        inst_offset = 12 + len(svc_name) + 10
+        # RR2 (SRV) referencing inst_offset via pointer
+        target_name = mdns_adb.encode_dns_name("Android_A7D0XNBS.local")
+        srv_rdata = struct.pack("!HHH", 0, 0, 41961) + target_name
+        rr2 = struct.pack("!H", 0xC000 | inst_offset) + struct.pack(
+            "!HHIH", mdns_adb.DNS_TYPE_SRV, 1, 120, len(srv_rdata)
+        ) + srv_rdata
+        pkt = header + rr1 + rr2
+
+        hits = mdns_adb.parse_adb_srv_ports(pkt)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0][1], 41961)
+        self.assertIn("46111FDAS001FR", hits[0][0])
+
+        # 畸形/循环指针报文不崩溃、返回空
+        bad_ptr_pkt = struct.pack("!HHHHHH", 0, 0x8400, 0, 1, 0, 0) + b"\xc0\x0c" + b"\x00" * 12
+        self.assertEqual(mdns_adb.parse_adb_srv_ports(bad_ptr_pkt), [])
+
+        # discover_adb_tls_ports 走 Mock socket 返回去重排序端口
+        import socket as _sock
+
+        fake_sock = mock.MagicMock()
+        fake_sock.recvfrom.side_effect = [
+            (pkt, ("192.168.50.254", 5353)),
+            _sock.timeout(),
+        ]
+        ports = mdns_adb.discover_adb_tls_ports(
+            timeout=1.0, attempts=1, socket_factory=lambda *a, **kw: fake_sock
+        )
+        self.assertEqual(ports, [41961])
+        fake_sock.sendto.assert_called_once()
+        fake_sock.close.assert_called_once()
 
 
 if __name__ == "__main__":

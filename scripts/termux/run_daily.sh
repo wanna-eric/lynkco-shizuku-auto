@@ -114,8 +114,11 @@ if [ -z "$(find_online_loopback)" ] && [ -f "${LAST_PORT_FILE}" ]; then
 fi
 
 if [ -z "$(find_online_loopback)" ]; then
-  # 尝试 2c: 通过 adb mdns services 自动发现无线调试当前端口（_adb-tls-connect._tcp）
-  MDNS_PORTS="$(adb mdns services 2>/dev/null | awk '/_adb-tls-connect\._tcp/{for(i=1;i<=NF;i++) if($i ~ /:[0-9]+$/){sub(/^.*:/,"",$i); print $i}}' | sort -u)"
+  # 尝试 2c: 通过纯 Python mDNS 自动发现无线调试当前随机端口（解决 Termux adb 不支持 mdns 的限制）
+  MDNS_PORTS="$("${PYTHON_BIN}" -m src.ui_auto.mdns_adb --timeout 2.5 2>/dev/null || true)"
+  if [ -z "${MDNS_PORTS}" ]; then
+    MDNS_PORTS="$(adb mdns services 2>/dev/null | awk '/_adb-tls-connect\._tcp/{for(i=1;i<=NF;i++) if($i ~ /:[0-9]+$/){sub(/^.*:/,"",$i); print $i}}' | sort -u)"
+  fi
   for port in ${MDNS_PORTS}; do
     if try_connect_port "${port}"; then
       break

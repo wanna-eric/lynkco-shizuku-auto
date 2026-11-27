@@ -63,9 +63,28 @@ else
   echo "[WARN] 注意：uiautomator2 底层导入依赖 PIL，若实跑提示缺少 PIL，请切源后执行 pkg install python-pillow。"
 fi
 
-echo "=== [5/6] 初始化目录、权限与 .env ==="
+echo "=== [5/6] 初始化目录、权限、自启钩子与 .env ==="
 mkdir -p "${PROJECT_DIR}/workspace/logs" "${PROJECT_DIR}/workspace/ui_runs" "${PROJECT_DIR}/workspace/ui_dumps"
 chmod +x "${PROJECT_DIR}/scripts/termux/bootstrap.sh" "${PROJECT_DIR}/scripts/termux/run_daily.sh"
+
+# 幂等写入 ~/.bashrc：每次打开 Termux 自动确保 crond 存活
+BASHRC_FILE="${HOME}/.bashrc"
+touch "${BASHRC_FILE}"
+if ! grep -q '# lky-auto-crond' "${BASHRC_FILE}" 2>/dev/null; then
+  printf '\n# lky-auto-crond\npgrep -x crond >/dev/null 2>&1 || crond >/dev/null 2>&1\n' >> "${BASHRC_FILE}"
+  echo "[INFO] 已向 ~/.bashrc 添加 crond 自动拉起钩子。"
+fi
+
+# 预置 ~/.termux/boot/start-lky.sh（若后续安装 Termux:Boot 插件，开机解锁后即自动拉起 crond）
+BOOT_DIR="${HOME}/.termux/boot"
+mkdir -p "${BOOT_DIR}"
+cat > "${BOOT_DIR}/start-lky.sh" <<'EOF'
+#!/data/data/com.termux/files/usr/bin/bash
+export PATH="${PREFIX:-/data/data/com.termux/files/usr}/bin:${PATH}"
+command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock >/dev/null 2>&1 || true
+pgrep -x crond >/dev/null 2>&1 || crond >/dev/null 2>&1
+EOF
+chmod +x "${BOOT_DIR}/start-lky.sh"
 
 ENV_FILE="${PROJECT_DIR}/.env"
 if [ ! -f "${ENV_FILE}" ]; then
