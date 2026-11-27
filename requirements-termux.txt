@@ -1,0 +1,16 @@
+# Termux (Android arm64) 精简运行依赖清单
+# 说明：
+# 1. 已剔除 Windows 专用包（win32_setctime / colorama）。
+# 2. lxml 与 Pillow 在 scripts/termux/bootstrap.sh 中优先通过 Termux 官方预编译包
+#    `pkg install python-lxml python-pillow` 安装，并配合 `python -m venv --system-site-packages`
+#    复用系统预编译模块，避免手机端 pip 编译 C 扩展卡壳。
+# 3. `src/ui_auto/` 常规运行链路无顶层 PIL 导入，仅 `--dry-run` 红框预览需要 Pillow。
+requests>=2.31.0,<3.0.0
+python-dotenv>=1.0.0,<2.0.0
+loguru>=0.7.0,<1.0.0
+adbutils>=2.11.0,<3.0.0
+uiautomator2>=3.5.0,<4.0.0
+retry2>=0.9.5,<0.10.0
+packaging>=24.0
+deprecation>=2.1.0,<3.0.0
+click>=8.1.0

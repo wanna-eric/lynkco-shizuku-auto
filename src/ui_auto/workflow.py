@@ -1,0 +1,755 @@
+# -*- coding: utf-8 -*-
+"""
+UI 控件树自动化容错状态机、通用弹窗免疫拦截器与 Dry-run 预演引擎：
+- 状态流转：INIT -> UNLOCK_CHECK -> LAUNCH_APP -> CLEAR_POPUPS -> DAILY_SIGN
+            -> POST_SHARE -> ARCHIVE_AND_NOTIFY -> SLEEP_LOCK；
+- 通用弹窗拦截器（PopupInterceptor）：步骤前预清理 + 查找超时先清障再重试 + 白名单防误关
+  + 命中截屏记录 + 未识别阻塞弹窗自动 dump XML/截图至 `workspace/ui_dumps/`；
+- 自动解锁护栏：接入 `unlock.py`（pin 单次硬限失败立即告警中止 / swipe / abort + 跑完自动息屏）；
+- 结果通知直接复用 `src.lynkco.notify.send_notifications`。
+"""
+from __future__ import annotations
+
+from datetime import datetime
+import json
+from pathlib import Path
+import time
+from typing import Any
+
+from loguru import logger
+
+from src.lynkco.common import env_value
+from src.lynkco.notify import send_notifications
+
+from .config import UIAutoConfig, UIAutoConfigError
+from .daily_state import record_daily_done, should_record_daily_done
+from .device import DeviceController, DeviceLockedError
+from .dump_ui import dump_current_ui
+from .selectors import (
+    MatchedNode,
+    PopupRule,
+    SelectorRule,
+    collect_all_rules,
+    extract_foreground_package,
+    match_rule_in_xml,
+    match_rules_in_xml,
+    parse_popup_rules,
+    parse_rule_list,
+    render_dry_run_preview,
+)
+from .unlock import (
+    DeviceUnlockFailedError,
+    UnlockOutcome,
+    lock_screen_if_needed,
+    unlock_device_if_needed,
+)
+
+
+def build_ui_markdown_report(result: dict[str, Any]) -> str:
+    """将 UI 自动化运行结果组装为简洁通知正文（适配 Bark GET URL 与多渠道 Markdown）。"""
+    status = result.get("status", "unknown")
+    serial = result.get("serial", "")
+    lines = [
+        f"状态：{status}",
+        f"设备：{serial}",
+    ]
+
+    unlock_info = result.get("unlock") or {}
+    if unlock_info.get("detail"):
+        lines.append(f"解锁：{unlock_info['detail']}")
+
+    sign_info = result.get("sign") or {}
+    if sign_info:
+        lines.append(f"签到：{sign_info.get('status', 'unknown')}（{sign_info.get('detail', '')}）")
+
+    share_info = result.get("share") or {}
+    if share_info:
+        lines.append(f"分享：{share_info.get('status', 'unknown')}（{share_info.get('detail', '')}）")
+
+    if result.get("popups_dismissed"):
+        lines.append(f"清障弹窗：{result['popups_dismissed']} 次")
+
+    if result.get("error"):
+        lines.append(f"异常：{result['error']}")
+
+    return "\n".join(lines)
+
+
+def run_dry_run(
+    device: DeviceController,
+    rules_doc: dict[str, Any],
+    *,
+    runs_dir: Path,
+) -> dict[str, Any]:
+    """
+    严格零点击 Dry-run：读取当前屏幕 XML 与截屏，对所有已配置规则执行只读匹配，
+    将红框高亮预览图与命中详情输出到 `workspace/ui_runs/dry_run_<ts>/`。
+    """
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    out_dir = runs_dir / f"dry_run_{ts}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    snapshot = device.get_device_snapshot()
+    xml_text = device.dump_hierarchy(compressed=False)
+    image = device.screenshot()
+
+    all_rules = collect_all_rules(rules_doc)
+    matched = match_rules_in_xml(xml_text, all_rules)
+
+    xml_path = out_dir / "hierarchy.xml"
+    preview_path = out_dir / "preview.png"
+    matched_path = out_dir / "matched_nodes.json"
+
+    xml_path.write_text(xml_text, encoding="utf-8")
+    render_dry_run_preview(image, matched, preview_path)
+
+    report = {
+        "mode": "dry_run",
+        "clicks_performed": 0,
+        "snapshot": snapshot,
+        "configured_rule_count": len(all_rules),
+        "matched_count": len(matched),
+        "matched_nodes": [m.to_dict() for m in matched],
+        "files": {
+            "hierarchy": str(xml_path),
+            "preview": str(preview_path),
+            "matched_nodes": str(matched_path),
+        },
+    }
+    matched_path.write_text(
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    logger.info(
+        "Dry-run 预演完成（零点击）：configured_rules={} matched={} preview={}",
+        len(all_rules),
+        len(matched),
+        preview_path,
+    )
+    for node in matched:
+        logger.info(
+            "  [MATCH] rule={} by={} bounds={} text={!r} desc={!r}",
+            node.rule_name,
+            node.matched_by,
+            list(node.bounds),
+            node.text,
+            node.content_desc,
+        )
+    return report
+
+
+class PopupInterceptor:
+    """
+    通用弹窗免疫拦截器：
+    - 白名单保护：全局 `popup_exclude_markers` 与单条规则 `allowed_packages`/`exclude_if_present`
+      防止误关微信分享弹窗或签到确认页；
+    - 每次命中清理记录结构化日志并截屏存档；
+    - 遇到未识别的阻塞弹窗时自动 dump 完整 XML 与截屏至 `workspace/ui_dumps/`。
+    """
+
+    def __init__(
+        self,
+        device: DeviceController,
+        config: UIAutoConfig,
+        rules_doc: dict[str, Any],
+        *,
+        sleep_fn: Any = time.sleep,
+    ) -> None:
+        self.device = device
+        self.config = config
+        self.popup_rules: list[PopupRule] = parse_popup_rules(rules_doc)
+        self.global_excludes: list[SelectorRule] = [
+            r
+            for r in parse_rule_list(rules_doc.get("popup_exclude_markers"), prefix="global_excl")
+            if not r.is_empty()
+        ]
+        self.sleep = sleep_fn
+        self.total_dismissed = 0
+        self.events: list[dict[str, Any]] = []
+
+    def _find_matching_popup(self, xml_text: str) -> tuple[PopupRule, MatchedNode] | None:
+        if not self.popup_rules:
+            return None
+
+        # 全局白名单排除：命中核心业务特征（如分享弹窗、签到页）时绝不触发弹窗清理
+        if self.global_excludes and match_rules_in_xml(xml_text, self.global_excludes):
+            return None
+
+        fg_pkg = extract_foreground_package(xml_text)
+        for popup_rule in self.popup_rules:
+            if popup_rule.allowed_packages and fg_pkg not in popup_rule.allowed_packages:
+                continue
+            if popup_rule.exclude_if_present and match_rules_in_xml(
+                xml_text, popup_rule.exclude_if_present
+            ):
+                continue
+            hit = match_rule_in_xml(xml_text, popup_rule.selector)
+            if hit is not None:
+                return popup_rule, hit
+        return None
+
+    def intercept(
+        self,
+        run_dir: Path,
+        *,
+        stage: str,
+        xml_text: str | None = None,
+        max_rounds: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """执行弹窗检测与清理，返回本次清理事件列表。"""
+        if not self.popup_rules:
+            return []
+
+        remaining_budget = max(0, self.config.max_popup_dismiss - self.total_dismissed)
+        limit = remaining_budget if max_rounds is None else min(remaining_budget, max_rounds)
+        if limit <= 0:
+            return []
+
+        cleared: list[dict[str, Any]] = []
+        current_xml = xml_text
+        for _ in range(limit):
+            if current_xml is None:
+                current_xml = self.device.dump_hierarchy(compressed=False)
+            found = self._find_matching_popup(current_xml)
+            if found is None:
+                break
+
+            popup_rule, hit = found
+            self.total_dismissed += 1
+            shot_path = run_dir / f"popup_{self.total_dismissed:02d}_{popup_rule.selector.name}.png"
+            saved_shot = str(shot_path) if self.device.save_screenshot(shot_path) else ""
+
+            logger.info(
+                "弹窗拦截命中: stage={} category={} rule={} matched_by={} center={} screenshot={}",
+                stage,
+                popup_rule.category,
+                popup_rule.selector.name,
+                hit.matched_by,
+                list(hit.center),
+                saved_shot or "(none)",
+            )
+            self.device.tap_node(hit)
+            wait_sec = popup_rule.selector.wait_after_sec or 0.8
+            if wait_sec > 0:
+                self.sleep(wait_sec)
+
+            event = {
+                "seq": self.total_dismissed,
+                "stage": stage,
+                "category": popup_rule.category,
+                "rule": popup_rule.selector.name,
+                "node": hit.to_dict(),
+                "screenshot": saved_shot,
+            }
+            cleared.append(event)
+            self.events.append(event)
+            current_xml = None  # 下一轮重新抓取 XML 确认是否还有叠加弹窗
+
+        return cleared
+
+    def dump_unknown_blocker(self, *, stage: str, step_name: str) -> dict[str, Any]:
+        """遇到未识别的阻塞弹窗时自动 dump 完整 XML 与截屏至 workspace/ui_dumps/。"""
+        try:
+            res = dump_current_ui(
+                self.device,
+                tag=f"unknown_blocker_{stage}_{step_name}",
+                dumps_dir=self.config.dumps_dir,
+            )
+            logger.warning(
+                "检测到未识别阻塞页面/弹窗，已自动导出 XML 与截屏，可直接参考追加 rules.json: {}",
+                res["out_dir"],
+            )
+            return res
+        except Exception as exc:
+            logger.warning("自动 dump 未知阻塞弹窗失败: {}", exc)
+            return {}
+
+
+class UIWorkflowRunner:
+    """领克 App 安卓控件树容错任务状态机。"""
+
+    def __init__(
+        self,
+        device: DeviceController,
+        config: UIAutoConfig,
+        rules_doc: dict[str, Any],
+        *,
+        poll_interval: float = 0.8,
+        sleep_fn: Any = time.sleep,
+        notify_fn: Any = send_notifications,
+    ) -> None:
+        self.device = device
+        self.config = config
+        self.rules_doc = rules_doc
+        self.poll_interval = poll_interval
+        self.sleep = sleep_fn
+        self.notify_fn = notify_fn
+        self.popup_interceptor = PopupInterceptor(
+            device, config, rules_doc, sleep_fn=sleep_fn
+        )
+        self._active_run_dir: Path | None = None
+
+    def _archive_failure(self, run_dir: Path, stage: str) -> None:
+        try:
+            xml_text = self.device.dump_hierarchy(compressed=False)
+            (run_dir / f"error_{stage}_hierarchy.xml").write_text(xml_text, encoding="utf-8")
+        except Exception as exc:
+            logger.debug("归档失败 XML 时出错: {}", exc)
+        try:
+            self.device.save_screenshot(run_dir / f"error_{stage}_screen.png")
+        except Exception as exc:
+            logger.debug("归档失败截屏时出错: {}", exc)
+
+    def _wait_for_any_rule(
+        self, rules: list[SelectorRule], timeout: float
+    ) -> tuple[SelectorRule | None, MatchedNode | None]:
+        active = [r for r in rules if not r.is_empty()]
+        if not active:
+            return None, None
+
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            xml_text = self.device.dump_hierarchy(compressed=False)
+            for rule in active:
+                hits = match_rules_in_xml(xml_text, [rule])
+                if hits:
+                    return rule, hits[0]
+            if time.monotonic() >= deadline:
+                return None, None
+            if self.poll_interval > 0:
+                self.sleep(self.poll_interval)
+
+    def _dismiss_popups(self, stage: str = "general", xml_text: str | None = None) -> int:
+        run_dir = self._active_run_dir or self.config.runs_dir
+        events = self.popup_interceptor.intercept(run_dir, stage=stage, xml_text=xml_text)
+        return len(events)
+
+    def _wait_for_package(self, expected_package: str, timeout: float) -> bool:
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            xml_text = self.device.dump_hierarchy(compressed=False)
+            cur_pkg = extract_foreground_package(xml_text) or str(
+                self.device.app_current().get("package") or ""
+            )
+            if cur_pkg == expected_package:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            if self.poll_interval > 0:
+                self.sleep(self.poll_interval)
+
+    def _read_mine_metrics(self) -> dict[str, str]:
+        """在「我的」页面只读提取 Co 积分与能量体数值（未匹配时返回空 dict）。"""
+        xml_text = self.device.dump_hierarchy(compressed=False)
+        metrics: dict[str, str] = {}
+        points_hit = match_rule_in_xml(
+            xml_text, SelectorRule(name="points", resource_id="com.lynkco.customer:id/points_score")
+        )
+        energy_hit = match_rule_in_xml(
+            xml_text,
+            SelectorRule(name="energy", resource_id="com.lynkco.customer:id/energy_body_value"),
+        )
+        if points_hit and points_hit.text:
+            metrics["co_points"] = points_hit.text
+        if energy_hit and energy_hit.text:
+            metrics["energy"] = energy_hit.text
+        return metrics
+
+    def _execute_step_sequence(self, step_key: str) -> list[dict[str, Any]]:
+        steps_map = self.rules_doc.get("steps") or {}
+        rules = [
+            r for r in parse_rule_list(steps_map.get(step_key), prefix=step_key) if not r.is_empty()
+        ]
+        if not rules:
+            raise UIAutoConfigError(
+                f"步骤 '{step_key}' 尚未配置真实控件规则，请先用 dump_ui.py 采集并更新 rules.json。"
+            )
+
+        executed: list[dict[str, Any]] = []
+        for rule in rules:
+            # 纯无障碍不可见页面（如微信半屏确认弹窗/聊天页）的受控比例兜底快路径
+            if not rule.has_xml_criteria() and rule.has_fallback():
+                if rule.required_package:
+                    if not self._wait_for_package(rule.required_package, self.config.step_timeout):
+                        raise RuntimeError(
+                            f"步骤 '{step_key}' 规则 '{rule.name}' 等待前台应用 "
+                            f"'{rule.required_package}' 超时，已拒绝执行比例坐标兜底。"
+                        )
+                if rule.wait_before_sec > 0:
+                    self.sleep(rule.wait_before_sec)
+                if rule.fallback_action == "ratio_tap" and rule.fallback_ratio is not None:
+                    rx, ry = rule.fallback_ratio
+                    self.device.tap_ratio(
+                        rx, ry, reason=f"step={step_key},rule={rule.name},pkg={rule.required_package}"
+                    )
+                    executed.append(
+                        {
+                            "rule": rule.name,
+                            "action": "ratio_tap",
+                            "required_package": rule.required_package,
+                            "ratio": [rx, ry],
+                        }
+                    )
+                elif rule.fallback_action == "back":
+                    self.device.press_back(reason=f"step={step_key},rule={rule.name}")
+                    executed.append({"rule": rule.name, "action": "back"})
+                if rule.wait_after_sec > 0:
+                    self.sleep(rule.wait_after_sec)
+                continue
+
+            if rule.wait_before_sec > 0:
+                self.sleep(rule.wait_before_sec)
+
+            # 步骤前预清理（受白名单保护，不影响签到页/微信分享弹窗）
+            self._dismiss_popups(stage=f"pre_{step_key}_{rule.name}")
+
+            for attempt in range(self.config.max_fallback_retries + 1):
+                _, matched_node = self._wait_for_any_rule([rule], timeout=self.config.step_timeout)
+                if matched_node is not None:
+                    self.device.tap_node(matched_node)
+                    executed.append(
+                        {"rule": rule.name, "action": "tap_node", "node": matched_node.to_dict()}
+                    )
+                    if rule.wait_after_sec > 0:
+                        self.sleep(rule.wait_after_sec)
+                    break
+
+                # 超时后优先尝试弹窗清障并立即重查一次，不先消耗 press_back
+                cleared_on_timeout = self._dismiss_popups(stage=f"timeout_{step_key}_{rule.name}")
+                if cleared_on_timeout > 0:
+                    _, retry_node = self._wait_for_any_rule([rule], timeout=self.config.step_timeout)
+                    if retry_node is not None:
+                        self.device.tap_node(retry_node)
+                        executed.append(
+                            {
+                                "rule": rule.name,
+                                "action": "tap_node_after_popup",
+                                "node": retry_node.to_dict(),
+                            }
+                        )
+                        if rule.wait_after_sec > 0:
+                            self.sleep(rule.wait_after_sec)
+                        break
+
+                if rule.fallback_action == "ratio_tap" and rule.fallback_ratio is not None:
+                    if rule.required_package and not self._wait_for_package(
+                        rule.required_package, 2.0
+                    ):
+                        raise RuntimeError(
+                            f"步骤 '{step_key}' 规则 '{rule.name}' 前台包名不匹配 '{rule.required_package}'"
+                        )
+                    rx, ry = rule.fallback_ratio
+                    self.device.tap_ratio(rx, ry, reason=f"step={step_key},rule={rule.name}")
+                    executed.append({"rule": rule.name, "action": "ratio_tap", "ratio": [rx, ry]})
+                    if rule.wait_after_sec > 0:
+                        self.sleep(rule.wait_after_sec)
+                    break
+                if rule.fallback_action == "back":
+                    self.device.press_back(reason=f"step={step_key},rule={rule.name}")
+                    executed.append({"rule": rule.name, "action": "back"})
+                    if rule.wait_after_sec > 0:
+                        self.sleep(rule.wait_after_sec)
+                    break
+
+                if attempt < self.config.max_fallback_retries:
+                    self.device.press_back(
+                        reason=f"step={step_key} 未找到节点 {rule.name}，尝试返回恢复 ({attempt + 1})"
+                    )
+                    if self.poll_interval > 0:
+                        self.sleep(max(1.0, self.poll_interval))
+                    self._dismiss_popups(stage=f"after_back_{step_key}_{rule.name}")
+                    if len(rules) > 1 and rule is not rules[0]:
+                        _, prev_hit = self._wait_for_any_rule([rules[0]], timeout=1.0)
+                        if prev_hit is not None:
+                            self.device.tap_node(prev_hit)
+                            if rules[0].wait_after_sec > 0:
+                                self.sleep(rules[0].wait_after_sec)
+                else:
+                    # 最终超时且无已知弹窗规则命中 -> 自动 dump 未知阻塞弹窗现场至 workspace/ui_dumps/
+                    self.popup_interceptor.dump_unknown_blocker(
+                        stage=step_key, step_name=rule.name
+                    )
+                    raise RuntimeError(
+                        f"步骤 '{step_key}' 等待节点 '{rule.name}' 超时（{self.config.step_timeout}s）"
+                    )
+        return executed
+
+    def _run_daily_sign(self) -> dict[str, Any]:
+        steps_map = self.rules_doc.get("steps") or {}
+        pages_map = self.rules_doc.get("pages") or {}
+        sign_page_markers = [
+            r
+            for r in parse_rule_list((pages_map.get("sign") or {}).get("markers"), prefix="page_sign")
+            if not r.is_empty()
+        ]
+        already_rules = [
+            r
+            for r in parse_rule_list(steps_map.get("already_signed_markers"), prefix="already_signed")
+            if not r.is_empty()
+        ]
+        success_rules = [
+            r
+            for r in parse_rule_list(steps_map.get("sign_success_markers"), prefix="sign_success")
+            if not r.is_empty()
+        ]
+
+        open_actions: list[dict[str, Any]] = []
+        already_on_sign = False
+        if sign_page_markers:
+            _, on_sign_hit = self._wait_for_any_rule(sign_page_markers, timeout=0.0)
+            already_on_sign = on_sign_hit is not None
+
+        if not already_on_sign:
+            open_actions = self._execute_step_sequence("open_sign")
+            self._dismiss_popups(stage="post_open_sign")
+
+        idempotent_rules = already_rules or success_rules
+        do_sign_rules = [
+            r for r in parse_rule_list(steps_map.get("do_sign"), prefix="do_sign") if not r.is_empty()
+        ]
+        if idempotent_rules:
+            deadline = time.monotonic() + max(0.0, self.config.step_timeout)
+            sign_btn_hit: MatchedNode | None = None
+            while True:
+                xml_text = self.device.dump_hierarchy(compressed=False)
+                already_hits = match_rules_in_xml(xml_text, idempotent_rules)
+                if already_hits:
+                    return {
+                        "status": "already_signed",
+                        "detail": f"今日已签到（跳过，命中标记: {already_hits[0].rule_name}）",
+                        "actions": open_actions,
+                    }
+                if do_sign_rules:
+                    do_hits = match_rules_in_xml(xml_text, [do_sign_rules[0]])
+                    if do_hits:
+                        if self.poll_interval > 0:
+                            self.sleep(max(1.2, self.poll_interval))
+                            recheck_xml = self.device.dump_hierarchy(compressed=False)
+                            recheck_already = match_rules_in_xml(recheck_xml, idempotent_rules)
+                            if recheck_already:
+                                return {
+                                    "status": "already_signed",
+                                    "detail": f"今日已签到（跳过，命中标记: {recheck_already[0].rule_name}）",
+                                    "actions": open_actions,
+                                }
+                            recheck_do = match_rules_in_xml(recheck_xml, [do_sign_rules[0]])
+                            if recheck_do:
+                                sign_btn_hit = recheck_do[0]
+                                break
+                        else:
+                            sign_btn_hit = do_hits[0]
+                            break
+                if time.monotonic() >= deadline:
+                    break
+                if self.poll_interval > 0:
+                    self.sleep(self.poll_interval)
+
+            if sign_btn_hit is not None:
+                rule0 = do_sign_rules[0]
+                self.device.tap_node(sign_btn_hit)
+                sign_actions: list[dict[str, Any]] = [
+                    {"rule": rule0.name, "action": "tap_node", "node": sign_btn_hit.to_dict()}
+                ]
+                if rule0.wait_after_sec > 0:
+                    self.sleep(rule0.wait_after_sec)
+            else:
+                sign_actions = self._execute_step_sequence("do_sign")
+        else:
+            sign_actions = self._execute_step_sequence("do_sign")
+
+        verified_by = ""
+        if success_rules:
+            _, hit_ok = self._wait_for_any_rule(success_rules, timeout=self.config.step_timeout)
+            if hit_ok is None:
+                raise RuntimeError("已点击签到但未检测到签到成功特征节点")
+            verified_by = hit_ok.rule_name
+
+        return {
+            "status": "signed",
+            "detail": f"签到完成（校验节点: {verified_by or '未配置校验标记'}）",
+            "actions": open_actions + sign_actions,
+        }
+
+    def _run_post_share(self) -> dict[str, Any]:
+        steps_map = self.rules_doc.get("steps") or {}
+        pages_map = self.rules_doc.get("pages") or {}
+        sign_page_markers = [
+            r
+            for r in parse_rule_list((pages_map.get("sign") or {}).get("markers"), prefix="page_sign")
+            if not r.is_empty()
+        ]
+        if sign_page_markers:
+            _, still_on_sign = self._wait_for_any_rule(sign_page_markers, timeout=0.0)
+            if still_on_sign is not None:
+                self.device.press_back(reason="离开签到页返回主 Tab 栏以执行分享任务")
+                if self.poll_interval > 0:
+                    self.sleep(max(1.0, self.poll_interval))
+
+        success_rules = [
+            r
+            for r in parse_rule_list(steps_map.get("share_success_markers"), prefix="share_success")
+            if not r.is_empty()
+        ]
+
+        actions: list[dict[str, Any]] = []
+        for step_key in ("open_post", "open_share", "complete_share"):
+            actions.extend(self._execute_step_sequence(step_key))
+
+        if self.config.app_package:
+            cur_pkg = self.device.get_foreground_package()
+            if cur_pkg != self.config.app_package:
+                self.device.app_start(self.config.app_package)
+                if self.poll_interval > 0:
+                    self.sleep(min(2.0, self.poll_interval * 2))
+
+        verified_by = ""
+        if success_rules:
+            _, hit_ok = self._wait_for_any_rule(success_rules, timeout=self.config.step_timeout)
+            if hit_ok is None:
+                raise RuntimeError("已执行分享步骤但未检测到分享完成特征节点")
+            verified_by = hit_ok.rule_name
+
+        return {
+            "status": "shared",
+            "detail": f"分享完成（校验节点: {verified_by or '已完成微信转发与打开'}）",
+            "actions": actions,
+        }
+
+    def run(self, *, do_share: bool = True, do_notify: bool = True) -> dict[str, Any]:
+        run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+        run_dir = self.config.runs_dir / f"run_{run_id}"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        self._active_run_dir = run_dir
+
+        result: dict[str, Any] = {
+            "run_id": run_id,
+            "serial": self.config.serial,
+            "status": "init",
+            "state_history": ["INIT"],
+            "unlock": None,
+            "locked_after_run": False,
+            "popups_dismissed": 0,
+            "popup_events": [],
+            "sign": None,
+            "share": None,
+            "metrics_after": {},
+            "error": "",
+            "run_dir": str(run_dir),
+            "notify_result": None,
+        }
+
+        current_stage = "INIT"
+        unlock_outcome: UnlockOutcome | None = None
+        notify_title = "领克App · UI自动化每日任务"
+        try:
+            # 1. 解锁与锁屏护栏（pin 单次硬限 / swipe / abort）
+            current_stage = "UNLOCK_CHECK"
+            result["state_history"].append(current_stage)
+            unlock_outcome = unlock_device_if_needed(
+                self.device, self.config, sleep_fn=self.sleep
+            )
+            result["unlock"] = {
+                "mode": unlock_outcome.mode,
+                "attempted": unlock_outcome.attempted,
+                "unlocked_by_script": unlock_outcome.unlocked_by_script,
+                "detail": unlock_outcome.detail,
+            }
+
+            # 2. 校验规则并按真实 XML 前台包名按需启动目标 App
+            current_stage = "LAUNCH_APP"
+            result["state_history"].append(current_stage)
+            if not self.config.app_package:
+                raise UIAutoConfigError(
+                    "尚未配置目标 App 包名（UI_APP_PACKAGE 或 rules.json 中的 app_package）。"
+                    "请先手动打开 App 并运行 `python -m src.ui_auto.dump_ui --tag home` 采集真实节点。"
+                )
+            cur_pkg = self.device.get_foreground_package()
+            if cur_pkg != self.config.app_package:
+                self.device.app_start(self.config.app_package)
+                if self.poll_interval > 0:
+                    self.sleep(min(2.0, self.poll_interval * 2))
+
+            # 3. 清理开屏/广告弹窗
+            current_stage = "CLEAR_POPUPS"
+            result["state_history"].append(current_stage)
+            self._dismiss_popups(stage="clear_popups")
+
+            # 4. 每日签到
+            current_stage = "DAILY_SIGN"
+            result["state_history"].append(current_stage)
+            result["sign"] = self._run_daily_sign()
+
+            # 5. 帖子分享
+            if do_share:
+                current_stage = "POST_SHARE"
+                result["state_history"].append(current_stage)
+                result["share"] = self._run_post_share()
+            else:
+                result["share"] = {"status": "skipped", "detail": "已通过 --no-share 跳过"}
+
+            result["metrics_after"] = self._read_mine_metrics()
+            result["status"] = "success"
+        except DeviceUnlockFailedError as exc:
+            result["status"] = "unlock_failed"
+            result["error"] = str(exc)
+            notify_title = "领克App · 自动解锁失败告警"
+            logger.error("{}", exc)
+        except DeviceLockedError as exc:
+            result["status"] = "aborted_locked"
+            result["error"] = str(exc)
+            notify_title = "领克App · 设备锁屏中止"
+            logger.error("{}", exc)
+        except Exception as exc:
+            result["status"] = "failed"
+            result["error"] = str(exc)
+            notify_title = "领克App · UI自动化执行失败"
+            logger.error("状态机在阶段 {} 失败: {}", current_stage, exc)
+            self._archive_failure(run_dir, current_stage.lower())
+        finally:
+            result["popups_dismissed"] = self.popup_interceptor.total_dismissed
+            result["popup_events"] = list(self.popup_interceptor.events)
+            result["state_history"].append("ARCHIVE_AND_NOTIFY")
+
+            if result["status"] == "success":
+                self.device.save_screenshot(run_dir / "final_screen.png")
+                if should_record_daily_done(result):
+                    state_path = self.config.daily_state_file or (
+                        self.config.runs_dir.parent / "daily_done.json"
+                    )
+                    try:
+                        record_daily_done(state_path, result)
+                        result["daily_done_recorded"] = True
+                    except Exception as exc:
+                        logger.warning("写入当日防重状态锁失败（不影响任务结果）: {}", exc)
+                        result["daily_done_recorded"] = False
+
+            # 若本次由脚本自动解锁，跑完后自动息屏锁屏闭环
+            if unlock_outcome is not None and unlock_outcome.unlocked_by_script:
+                result["state_history"].append("SLEEP_LOCK")
+                result["locked_after_run"] = lock_screen_if_needed(
+                    self.device, self.config, unlock_outcome
+                )
+
+            if do_notify:
+                markdown_body = build_ui_markdown_report(result)
+                icon = env_value("LYNKCO_BARK_ICON") or None
+                try:
+                    result["notify_result"] = self.notify_fn(
+                        title=notify_title,
+                        markdown_body=markdown_body,
+                        icon=icon,
+                    )
+                except Exception as exc:
+                    logger.warning("通知推送异常（不影响任务存档）: {}", exc)
+                    result["notify_result"] = {"skipped": True, "error": str(exc)}
+            else:
+                result["notify_result"] = {"skipped": True}
+
+            (run_dir / "result.json").write_text(
+                json.dumps(result, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            self._active_run_dir = None
+
+        return result

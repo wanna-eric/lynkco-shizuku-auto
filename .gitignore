@@ -1,0 +1,18 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Environment & Secrets
+.env
+
+# APK Analysis & Proxy Captures
+*.apk
+*.har
+workspace/
+
+# OS / Editor
+.DS_Store
+Thumbs.db

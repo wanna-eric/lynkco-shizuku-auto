@@ -1,0 +1,237 @@
+{
+  "schema_version": 1,
+  "description": "基于 Pixel 9 Pro XL (46111FDAS001FR) 实机采集的真实页面控件树生成的规则：领克 App 内 100% 纯 XML 控件树定位 + 弹窗免疫白名单；微信内受 com.tencent.mm 前台校验的受控比例坐标兜底。",
+  "app_package": "com.lynkco.customer",
+  "popups": [],
+  "popup_exclude_markers": [
+    {
+      "name": "protect_share_sheet_title",
+      "description": "分享到"
+    },
+    {
+      "name": "protect_share_wechat",
+      "description": "微信好友"
+    },
+    {
+      "name": "protect_sign_page",
+      "resource_id": "sign_task"
+    },
+    {
+      "name": "protect_sign_now_btn",
+      "text": "立即签到"
+    }
+  ],
+  "popup_dismiss_rules": [
+    {
+      "name": "splash_skip_countdown",
+      "category": "splash",
+      "enabled": true,
+      "allowed_packages": ["com.lynkco.customer"],
+      "text_regex": "^跳过(\\s*\\d+[sS秒]?)?$",
+      "clickable_only": false,
+      "wait_after_sec": 0.8
+    },
+    {
+      "name": "version_update_later",
+      "category": "update",
+      "enabled": true,
+      "allowed_packages": ["com.lynkco.customer"],
+      "text_regex": "^(暂不更新|以后再说|稍后再说|忽略此版本|暂不升级)$",
+      "clickable_only": false,
+      "wait_after_sec": 0.8
+    },
+    {
+      "name": "promo_dialog_close_desc",
+      "category": "promo",
+      "enabled": true,
+      "allowed_packages": ["com.lynkco.customer"],
+      "description": "关闭弹窗",
+      "clickable_only": false,
+      "wait_after_sec": 0.8
+    },
+    {
+      "name": "promo_dialog_close_generic",
+      "category": "promo",
+      "enabled": true,
+      "allowed_packages": ["com.lynkco.customer"],
+      "description": "关闭",
+      "exclude_if_present": [
+        {
+          "name": "exclude_post_detail",
+          "resource_id": "articleContent"
+        }
+      ],
+      "clickable_only": false,
+      "wait_after_sec": 0.8
+    },
+    {
+      "name": "promo_custom_id_placeholder",
+      "category": "promo",
+      "enabled": false,
+      "allowed_packages": ["com.lynkco.customer"],
+      "resource_id": "",
+      "clickable_only": true,
+      "wait_after_sec": 0.8
+    }
+  ],
+  "pages": {
+    "home": {
+      "markers": [
+        {
+          "name": "home_explore_tab",
+          "resource_id": "com.lynkco.customer:id/ly_tab_explore"
+        },
+        {
+          "name": "home_my_tab",
+          "resource_id": "com.lynkco.customer:id/ly_tab_my"
+        }
+      ]
+    },
+    "my": {
+      "markers": [
+        {
+          "name": "my_root",
+          "resource_id": "com.lynkco.customer:id/mine_root_ly"
+        },
+        {
+          "name": "my_signin_btn",
+          "resource_id": "com.lynkco.customer:id/signIn"
+        }
+      ]
+    },
+    "sign": {
+      "markers": [
+        {
+          "name": "sign_task_container",
+          "resource_id": "sign_task"
+        }
+      ]
+    },
+    "post": {
+      "markers": [
+        {
+          "name": "post_article_content",
+          "resource_id": "articleContent"
+        },
+        {
+          "name": "post_reply_hint",
+          "description": "留下你的精彩回复"
+        }
+      ]
+    },
+    "share_sheet": {
+      "markers": [
+        {
+          "name": "share_sheet_title",
+          "description": "分享到"
+        },
+        {
+          "name": "share_sheet_wechat_friend",
+          "description": "微信好友"
+        }
+      ]
+    }
+  },
+  "steps": {
+    "open_sign": [
+      {
+        "name": "tap_tab_my",
+        "resource_id": "com.lynkco.customer:id/ly_tab_my",
+        "clickable_only": true,
+        "wait_after_sec": 1.2
+      },
+      {
+        "name": "tap_mine_signin",
+        "resource_id": "com.lynkco.customer:id/signIn",
+        "clickable_only": true,
+        "wait_after_sec": 2.5
+      }
+    ],
+    "already_signed_markers": [
+      {
+        "name": "sign_page_already_signed",
+        "text": "已签到",
+        "clickable_only": false
+      }
+    ],
+    "do_sign": [
+      {
+        "name": "tap_sign_now_btn",
+        "text": "立即签到",
+        "clickable_only": false,
+        "wait_after_sec": 2.5
+      }
+    ],
+    "sign_success_markers": [
+      {
+        "name": "sign_page_signed_confirmed",
+        "text": "已签到",
+        "clickable_only": false
+      }
+    ],
+    "open_post": [
+      {
+        "name": "tap_tab_explore",
+        "resource_id": "com.lynkco.customer:id/ly_tab_explore",
+        "clickable_only": true,
+        "wait_after_sec": 1.5
+      },
+      {
+        "name": "tap_first_post_card",
+        "resource_id": "com.lynkco.customer:id/ll_parent",
+        "clickable_only": true,
+        "index": 0,
+        "wait_after_sec": 2.5
+      }
+    ],
+    "open_share": [
+      {
+        "name": "tap_post_share_icon",
+        "description": "\ue61b",
+        "clickable_only": false,
+        "wait_after_sec": 1.5
+      }
+    ],
+    "complete_share": [
+      {
+        "name": "tap_share_wechat_friend",
+        "description": "微信好友",
+        "clickable_only": false,
+        "wait_after_sec": 2.5
+      },
+      {
+        "name": "wx_select_first_recent_chat",
+        "required_package": "com.tencent.mm",
+        "fallback_action": "ratio_tap",
+        "fallback_ratio": [0.11, 0.28],
+        "wait_before_sec": 1.2,
+        "wait_after_sec": 1.5
+      },
+      {
+        "name": "wx_confirm_send_btn",
+        "required_package": "com.tencent.mm",
+        "fallback_action": "ratio_tap",
+        "fallback_ratio": [0.67, 0.877],
+        "wait_before_sec": 1.0,
+        "wait_after_sec": 2.0
+      },
+      {
+        "name": "wx_stay_in_wechat_btn",
+        "required_package": "com.tencent.mm",
+        "fallback_action": "ratio_tap",
+        "fallback_ratio": [0.70, 0.625],
+        "wait_before_sec": 1.0,
+        "wait_after_sec": 2.0
+      },
+      {
+        "name": "wx_open_shared_card",
+        "required_package": "com.tencent.mm",
+        "fallback_action": "ratio_tap",
+        "fallback_ratio": [0.53, 0.805],
+        "wait_before_sec": 1.0,
+        "wait_after_sec": 4.0
+      }
+    ],
+    "share_success_markers": []
+  }
+}
