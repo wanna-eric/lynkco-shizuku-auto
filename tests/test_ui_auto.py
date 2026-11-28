@@ -1105,9 +1105,37 @@ class TestLoopbackAndTermuxCompat(unittest.TestCase):
                     "src.ui_auto.runner.DeviceController.connect",
                     side_effect=AssertionError("--skip-if-done 命中时绝不应连接设备或亮屏解锁"),
                 ),
+                mock.patch("src.ui_auto.runner.send_notifications") as m_skip_notify_off,
             ):
                 self.assertEqual(runner.main(["--check-done-only", "--no-file-log"]), 0)
                 self.assertEqual(runner.main(["--skip-if-done", "--no-file-log"]), 0)
+                m_skip_notify_off.assert_not_called()
+
+            # 4b) 开启 UI_NOTIFY_ON_SKIP=true 时，--skip-if-done 与 --check-done-only --notify-on-skip 发送轻量跳过通知且仍不连设备
+            env_notify = {**env, "UI_NOTIFY_ON_SKIP": "true"}
+            with (
+                mock.patch.dict(os.environ, env_notify, clear=True),
+                mock.patch("src.ui_auto.runner.load_project_env"),
+                mock.patch(
+                    "src.ui_auto.runner.DeviceController.connect",
+                    side_effect=AssertionError("命中跳过通知时仍绝不应连接设备"),
+                ),
+                mock.patch(
+                    "src.ui_auto.runner.send_notifications",
+                    return_value={"bark": {"code": 200}},
+                ) as m_skip_notify_on,
+            ):
+                self.assertEqual(
+                    runner.main(["--check-done-only", "--notify-on-skip", "--no-file-log"]), 0
+                )
+                self.assertEqual(runner.main(["--skip-if-done", "--no-file-log"]), 0)
+                self.assertEqual(m_skip_notify_on.call_count, 2)
+                self.assertIn("今日任务已跳过", m_skip_notify_on.call_args.kwargs["title"])
+                # --no-notify 强制静默
+                self.assertEqual(
+                    runner.main(["--skip-if-done", "--no-notify", "--no-file-log"]), 0
+                )
+                self.assertEqual(m_skip_notify_on.call_count, 2)
 
             # 5) 传 --force 时忽略当日状态锁并正常连接执行
             fake_ctrl = mock.MagicMock()

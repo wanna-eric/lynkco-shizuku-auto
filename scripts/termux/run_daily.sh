@@ -58,9 +58,9 @@ for arg in "$@"; do
   fi
 done
 
-# 1. 非强制模式下先检查当日防重锁，若今日已完成则直接退出（不探测 ADB、不亮屏解锁）
+# 1. 非强制模式下先检查当日防重锁，若今日已完成则直接退出（不探测 ADB、不亮屏解锁；若开启 UI_NOTIFY_ON_SKIP=true 会发轻量跳过通知）
 if [ "${IS_FORCE}" -eq 0 ]; then
-  if "${PYTHON_BIN}" -m src.ui_auto.runner --check-done-only --no-file-log >>"${LOG_FILE}" 2>&1; then
+  if "${PYTHON_BIN}" -m src.ui_auto.runner --check-done-only --notify-on-skip --no-file-log >>"${LOG_FILE}" 2>&1; then
     log_msg "今日领克签到与分享任务已完成，直接跳过（未触发 ADB 与亮屏解锁）。"
     exit 0
   fi

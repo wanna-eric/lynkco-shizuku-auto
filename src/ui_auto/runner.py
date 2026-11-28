@@ -15,7 +15,7 @@ import sys
 
 from loguru import logger
 
-from src.lynkco.common import env_value, load_project_env, setup_logging
+from src.lynkco.common import env_bool_str, env_value, load_project_env, setup_logging
 from src.lynkco.notify import send_bark_notification, send_notifications
 
 from .config import UIAutoConfigError, load_rules, load_ui_config
@@ -69,6 +69,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="若 workspace/daily_done.json 记录今日签到与分享均已完成，直接跳过（不连设备、不亮屏解锁）",
     )
     parser.add_argument(
+        "--notify-on-skip",
+        action="store_true",
+        help="配合 --check-done-only 使用：若当日已完成且配置了 UI_NOTIFY_ON_SKIP=true，则发送轻量跳过通知",
+    )
+    parser.add_argument(
         "--force",
         action="store_true",
         help="忽略当日完成状态锁，强制重新执行任务",
@@ -114,6 +119,28 @@ def send_adb_offline_alert(reason: str) -> int:
     return 0 if sent_any else 1
 
 
+def send_daily_skip_notice_if_enabled(record: dict[str, object]) -> dict[str, object]:
+    """当 UI_NOTIFY_ON_SKIP=true 时，命中当日防重跳过后发送轻量通知（不连设备、不亮屏）。"""
+    if env_bool_str("UI_NOTIFY_ON_SKIP", default=False) != "true":
+        return {"skipped": True}
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    icon = env_value("LYNKCO_BARK_ICON") or None
+    body = (
+        f"状态：skipped_already_done\n"
+        f"日期：{record.get('date', '')}\n"
+        f"上次完成：{record.get('completed_at') or record.get('run_id') or ''}\n"
+        f"触发时间：{now_str}\n"
+        "说明：命中当日防重状态锁，已跳过未触发亮屏解锁。"
+    )
+    results = send_notifications(
+        title="领克App · 今日任务已跳过",
+        markdown_body=body,
+        icon=icon,
+    )
+    logger.info("当日跳过轻量通知推送结果: {}", json.dumps(results, ensure_ascii=False))
+    return results
+
+
 def main(argv: list[str] | None = None) -> int:
     load_project_env()
     parser = build_parser()
@@ -138,6 +165,8 @@ def main(argv: list[str] | None = None) -> int:
             done, record = is_done_today(state_file)
             if done:
                 logger.info("今日任务已完成（date={} run_id={}）。", record.get("date"), record.get("run_id"))
+                if args.notify_on_skip and not args.no_notify:
+                    send_daily_skip_notice_if_enabled(record)
                 return 0
             return 3
 
@@ -154,6 +183,8 @@ def main(argv: list[str] | None = None) -> int:
                     record.get("date"),
                     record.get("run_id"),
                 )
+                if not args.no_notify:
+                    send_daily_skip_notice_if_enabled(record)
                 return 0
 
         try:
