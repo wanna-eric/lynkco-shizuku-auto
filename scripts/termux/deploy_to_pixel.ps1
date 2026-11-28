@@ -161,9 +161,14 @@ try {
     if ($Preview) {
         Write-Output "[Preview] 仅预览打包清单，未执行任何 adb push。"
     } else {
-        $adbState = (& adb -s $Serial get-state 2>&1)
-        if ($LASTEXITCODE -ne 0 -or ($adbState -join "").Trim() -ne "device") {
-            throw "目标设备 '$Serial' 未处于在线 device 状态（输出：$($adbState -join ' ')），已中止推送。"
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $adbStateLines = (& adb -s $Serial get-state 2>&1)
+        $adbRc = $LASTEXITCODE
+        $ErrorActionPreference = $prevEap
+        $adbStateClean = ($adbStateLines | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ -and $_ -notmatch "^\* daemon" }) -join ""
+        if ($adbRc -ne 0 -or $adbStateClean -ne "device") {
+            throw "目标设备 '$Serial' 未处于在线 device 状态（输出：$($adbStateLines -join ' ')），已中止推送。"
         }
 
         Write-Output "[1/2] 清理并重建手机目标目录 $RemoteDir ..."
