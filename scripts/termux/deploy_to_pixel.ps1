@@ -18,20 +18,20 @@
     手机端目标目录，默认 `/sdcard/Download/lky_termux`。
 
 .PARAMETER CronTime
-    用于生成手机端 crontab 示例的每日触发时间（24 小时制 HH:mm），默认 `09:05`。
+    用于生成手机端 crontab 示例的每日触发时间（24 小时制 HH:mm），默认 `06:30`。
 
 .PARAMETER Preview
     仅生成清单预览与手机端指引，不连接手机、不执行 `adb push`。
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\scripts\termux\deploy_to_pixel.ps1 -Preview
-    powershell -ExecutionPolicy Bypass -File .\scripts\termux\deploy_to_pixel.ps1 -Serial 46111FDAS001FR -CronTime "09:05"
+    powershell -ExecutionPolicy Bypass -File .\scripts\termux\deploy_to_pixel.ps1 -Serial 46111FDAS001FR -CronTime "06:30"
 #>
 [CmdletBinding()]
 param(
     [string]$Serial = "",
     [string]$RemoteDir = "/sdcard/Download/lky_termux",
-    [string]$CronTime = "09:05",
+    [string]$CronTime = "06:30",
     [switch]$Preview
 )
 
