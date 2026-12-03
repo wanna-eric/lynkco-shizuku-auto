@@ -16,3 +16,18 @@ workspace/
 # OS / Editor
 .DS_Store
 Thumbs.db
+.vscode/
+.idea/
+
+# Additional Local Secrets, Runtime & Tool Caches
+.env.local
+.env.*.local
+.env.bak
+*.xapk
+*.apks
+*.log
+*.tmp
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/

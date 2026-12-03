@@ -170,44 +170,42 @@ def _element_to_matched_node(
     )
 
 
-def _select_candidate(
+def _filter_matched_nodes(
     elements: list[etree._Element], rule: SelectorRule, matched_by: str
-) -> MatchedNode | None:
-    filtered = [
-        e
-        for e in elements
-        if (not rule.clickable_only or e.attrib.get("clickable", "false").lower() == "true")
-        and parse_bounds(e.attrib.get("bounds", "")) is not None
-    ]
-    if not filtered:
-        return None
-    idx = rule.index if 0 <= rule.index < len(filtered) else 0
-    return _element_to_matched_node(filtered[idx], rule.name, matched_by)
+) -> list[MatchedNode]:
+    nodes: list[MatchedNode] = []
+    for elem in elements:
+        if rule.clickable_only and elem.attrib.get("clickable", "false").lower() != "true":
+            continue
+        node = _element_to_matched_node(elem, rule.name, matched_by)
+        if node is not None:
+            nodes.append(node)
+    return nodes
 
 
-def match_rule_in_tree(root: etree._Element, rule: SelectorRule) -> MatchedNode | None:
-    """在已解析的 XML 树中按严格优先级匹配单条规则。"""
+def find_matching_nodes_in_tree(root: etree._Element, rule: SelectorRule) -> list[MatchedNode]:
+    """在已解析的 XML 树中按严格优先级匹配单条规则，返回首个命中维度下的全部匹配节点。"""
     if not rule.has_xml_criteria():
-        return None
+        return []
 
     all_nodes = list(root.iter("node"))
 
     if rule.resource_id:
         hits = [n for n in all_nodes if n.attrib.get("resource-id", "") == rule.resource_id]
-        matched = _select_candidate(hits, rule, "resource_id")
-        if matched is not None:
+        matched = _filter_matched_nodes(hits, rule, "resource_id")
+        if matched:
             return matched
 
     if rule.description:
         hits = [n for n in all_nodes if n.attrib.get("content-desc", "") == rule.description]
-        matched = _select_candidate(hits, rule, "description")
-        if matched is not None:
+        matched = _filter_matched_nodes(hits, rule, "description")
+        if matched:
             return matched
 
     if rule.text:
         hits = [n for n in all_nodes if n.attrib.get("text", "") == rule.text]
-        matched = _select_candidate(hits, rule, "text")
-        if matched is not None:
+        matched = _filter_matched_nodes(hits, rule, "text")
+        if matched:
             return matched
 
     if rule.text_regex:
@@ -218,8 +216,8 @@ def match_rule_in_tree(root: etree._Element, rule: SelectorRule) -> MatchedNode 
             if compiled.search(n.attrib.get("text", ""))
             or compiled.search(n.attrib.get("content-desc", ""))
         ]
-        matched = _select_candidate(hits, rule, "text_regex")
-        if matched is not None:
+        matched = _filter_matched_nodes(hits, rule, "text_regex")
+        if matched:
             return matched
 
     if rule.xpath:
@@ -228,11 +226,28 @@ def match_rule_in_tree(root: etree._Element, rule: SelectorRule) -> MatchedNode 
         except etree.XPathError:
             raw_hits = []
         elem_hits = [item for item in raw_hits if isinstance(item, etree._Element)]
-        matched = _select_candidate(elem_hits, rule, "xpath")
-        if matched is not None:
+        matched = _filter_matched_nodes(elem_hits, rule, "xpath")
+        if matched:
             return matched
 
-    return None
+    return []
+
+
+def find_matching_nodes_in_xml(xml_text: str, rule: SelectorRule) -> list[MatchedNode]:
+    """按严格优先级在 XML 控件树文本中匹配规则，返回首个命中维度下的全部匹配节点。"""
+    root = parse_hierarchy_xml(xml_text)
+    if root is None:
+        return []
+    return find_matching_nodes_in_tree(root, rule)
+
+
+def match_rule_in_tree(root: etree._Element, rule: SelectorRule) -> MatchedNode | None:
+    """在已解析的 XML 树中按严格优先级匹配单条规则。"""
+    matched = find_matching_nodes_in_tree(root, rule)
+    if not matched:
+        return None
+    idx = rule.index if 0 <= rule.index < len(matched) else 0
+    return matched[idx]
 
 
 def match_rule_in_xml(xml_text: str, rule: SelectorRule) -> MatchedNode | None:

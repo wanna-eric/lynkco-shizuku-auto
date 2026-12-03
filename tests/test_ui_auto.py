@@ -1316,5 +1316,293 @@ class TestLoopbackAndTermuxCompat(unittest.TestCase):
         fake_sock.close.assert_called_once()
 
 
+class TestOpenShareRecoveryAndGuards(unittest.TestCase):
+    def tearDown(self) -> None:
+        logger.remove()
+        common._LOGGING_CONFIGURED = False
+
+    def test_open_share_failure_dumps_before_back_and_recovers_on_next_post_card(self) -> None:
+        sign_only_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            '<hierarchy><node package="com.lynkco.customer" bounds="[0,0][1344,2992]">'
+            '<node resource-id="sign_task" text="" bounds="[0,1425][1344,2814]" clickable="false" />'
+            '<node resource-id="" text="已签到" bounds="[69,2709][1269,2853]" clickable="false" />'
+            "</node></hierarchy>"
+        )
+        explore_card0_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            '<hierarchy><node package="com.lynkco.customer" bounds="[0,0][1344,2992]">'
+            '<node resource-id="com.lynkco.customer:id/ly_tab_explore" bounds="[0,2751][269,2920]" clickable="true" />'
+            '<node resource-id="com.lynkco.customer:id/ll_parent" bounds="[69,1735][1275,2751]" clickable="true">'
+            '<node resource-id="com.lynkco.customer:id/tv_title" text="视频活动卡片A" bounds="[69,2039][1275,2122]" />'
+            "</node>"
+            "</node></hierarchy>"
+        )
+        non_shareable_detail_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            '<hierarchy><node package="com.lynkco.customer" bounds="[0,0][1344,2992]">'
+            '<node text="视频详情无分享图标" bounds="[100,400][800,500]" clickable="false" />'
+            "</node></hierarchy>"
+        )
+        explore_scrolled_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            '<hierarchy><node package="com.lynkco.customer" bounds="[0,0][1344,2992]">'
+            '<node resource-id="com.lynkco.customer:id/ly_tab_explore" bounds="[0,2751][269,2920]" clickable="true" />'
+            '<node resource-id="com.lynkco.customer:id/ll_parent" bounds="[69,480][1275,1400]" clickable="true">'
+            '<node resource-id="com.lynkco.customer:id/tv_title" text="视频活动卡片A" bounds="[69,700][1275,800]" />'
+            "</node>"
+            '<node resource-id="com.lynkco.customer:id/ll_parent" bounds="[69,1450][1275,2350]" clickable="true">'
+            '<node resource-id="com.lynkco.customer:id/tv_title" text="正常文章卡片B" bounds="[69,1650][1275,1750]" />'
+            "</node>"
+            "</node></hierarchy>"
+        )
+        shareable_post_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            '<hierarchy><node package="com.lynkco.customer" bounds="[0,0][1344,2992]">'
+            '<node content-desc="\ue61b" bounds="[1101,2734][1166,2799]" clickable="false" />'
+            '<node content-desc="微信好友" bounds="[441,2315][613,2387]" clickable="false" />'
+            "</node></hierarchy>"
+        )
+        wx_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            '<hierarchy><node package="com.tencent.mm" bounds="[0,0][1344,2992]" /></hierarchy>'
+        )
+
+        raw = _make_mock_raw_device(
+            xml_sequence=[
+                sign_only_xml,             # LAUNCH_APP foreground check
+                sign_only_xml,             # CLEAR_POPUPS
+                sign_only_xml,             # _run_daily_sign already_on_sign
+                sign_only_xml,             # _run_daily_sign idempotent check
+                sign_only_xml,             # _run_post_share still_on_sign -> press_back
+                explore_card0_xml,         # pre open_post tap_tab_explore
+                explore_card0_xml,         # wait tap_tab_explore
+                explore_card0_xml,         # pre open_post tap_first_post_card
+                explore_card0_xml,         # wait tap_first_post_card (Card A)
+                non_shareable_detail_xml,  # pre open_share (Card A)
+                non_shareable_detail_xml,  # wait open_share (Card A -> misses)
+                non_shareable_detail_xml,  # timeout popup check (Card A)
+                non_shareable_detail_xml,  # dump_unknown_blocker(open_share_card_0) BEFORE back
+                non_shareable_detail_xml,  # _return_to_explore_feed initial check -> press_back
+                explore_card0_xml,         # _return_to_explore_feed popup check
+                explore_card0_xml,         # _return_to_explore_feed re-dump -> sees ll_parent
+                explore_scrolled_xml,      # _scroll_and_tap_next_post_card popup check
+                explore_scrolled_xml,      # _scroll_and_tap_next_post_card -> skips Card A, taps Card B
+                shareable_post_xml,        # pre open_share (Card B)
+                shareable_post_xml,        # wait open_share (Card B -> hits \ue61b)
+                shareable_post_xml,        # pre complete_share
+                shareable_post_xml,        # wait tap_share_wechat_friend
+                wx_xml,                    # wx_select_first_recent_chat
+                wx_xml,                    # wx_confirm_send_btn
+                wx_xml,                    # wx_stay_in_wechat_btn
+                wx_xml,                    # wx_open_shared_card
+                wx_xml,                    # return to lynkco foreground check -> app_start
+                explore_scrolled_xml,      # _read_mine_metrics
+            ],
+            current_app={"package": "com.lynkco.customer", "activity": ".Main"},
+        )
+        raw.window_size.return_value = (1344, 2992)
+        shell_cmds: list[str] = []
+        orig_shell = raw.shell.side_effect
+
+        def tracking_shell(cmd: str) -> str:
+            shell_cmds.append(cmd)
+            return orig_shell(cmd)
+
+        raw.shell.side_effect = tracking_shell
+
+        rules_doc = config.load_rules(config.DEFAULT_RULES_FILE)
+        ctrl = device.DeviceController("46111FDAS001FR", raw)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = config.UIAutoConfig(
+                serial="46111FDAS001FR",
+                app_package="com.lynkco.customer",
+                rules_file=config.DEFAULT_RULES_FILE,
+                step_timeout=0.0,
+                max_popup_dismiss=2,
+                max_fallback_retries=1,
+                dumps_dir=tmp_path / "ui_dumps",
+                runs_dir=tmp_path / "ui_runs",
+            )
+            wf = workflow.UIWorkflowRunner(
+                ctrl,
+                cfg,
+                rules_doc,
+                poll_interval=0.0,
+                sleep_fn=lambda _: None,
+            )
+            res = wf.run(do_share=True, do_notify=False)
+
+            dump_dirs = list(
+                (tmp_path / "ui_dumps").glob("*unknown_blocker_open_share_card_0_tap_post_share_icon")
+            )
+            self.assertEqual(len(dump_dirs), 1)
+            dumped_xml = (dump_dirs[0] / "hierarchy.xml").read_text(encoding="utf-8")
+            self.assertIn("视频详情无分享图标", dumped_xml)
+            self.assertNotIn("ll_parent", dumped_xml)
+
+        self.assertEqual(res["status"], "success")
+        self.assertEqual(res["share"]["status"], "shared")
+        self.assertTrue(any(c.startswith("input swipe ") for c in shell_cmds))
+        click_coords = [c.args for c in raw.click.call_args_list]
+        self.assertIn((672, 2243), click_coords)  # Card A
+        self.assertIn((672, 1900), click_coords)  # Card B (Card A skipped by fingerprint)
+        self.assertIn((1133, 2766), click_coords)  # \ue61b on Card B
+
+    def test_execute_step_sequence_dumps_first_timeout_before_press_back(self) -> None:
+        blocked_detail_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            '<hierarchy><node package="com.lynkco.customer" bounds="[0,0][1344,2992]">'
+            '<node text="首次超时页面现场" bounds="[100,400][800,500]" clickable="false" />'
+            "</node></hierarchy>"
+        )
+        recovered_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            '<hierarchy><node package="com.lynkco.customer" bounds="[0,0][1344,2992]">'
+            '<node resource-id="com.lynkco.customer:id/target" text="恢复目标" bounds="[100,500][400,600]" clickable="true" />'
+            "</node></hierarchy>"
+        )
+        raw = _make_mock_raw_device(
+            xml_sequence=[
+                blocked_detail_xml,  # attempt 0 wait -> misses (popup_dismiss_rules=[] skips intercept dump)
+                blocked_detail_xml,  # first_timeout dump BEFORE press_back
+                recovered_xml,       # attempt 1 wait -> hits target
+            ]
+        )
+        ctrl = device.DeviceController("46111FDAS001FR", raw)
+        rules_doc = {
+            "schema_version": 1,
+            "app_package": "com.lynkco.customer",
+            "popup_dismiss_rules": [],
+            "steps": {
+                "demo_step": [{"name": "target", "resource_id": "com.lynkco.customer:id/target"}]
+            },
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dumps_dir = tmp_path / "ui_dumps"
+            saw_dump_before_back: list[bool] = []
+
+            def check_dump_on_press(key: str) -> None:
+                dirs = list(dumps_dir.glob("*unknown_blocker_demo_step_first_timeout_target"))
+                saw_dump_before_back.append(len(dirs) == 1)
+
+            raw.press.side_effect = check_dump_on_press
+            cfg = config.UIAutoConfig(
+                serial="46111FDAS001FR",
+                app_package="com.lynkco.customer",
+                rules_file=config.DEFAULT_RULES_FILE,
+                step_timeout=0.0,
+                max_popup_dismiss=1,
+                max_fallback_retries=1,
+                dumps_dir=dumps_dir,
+                runs_dir=tmp_path / "ui_runs",
+            )
+            wf = workflow.UIWorkflowRunner(
+                ctrl, cfg, rules_doc, poll_interval=0.0, sleep_fn=lambda _: None
+            )
+            wf._active_run_dir = tmp_path / "run"
+            wf._active_run_dir.mkdir()
+            actions = wf._execute_step_sequence("demo_step")
+
+            self.assertEqual(saw_dump_before_back, [True])
+            dirs = list(dumps_dir.glob("*unknown_blocker_demo_step_first_timeout_target"))
+            self.assertEqual(len(dirs), 1)
+            self.assertIn("首次超时页面现场", (dirs[0] / "hierarchy.xml").read_text(encoding="utf-8"))
+
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0]["action"], "tap_node")
+        raw.click.assert_called_once_with(250, 550)
+
+    def test_daily_sign_dismisses_sign_guide_overlay_before_signing(self) -> None:
+        guide_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            '<hierarchy><node package="com.lynkco.customer" bounds="[0,0][1344,2992]">'
+            '<node resource-id="sign_task" text="" bounds="[0,1416][1344,1500]" clickable="false" />'
+            '<node text="签到按钮放在这里哦~" bounds="[657,2118][1203,2214]" clickable="false" />'
+            '<node text="sign_guide_i_know_btn_dark" bounds="[660,2268][969,2382]" clickable="false" />'
+            '<node text="立即签到" bounds="[69,2709][1269,2853]" clickable="false" />'
+            "</node></hierarchy>"
+        )
+        unsigned_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            '<hierarchy><node package="com.lynkco.customer" bounds="[0,0][1344,2992]">'
+            '<node resource-id="sign_task" text="" bounds="[0,1416][1344,1500]" clickable="false" />'
+            '<node text="立即签到" bounds="[69,2709][1269,2853]" clickable="false" />'
+            "</node></hierarchy>"
+        )
+        signed_xml = (
+            "<?xml version='1.0' encoding='UTF-8'?>"
+            '<hierarchy><node package="com.lynkco.customer" bounds="[0,0][1344,2992]">'
+            '<node resource-id="sign_task" text="" bounds="[0,1416][1344,1500]" clickable="false" />'
+            '<node text="已签到" bounds="[69,2709][1269,2853]" clickable="false" />'
+            "</node></hierarchy>"
+        )
+        raw = _make_mock_raw_device(
+            xml_sequence=[
+                guide_xml,     # already_on_sign check -> True
+                guide_xml,     # idempotent loop iter 1 -> dismisses guide
+                unsigned_xml,  # idempotent loop iter 2 -> matches 立即签到
+                signed_xml,    # sign_success_markers -> 已签到
+            ]
+        )
+        ctrl = device.DeviceController("46111FDAS001FR", raw)
+        rules_doc = config.load_rules(config.DEFAULT_RULES_FILE)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = config.UIAutoConfig(
+                serial="46111FDAS001FR",
+                app_package="com.lynkco.customer",
+                rules_file=config.DEFAULT_RULES_FILE,
+                step_timeout=1.0,
+                max_popup_dismiss=2,
+                max_fallback_retries=1,
+                dumps_dir=tmp_path / "ui_dumps",
+                runs_dir=tmp_path / "ui_runs",
+            )
+            wf = workflow.UIWorkflowRunner(
+                ctrl, cfg, rules_doc, poll_interval=0.0, sleep_fn=lambda _: None
+            )
+            sign_res = wf._run_daily_sign()
+
+        self.assertEqual(sign_res["status"], "signed")
+        self.assertEqual(
+            [c.args for c in raw.click.call_args_list],
+            [(814, 2325), (669, 2781)],
+        )
+
+    def test_swipe_ratio_enforces_lock_guard_and_sends_input_swipe(self) -> None:
+        raw_unlocked = _make_mock_raw_device(screen_on=True)
+        raw_unlocked.window_size.return_value = (1344, 2992)
+        cmds_unlocked: list[str] = []
+        orig_shell = raw_unlocked.shell.side_effect
+
+        def capture_shell(cmd: str) -> str:
+            cmds_unlocked.append(cmd)
+            return orig_shell(cmd)
+
+        raw_unlocked.shell.side_effect = capture_shell
+        ctrl_unlocked = device.DeviceController("46111FDAS001FR", raw_unlocked)
+        ctrl_unlocked.swipe_ratio(0.5, 0.78, 0.5, 0.24, duration_ms=350, reason="next_card")
+        self.assertIn("input swipe 672 2333 672 718 350", cmds_unlocked)
+
+        raw_locked = _make_mock_raw_device(screen_on=False)
+        cmds_locked: list[str] = []
+        orig_locked_shell = raw_locked.shell.side_effect
+
+        def capture_locked_shell(cmd: str) -> str:
+            cmds_locked.append(cmd)
+            return orig_locked_shell(cmd)
+
+        raw_locked.shell.side_effect = capture_locked_shell
+        ctrl_locked = device.DeviceController("46111FDAS001FR", raw_locked)
+        with self.assertRaises(device.DeviceLockedError):
+            ctrl_locked.swipe_ratio(0.5, 0.78, 0.5, 0.24, duration_ms=350, reason="locked")
+        self.assertFalse(any(c.startswith("input swipe ") for c in cmds_locked))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -31,8 +31,11 @@ from .selectors import (
     SelectorRule,
     collect_all_rules,
     extract_foreground_package,
+    find_matching_nodes_in_xml,
     match_rule_in_xml,
     match_rules_in_xml,
+    parse_bounds,
+    parse_hierarchy_xml,
     parse_popup_rules,
     parse_rule_list,
     render_dry_run_preview,
@@ -43,6 +46,48 @@ from .unlock import (
     lock_screen_if_needed,
     unlock_device_if_needed,
 )
+
+_SIGN_GUIDE_DISMISS_RULE = SelectorRule(
+    name="dismiss_sign_guide",
+    text_regex=r"^sign_guide_i_know_btn",
+    clickable_only=False,
+)
+
+
+def _extract_card_fingerprint(
+    xml_text: str,
+    *,
+    resource_id: str,
+    bounds: tuple[int, int, int, int],
+) -> str:
+    """从探索流卡片节点及其子孙节点提取用于去重的文本指纹。"""
+    root = parse_hierarchy_xml(xml_text)
+    if root is None:
+        return f"{resource_id}@{bounds}"
+
+    target_elem = None
+    for node in root.iter("node"):
+        if resource_id and node.attrib.get("resource-id", "") != resource_id:
+            continue
+        if parse_bounds(node.attrib.get("bounds", "")) == bounds:
+            target_elem = node
+            break
+
+    if target_elem is None:
+        return f"{resource_id}@{bounds}"
+
+    texts: list[str] = []
+    seen: set[str] = set()
+    for child in target_elem.iter("node"):
+        txt = child.attrib.get("text", "").strip()
+        if not txt or txt in ("关注", "已关注") or txt in seen:
+            continue
+        seen.add(txt)
+        texts.append(txt)
+
+    if texts:
+        return " | ".join(texts)[:120]
+    return f"{resource_id}@{bounds}"
 
 
 def build_ui_markdown_report(result: dict[str, Any]) -> str:
@@ -301,12 +346,12 @@ class UIWorkflowRunner:
         except Exception as exc:
             logger.debug("归档失败截屏时出错: {}", exc)
 
-    def _wait_for_any_rule(
+    def _wait_for_any_rule_with_xml(
         self, rules: list[SelectorRule], timeout: float
-    ) -> tuple[SelectorRule | None, MatchedNode | None]:
+    ) -> tuple[SelectorRule | None, MatchedNode | None, str]:
         active = [r for r in rules if not r.is_empty()]
         if not active:
-            return None, None
+            return None, None, ""
 
         deadline = time.monotonic() + max(0.0, timeout)
         while True:
@@ -314,11 +359,17 @@ class UIWorkflowRunner:
             for rule in active:
                 hits = match_rules_in_xml(xml_text, [rule])
                 if hits:
-                    return rule, hits[0]
+                    return rule, hits[0], xml_text
             if time.monotonic() >= deadline:
-                return None, None
+                return None, None, xml_text
             if self.poll_interval > 0:
                 self.sleep(self.poll_interval)
+
+    def _wait_for_any_rule(
+        self, rules: list[SelectorRule], timeout: float
+    ) -> tuple[SelectorRule | None, MatchedNode | None]:
+        rule, hit, _ = self._wait_for_any_rule_with_xml(rules, timeout)
+        return rule, hit
 
     def _dismiss_popups(self, stage: str = "general", xml_text: str | None = None) -> int:
         run_dir = self._active_run_dir or self.config.runs_dir
@@ -356,7 +407,14 @@ class UIWorkflowRunner:
             metrics["energy"] = energy_hit.text
         return metrics
 
-    def _execute_step_sequence(self, step_key: str) -> list[dict[str, Any]]:
+    def _execute_step_sequence(
+        self,
+        step_key: str,
+        *,
+        allow_back_retry: bool = True,
+        dump_on_failure: bool = True,
+        _capture_last_xml: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
         steps_map = self.rules_doc.get("steps") or {}
         rules = [
             r for r in parse_rule_list(steps_map.get(step_key), prefix=step_key) if not r.is_empty()
@@ -404,9 +462,14 @@ class UIWorkflowRunner:
             # 步骤前预清理（受白名单保护，不影响签到页/微信分享弹窗）
             self._dismiss_popups(stage=f"pre_{step_key}_{rule.name}")
 
+            first_timeout_dumped = False
             for attempt in range(self.config.max_fallback_retries + 1):
-                _, matched_node = self._wait_for_any_rule([rule], timeout=self.config.step_timeout)
+                _, matched_node, matched_xml = self._wait_for_any_rule_with_xml(
+                    [rule], timeout=self.config.step_timeout
+                )
                 if matched_node is not None:
+                    if _capture_last_xml is not None:
+                        _capture_last_xml.append(matched_xml)
                     self.device.tap_node(matched_node)
                     executed.append(
                         {"rule": rule.name, "action": "tap_node", "node": matched_node.to_dict()}
@@ -418,8 +481,12 @@ class UIWorkflowRunner:
                 # 超时后优先尝试弹窗清障并立即重查一次，不先消耗 press_back
                 cleared_on_timeout = self._dismiss_popups(stage=f"timeout_{step_key}_{rule.name}")
                 if cleared_on_timeout > 0:
-                    _, retry_node = self._wait_for_any_rule([rule], timeout=self.config.step_timeout)
+                    _, retry_node, retry_xml = self._wait_for_any_rule_with_xml(
+                        [rule], timeout=self.config.step_timeout
+                    )
                     if retry_node is not None:
+                        if _capture_last_xml is not None:
+                            _capture_last_xml.append(retry_xml)
                         self.device.tap_node(retry_node)
                         executed.append(
                             {
@@ -452,7 +519,13 @@ class UIWorkflowRunner:
                         self.sleep(rule.wait_after_sec)
                     break
 
-                if attempt < self.config.max_fallback_retries:
+                if allow_back_retry and attempt < self.config.max_fallback_retries:
+                    if not first_timeout_dumped:
+                        # 首次超时且未命中已知弹窗时，先保留真实超时页面现场，再触发 press_back
+                        self.popup_interceptor.dump_unknown_blocker(
+                            stage=f"{step_key}_first_timeout", step_name=rule.name
+                        )
+                        first_timeout_dumped = True
                     self.device.press_back(
                         reason=f"step={step_key} 未找到节点 {rule.name}，尝试返回恢复 ({attempt + 1})"
                     )
@@ -467,9 +540,10 @@ class UIWorkflowRunner:
                                 self.sleep(rules[0].wait_after_sec)
                 else:
                     # 最终超时且无已知弹窗规则命中 -> 自动 dump 未知阻塞弹窗现场至 workspace/ui_dumps/
-                    self.popup_interceptor.dump_unknown_blocker(
-                        stage=step_key, step_name=rule.name
-                    )
+                    if dump_on_failure:
+                        self.popup_interceptor.dump_unknown_blocker(
+                            stage=step_key, step_name=rule.name
+                        )
                     raise RuntimeError(
                         f"步骤 '{step_key}' 等待节点 '{rule.name}' 超时（{self.config.step_timeout}s）"
                     )
@@ -511,8 +585,21 @@ class UIWorkflowRunner:
         if idempotent_rules:
             deadline = time.monotonic() + max(0.0, self.config.step_timeout)
             sign_btn_hit: MatchedNode | None = None
+            guide_dismissed = 0
             while True:
                 xml_text = self.device.dump_hierarchy(compressed=False)
+                if guide_dismissed < 2:
+                    guide_hit = match_rule_in_xml(xml_text, _SIGN_GUIDE_DISMISS_RULE)
+                    if guide_hit is not None:
+                        logger.info(
+                            "检测到签到页新手引导遮罩（{}），点击关闭后继续签到检查",
+                            guide_hit.text or guide_hit.rule_name,
+                        )
+                        self.device.tap_node(guide_hit)
+                        guide_dismissed += 1
+                        if self.poll_interval > 0:
+                            self.sleep(max(0.8, self.poll_interval))
+                        continue
                 already_hits = match_rules_in_xml(xml_text, idempotent_rules)
                 if already_hits:
                     return {
@@ -571,6 +658,120 @@ class UIWorkflowRunner:
             "actions": open_actions + sign_actions,
         }
 
+    def _return_to_explore_feed(
+        self,
+        explore_tab_rule: SelectorRule | None,
+        post_card_rule: SelectorRule,
+        attempt: int,
+    ) -> None:
+        xml_text = self.device.dump_hierarchy(compressed=False)
+        if match_rule_in_xml(xml_text, post_card_rule) is not None:
+            return
+
+        for _ in range(2):
+            if (
+                explore_tab_rule is not None
+                and match_rule_in_xml(xml_text, explore_tab_rule) is not None
+            ):
+                break
+            self.device.press_back(
+                reason=f"退出不可分享帖子页，返回探索页尝试下一张卡片 ({attempt})"
+            )
+            if self.poll_interval > 0:
+                self.sleep(max(1.0, self.poll_interval))
+            self._dismiss_popups(stage=f"return_explore_{attempt}")
+            xml_text = self.device.dump_hierarchy(compressed=False)
+            if match_rule_in_xml(xml_text, post_card_rule) is not None:
+                return
+
+        cur_pkg = extract_foreground_package(xml_text)
+        if self.config.app_package and cur_pkg and cur_pkg != self.config.app_package:
+            self.device.app_start(self.config.app_package)
+            if self.poll_interval > 0:
+                self.sleep(min(2.0, self.poll_interval * 2))
+            xml_text = self.device.dump_hierarchy(compressed=False)
+
+        if explore_tab_rule is not None and match_rule_in_xml(xml_text, post_card_rule) is None:
+            tab_hit = match_rule_in_xml(xml_text, explore_tab_rule)
+            if tab_hit is not None:
+                self.device.tap_node(tab_hit)
+                if explore_tab_rule.wait_after_sec > 0:
+                    self.sleep(explore_tab_rule.wait_after_sec)
+
+    def _scroll_and_tap_next_post_card(
+        self,
+        post_card_rule: SelectorRule,
+        tried_fingerprints: set[str],
+        attempt: int,
+    ) -> dict[str, Any]:
+        try:
+            _, screen_h = self.device.window_size()
+        except Exception:
+            screen_h = 0
+
+        pool: list[MatchedNode] = []
+        last_xml = ""
+        for _ in range(2):
+            self.device.swipe_ratio(
+                0.5,
+                0.78,
+                0.5,
+                0.24,
+                duration_ms=350,
+                reason=f"下滑探索流切换下一张帖子卡片 ({attempt})",
+            )
+            if self.poll_interval > 0:
+                self.sleep(max(1.2, self.poll_interval))
+            self._dismiss_popups(stage=f"post_scroll_{attempt}")
+            last_xml = self.device.dump_hierarchy(compressed=False)
+            candidates = find_matching_nodes_in_xml(last_xml, post_card_rule)
+            if screen_h > 0:
+                safe = [
+                    c
+                    for c in candidates
+                    if int(screen_h * 0.16) <= c.center[1] <= int(screen_h * 0.90)
+                    and (c.bounds[3] - c.bounds[1]) >= 80
+                ]
+                pool = safe or candidates
+            else:
+                pool = candidates
+
+            for cand in pool:
+                fp = _extract_card_fingerprint(
+                    last_xml, resource_id=cand.resource_id, bounds=cand.bounds
+                )
+                if fp not in tried_fingerprints:
+                    tried_fingerprints.add(fp)
+                    self.device.tap_node(cand)
+                    if post_card_rule.wait_after_sec > 0:
+                        self.sleep(post_card_rule.wait_after_sec)
+                    return {
+                        "rule": post_card_rule.name,
+                        "action": "tap_next_post_card",
+                        "attempt": attempt,
+                        "card_fingerprint": fp,
+                        "node": cand.to_dict(),
+                    }
+
+        if pool:
+            cand = pool[-1]
+            fp = _extract_card_fingerprint(
+                last_xml, resource_id=cand.resource_id, bounds=cand.bounds
+            )
+            tried_fingerprints.add(fp)
+            self.device.tap_node(cand)
+            if post_card_rule.wait_after_sec > 0:
+                self.sleep(post_card_rule.wait_after_sec)
+            return {
+                "rule": post_card_rule.name,
+                "action": "tap_next_post_card",
+                "attempt": attempt,
+                "card_fingerprint": fp,
+                "node": cand.to_dict(),
+            }
+
+        raise RuntimeError("下滑探索流后未找到可点击的候选帖子卡片")
+
     def _run_post_share(self) -> dict[str, Any]:
         steps_map = self.rules_doc.get("steps") or {}
         pages_map = self.rules_doc.get("pages") or {}
@@ -586,6 +787,19 @@ class UIWorkflowRunner:
                 if self.poll_interval > 0:
                     self.sleep(max(1.0, self.poll_interval))
 
+        open_post_rules = [
+            r for r in parse_rule_list(steps_map.get("open_post"), prefix="open_post") if not r.is_empty()
+        ]
+        open_share_rules = [
+            r
+            for r in parse_rule_list(steps_map.get("open_share"), prefix="open_share")
+            if not r.is_empty()
+        ]
+        if not open_post_rules:
+            self._execute_step_sequence("open_post")
+        if not open_share_rules:
+            self._execute_step_sequence("open_share")
+
         success_rules = [
             r
             for r in parse_rule_list(steps_map.get("share_success_markers"), prefix="share_success")
@@ -593,8 +807,64 @@ class UIWorkflowRunner:
         ]
 
         actions: list[dict[str, Any]] = []
-        for step_key in ("open_post", "open_share", "complete_share"):
-            actions.extend(self._execute_step_sequence(step_key))
+        post_card_rule = open_post_rules[-1]
+        explore_tab_rule = open_post_rules[0] if len(open_post_rules) > 1 else None
+        tried_fingerprints: set[str] = set()
+        max_post_attempts = max(1, self.config.max_fallback_retries + 1)
+
+        for card_attempt in range(max_post_attempts):
+            if card_attempt == 0:
+                captured_open_xml: list[str] = []
+                actions.extend(
+                    self._execute_step_sequence("open_post", _capture_last_xml=captured_open_xml)
+                )
+                if actions and isinstance(actions[-1].get("node"), dict) and captured_open_xml:
+                    node_info = actions[-1]["node"]
+                    raw_bounds = node_info.get("bounds")
+                    if isinstance(raw_bounds, list) and len(raw_bounds) == 4:
+                        fp = _extract_card_fingerprint(
+                            captured_open_xml[-1],
+                            resource_id=str(node_info.get("resource_id") or ""),
+                            bounds=tuple(int(v) for v in raw_bounds),
+                        )
+                        tried_fingerprints.add(fp)
+            else:
+                self._return_to_explore_feed(explore_tab_rule, post_card_rule, card_attempt)
+                actions.append(
+                    self._scroll_and_tap_next_post_card(
+                        post_card_rule, tried_fingerprints, card_attempt
+                    )
+                )
+
+            try:
+                share_open_actions = self._execute_step_sequence(
+                    "open_share",
+                    allow_back_retry=False,
+                    dump_on_failure=False,
+                )
+                actions.extend(share_open_actions)
+                break
+            except RuntimeError as exc:
+                dump_stage = (
+                    "open_share"
+                    if card_attempt == max_post_attempts - 1
+                    else f"open_share_card_{card_attempt}"
+                )
+                self.popup_interceptor.dump_unknown_blocker(
+                    stage=dump_stage,
+                    step_name=open_share_rules[0].name,
+                )
+                if card_attempt < max_post_attempts - 1:
+                    logger.warning(
+                        "当前帖子未匹配到分享入口，准备退出并尝试下一张帖子卡片 ({}/{}): {}",
+                        card_attempt + 1,
+                        max_post_attempts,
+                        exc,
+                    )
+                    continue
+                raise
+
+        actions.extend(self._execute_step_sequence("complete_share"))
 
         if self.config.app_package:
             cur_pkg = self.device.get_foreground_package()

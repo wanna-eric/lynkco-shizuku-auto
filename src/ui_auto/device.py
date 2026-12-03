@@ -420,6 +420,36 @@ class DeviceController:
         logger.warning("触发返回键兜底操作: reason={}", reason)
         self._d.press("back")
 
+    def swipe_ratio(
+        self,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        *,
+        duration_ms: int = 350,
+        reason: str = "",
+    ) -> None:
+        self.ensure_unlocked_or_abort()
+        width, height = self.window_size()
+        sx, sy = int(width * x1), int(height * y1)
+        ex, ey = int(width * x2), int(height * y2)
+        dur = max(50, int(duration_ms))
+        logger.info(
+            "按比例滑动屏幕: ({:.3f}, {:.3f})->({:.3f}, {:.3f}) [({}, {})->({}, {}) {}ms] reason={}",
+            x1,
+            y1,
+            x2,
+            y2,
+            sx,
+            sy,
+            ex,
+            ey,
+            dur,
+            reason,
+        )
+        self.shell(f"input swipe {sx} {sy} {ex} {ey} {dur}")
+
     def wake_screen(self) -> None:
         """通过 KEYCODE_WAKEUP (224) 幂等唤醒屏幕（已亮屏时不会误息屏）。"""
         self.shell("input keyevent 224")

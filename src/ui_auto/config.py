@@ -147,7 +147,7 @@ def load_ui_config(
         serial=serial,
         app_package=app_package,
         rules_file=rules_file,
-        step_timeout=_parse_positive_float("UI_STEP_TIMEOUT", 15.0),
+        step_timeout=_parse_positive_float("UI_STEP_TIMEOUT", 20.0),
         max_popup_dismiss=_parse_non_negative_int("UI_MAX_POPUP_DISMISS", 5),
         max_fallback_retries=_parse_non_negative_int("UI_MAX_FALLBACK_RETRIES", 2),
         dumps_dir=workspace / "ui_dumps",
