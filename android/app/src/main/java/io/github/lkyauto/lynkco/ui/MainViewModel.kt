@@ -1,0 +1,380 @@
+package io.github.lkyauto.lynkco.ui
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import io.github.lkyauto.lynkco.AppContainer
+import io.github.lkyauto.lynkco.a11y.LynkCoAccessibilityService
+import io.github.lkyauto.lynkco.calibration.CalibrationPoint
+import io.github.lkyauto.lynkco.calibration.CalibrationProfile
+import io.github.lkyauto.lynkco.calibration.WeChatStep
+import io.github.lkyauto.lynkco.engine.WorkflowRunOptions
+import io.github.lkyauto.lynkco.scheduler.DailyAlarmScheduler
+import io.github.lkyauto.lynkco.shizuku.ShizukuCapabilityProbe
+import io.github.lkyauto.lynkco.state.AppConfig
+import io.github.lkyauto.lynkco.state.DailyDoneCheck
+import io.github.lkyauto.lynkco.state.RunRecord
+import io.github.lkyauto.lynkco.state.ShareMode
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.time.Instant
+import java.time.LocalDate
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+
+data class UiState(
+    val config: AppConfig = AppConfig(),
+    val todayDone: DailyDoneCheck = DailyDoneCheck(false, LocalDate.now().toString()),
+    val shizukuInstalled: Boolean = false,
+    val shizukuRunning: Boolean = false,
+    val shizukuGranted: Boolean = false,
+    val manualA11yConnected: Boolean = false,
+    val capabilityProbe: ShizukuCapabilityProbe? = null,
+    val hasNotificationPermission: Boolean = true,
+    val canScheduleExactAlarms: Boolean = true,
+    val ignoringBatteryOptimizations: Boolean = false,
+    val nextTriggerText: String = "未开启定时",
+    val isRunning: Boolean = false,
+    val liveStage: String = "",
+    val lastRunResult: RunRecord? = null,
+    val recentRuns: List<RunRecord> = emptyList(),
+    val calibrationProfile: CalibrationProfile? = null,
+    val currentScreenSize: Pair<Int, Int> = 0 to 0,
+    val calibrationCaptureFiles: Map<Int, Long> = emptyMap(),
+    val activeRulesRaw: String = "",
+    val hasRulesOverride: Boolean = false,
+    val rulesWarnings: List<String> = emptyList(),
+    val statusBanner: String = "",
+    val showOnboardingOverride: Boolean = false
+)
+
+class MainViewModel(
+    private val container: AppContainer
+) : ViewModel() {
+
+    private val _state = MutableStateFlow(UiState())
+    val state: StateFlow<UiState> = _state.asStateFlow()
+
+    init {
+        refreshAll()
+    }
+
+    fun refreshAll() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ctx = container.appContext
+            val cfg = container.configStore.load()
+            val requireShare = cfg.shareMode != ShareMode.SIGN_ONLY
+            val todayCheck = container.dailyDoneStore.isDoneToday(LocalDate.now(), requireShare)
+            val recent = container.runArchiveStore.listRecent()
+            val cal = container.calibrationStore.load()
+            val rulesRaw = container.rulesRepository.readActiveRawJson()
+            val rulesParsed = runCatching { container.rulesRepository.load() }.getOrNull()
+            val shizukuInstalled = container.shizukuBridge.isShizukuInstalled()
+            val shizukuRunning = container.shizukuBridge.isBinderAlive()
+            val shizukuGranted = container.shizukuBridge.hasShizukuPermission()
+            val a11yConnected = LynkCoAccessibilityService.backend.isConnected
+
+            val notifGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+            } else {
+                true
+            }
+            val exactAlarmOk = container.alarmScheduler.canScheduleExactAlarms()
+            val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val batteryIgnored = pm?.isIgnoringBatteryOptimizations(ctx.packageName) ?: false
+
+            val metrics = ctx.resources.displayMetrics
+            val screenSize = metrics.widthPixels to metrics.heightPixels
+
+            val nextText = if (cfg.scheduleEnabled) {
+                val trigger = DailyAlarmScheduler.computeNextTriggerMillis(
+                    cfg.scheduleHour,
+                    cfg.scheduleMinute,
+                    ZonedDateTime.now()
+                )
+                val dt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(trigger), ZoneId.systemDefault())
+                dt.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+            } else {
+                "未开启定时"
+            }
+
+            val captureMap = WeChatStep.entries.associate { step ->
+                val f = container.calibrationSession.getCaptureFile(step)
+                step.index to (if (f.exists()) f.lastModified() else 0L)
+            }
+
+            _state.update {
+                it.copy(
+                    config = cfg,
+                    todayDone = todayCheck,
+                    shizukuInstalled = shizukuInstalled,
+                    shizukuRunning = shizukuRunning,
+                    shizukuGranted = shizukuGranted,
+                    manualA11yConnected = a11yConnected,
+                    hasNotificationPermission = notifGranted,
+                    canScheduleExactAlarms = exactAlarmOk,
+                    ignoringBatteryOptimizations = batteryIgnored,
+                    nextTriggerText = nextText,
+                    recentRuns = recent,
+                    calibrationProfile = cal,
+                    currentScreenSize = screenSize,
+                    calibrationCaptureFiles = captureMap,
+                    activeRulesRaw = rulesRaw,
+                    hasRulesOverride = container.rulesRepository.hasOverride(),
+                    rulesWarnings = rulesParsed?.warnings.orEmpty()
+                )
+            }
+        }
+    }
+
+    fun clearBanner() {
+        _state.update { it.copy(statusBanner = "") }
+    }
+
+    fun setBanner(msg: String) {
+        _state.update { it.copy(statusBanner = msg) }
+    }
+
+    fun openOnboarding() {
+        _state.update { it.copy(showOnboardingOverride = true) }
+    }
+
+    fun finishOnboarding() {
+        updateConfig { it.copy(onboardingCompleted = true) }
+        _state.update { it.copy(showOnboardingOverride = false) }
+    }
+
+    fun requestShizukuPermission() {
+        runCatching { container.shizukuBridge.requestPermission() }
+            .onFailure { setBanner("请求 Shizuku 授权失败: ${it.message}") }
+    }
+
+    fun probeShizukuCapabilities() {
+        viewModelScope.launch(Dispatchers.IO) {
+            setBanner("正在通过 Shizuku 探测安全设置与模拟点击能力...")
+            val probe = container.shizukuBridge.probeCapabilities(LynkCoAccessibilityService.backend.isConnected)
+            _state.update {
+                it.copy(
+                    capabilityProbe = probe,
+                    shizukuRunning = probe.shizukuRunning,
+                    shizukuGranted = probe.permissionGranted,
+                    statusBanner = probe.detail
+                )
+            }
+        }
+    }
+
+    fun updateConfig(transform: (AppConfig) -> AppConfig) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val updated = container.configStore.update(transform)
+            if (updated.scheduleEnabled) {
+                container.alarmScheduler.scheduleNextDaily(updated)
+            } else {
+                container.alarmScheduler.cancelAll()
+            }
+            refreshAll()
+        }
+    }
+
+    fun resetPinCircuitBreaker() {
+        viewModelScope.launch(Dispatchers.IO) {
+            container.unlockController.resetPinCircuitBreaker()
+            setBanner("已解除 PIN 自动解锁熔断，下次锁屏时可正常单次尝试")
+            refreshAll()
+        }
+    }
+
+    fun testUnlockIn5Seconds() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cfg = container.configStore.load()
+            if (!container.shizukuBridge.isShizukuAliveAndAuthorized()) {
+                setBanner("请先启动并授权 Shizuku 后再进行解锁实测")
+                return@launch
+            }
+            setBanner("5 秒后将自动息屏并实测解锁，请勿触碰屏幕...")
+            delay(5_000L)
+            container.unlockController.resetPinCircuitBreaker()
+            runCatching {
+                container.deviceController.sleepScreen()
+                delay(1_800L)
+                val outcome = container.unlockController.unlockIfNeeded(container.configStore.load())
+                setBanner("解锁实测成功：${outcome.detail}")
+            }.onFailure { err ->
+                setBanner("解锁实测未通过：${err.message}")
+            }
+            refreshAll()
+        }
+    }
+
+    fun runWorkflowNow(forceRun: Boolean = false, signOnlyOverride: Boolean = false) {
+        if (_state.value.isRunning) {
+            setBanner("已有任务正在运行，请等待完成")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(isRunning = true, liveStage = "INIT", statusBanner = "任务已启动...") }
+            try {
+                val engine = container.createWorkflowEngine { stage ->
+                    _state.update { it.copy(liveStage = stage) }
+                }
+                val record = engine.run(
+                    WorkflowRunOptions(
+                        forceRun = forceRun,
+                        signOnlyOverride = signOnlyOverride,
+                        sendNotifications = true,
+                        triggeredByAlarm = false
+                    )
+                )
+                val summary = when (record.status) {
+                    "success" -> "执行成功：签到(${record.signStatus}) / 分享(${record.shareStatus})"
+                    "skipped" -> "今日已完成，已按当日锁跳过"
+                    else -> "执行失败：${record.error}"
+                }
+                _state.update { it.copy(lastRunResult = record, statusBanner = summary) }
+            } catch (e: Throwable) {
+                _state.update { it.copy(statusBanner = "运行异常：${e.message}") }
+            } finally {
+                _state.update { it.copy(isRunning = false, liveStage = "") }
+                refreshAll()
+            }
+        }
+    }
+
+    fun testNotificationChannel(channel: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cfg = container.configStore.load()
+            val res = container.notificationDispatcher.testChannel(cfg, channel)
+            val msg = when {
+                res.sent -> "[$channel] 测试推送发送成功"
+                res.skipped -> "[$channel] 未填写 Key / Webhook，已跳过"
+                else -> "[$channel] 测试推送失败：${res.error}"
+            }
+            setBanner(msg)
+        }
+    }
+
+    fun startCalibrationNotificationGuide(openLynkCo: Boolean = true) {
+        viewModelScope.launch(Dispatchers.IO) {
+            container.calibrationSession.startNotificationGuide(1)
+            if (openLynkCo && container.shizukuBridge.isShizukuAliveAndAuthorized()) {
+                runCatching { container.deviceController.startApp("com.lynkco.customer") }
+            }
+            setBanner("已开启通知栏 4 步截屏引导：在微信对应界面下拉通知栏点击「截取步骤 X/4」即可")
+            refreshAll()
+        }
+    }
+
+    fun cancelCalibrationNotificationGuide() {
+        container.calibrationSession.cancelNotificationGuide()
+        setBanner("已结束微信标定截屏引导")
+    }
+
+    fun importCalibrationImage(step: WeChatStep, uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val target = container.calibrationSession.getCaptureFile(step)
+                container.appContext.contentResolver.openInputStream(uri)?.use { input ->
+                    target.outputStream().use { output -> input.copyTo(output) }
+                } ?: error("无法读取所选图片")
+                setBanner("已导入步骤 ${step.index} 截图")
+            }.onFailure { e ->
+                setBanner("导入截图失败: ${e.message}")
+            }
+            refreshAll()
+        }
+    }
+
+    fun getCalibrationCaptureFile(step: WeChatStep): File =
+        container.calibrationSession.getCaptureFile(step)
+
+    fun saveCalibrationPoints(points: Map<Int, CalibrationPoint>, imageWidth: Int, imageHeight: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val screen = _state.value.currentScreenSize
+            val calW = if (imageWidth > 0) imageWidth else screen.first.coerceAtLeast(1080)
+            val calH = if (imageHeight > 0) imageHeight else screen.second.coerceAtLeast(2400)
+            val profile = CalibrationProfile(
+                points = points,
+                calibratedWidth = calW,
+                calibratedHeight = calH,
+                updatedAtIso = OffsetDateTime.now().toString()
+            )
+            container.calibrationStore.save(profile)
+            setBanner("已保存微信 4 点标定（基准分辨率 ${calW}x${calH}）")
+            refreshAll()
+        }
+    }
+
+    fun clearCalibration() {
+        viewModelScope.launch(Dispatchers.IO) {
+            container.calibrationStore.clear()
+            container.calibrationSession.clearCaptures()
+            setBanner("已清除本机微信标定数据")
+            refreshAll()
+        }
+    }
+
+    fun saveRulesOverride(rawJson: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val parsed = container.rulesRepository.saveOverride(rawJson)
+                val warn = if (parsed.warnings.isNotEmpty()) {
+                    "（注意：${parsed.warnings.size} 条微信硬编码坐标已自动剥离）"
+                } else {
+                    ""
+                }
+                setBanner("规则热更新保存成功$warn")
+            }.onFailure { e ->
+                setBanner("规则校验失败，未保存：${e.message}")
+            }
+            refreshAll()
+        }
+    }
+
+    fun resetRulesToDefault() {
+        viewModelScope.launch(Dispatchers.IO) {
+            container.rulesRepository.resetToDefault()
+            setBanner("已恢复内置默认规则")
+            refreshAll()
+        }
+    }
+
+    fun clearRunHistory() {
+        viewModelScope.launch(Dispatchers.IO) {
+            container.runArchiveStore.clearAll()
+            container.dailyDoneStore.clearToday()
+            setBanner("已清理全部历史运行归档与今日完成锁")
+            refreshAll()
+        }
+    }
+
+    suspend fun exportDiagnosticZip(runId: String): File = withContext(Dispatchers.IO) {
+        val outDir = File(container.appContext.cacheDir, "exports").apply { mkdirs() }
+        val outZip = File(outDir, "lynkco_diag_${runId}.zip")
+        container.runArchiveStore.exportDiagnosticZip(runId, outZip)
+    }
+
+    fun getRunDir(runId: String): File = container.runArchiveStore.getRunDir(runId)
+
+    class Factory(private val container: AppContainer) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+            return MainViewModel(container) as T
+        }
+    }
+}

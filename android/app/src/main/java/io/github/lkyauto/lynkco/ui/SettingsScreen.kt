@@ -1,0 +1,325 @@
+package io.github.lkyauto.lynkco.ui
+
+import android.content.Intent
+import android.os.Build
+import android.provider.Settings
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import io.github.lkyauto.lynkco.state.BarkMethod
+import io.github.lkyauto.lynkco.state.BouncerTrigger
+import io.github.lkyauto.lynkco.state.ShareMode
+import io.github.lkyauto.lynkco.state.UnlockMode
+
+@Composable
+fun SettingsScreen(
+    uiState: UiState,
+    viewModel: MainViewModel,
+    onOpenRulesEditor: () -> Unit
+) {
+    val context = LocalContext.current
+    val cfg = uiState.config
+    val oemGuide = remember { OemGuideHelper.guideForManufacturer(Build.MANUFACTURER) }
+
+    var hourStr by remember(cfg.scheduleHour) { mutableStateOf(cfg.scheduleHour.toString().padStart(2, '0')) }
+    var minStr by remember(cfg.scheduleMinute) { mutableStateOf(cfg.scheduleMinute.toString().padStart(2, '0')) }
+    var pinStr by remember(cfg.unlockPin) { mutableStateOf(cfg.unlockPin) }
+    var chatStr by remember(cfg.wechatTargetChat) { mutableStateOf(cfg.wechatTargetChat) }
+    var barkKey by remember(cfg.barkKey) { mutableStateOf(cfg.barkKey) }
+    var barkGroup by remember(cfg.barkGroup) { mutableStateOf(cfg.barkGroup) }
+    var feishuUrl by remember(cfg.feishuWebhook) { mutableStateOf(cfg.feishuWebhook) }
+    var dingUrl by remember(cfg.dingtalkWebhook) { mutableStateOf(cfg.dingtalkWebhook) }
+    var wecomUrl by remember(cfg.wecomWebhook) { mutableStateOf(cfg.wecomWebhook) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp)
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text("配置与规则管理", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+
+        // Schedule
+        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("定时调度", fontWeight = FontWeight.Bold)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("开启每日定时", modifier = Modifier.weight(1f))
+                    Switch(
+                        checked = cfg.scheduleEnabled,
+                        onCheckedChange = { v -> viewModel.updateConfig { it.copy(scheduleEnabled = v) } }
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = hourStr,
+                        onValueChange = { s ->
+                            hourStr = s.filter(Char::isDigit).take(2)
+                            hourStr.toIntOrNull()?.takeIf { it in 0..23 }?.let { h ->
+                                viewModel.updateConfig { it.copy(scheduleHour = h) }
+                            }
+                        },
+                        label = { Text("小时 (0-23)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f),
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = minStr,
+                        onValueChange = { s ->
+                            minStr = s.filter(Char::isDigit).take(2)
+                            minStr.toIntOrNull()?.takeIf { it in 0..59 }?.let { m ->
+                                viewModel.updateConfig { it.copy(scheduleMinute = m) }
+                            }
+                        },
+                        label = { Text("分钟 (0-59)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f),
+                        singleLine = true
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = cfg.retryOnceOnTransientError,
+                        onCheckedChange = { v -> viewModel.updateConfig { it.copy(retryOnceOnTransientError = v) } }
+                    )
+                    Text("非锁屏类临时异常 30 分钟后自动重试 1 次", style = MaterialTheme.typography.bodySmall)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = cfg.notifyOnSkip,
+                        onCheckedChange = { v -> viewModel.updateConfig { it.copy(notifyOnSkip = v) } }
+                    )
+                    Text("当日已完成跳过时也发送轻量提示", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+
+        // Unlock settings
+        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("解锁与自动息屏", fontWeight = FontWeight.Bold)
+                listOf(
+                    UnlockMode.ABORT to "锁屏跳过（安全默认）",
+                    UnlockMode.SWIPE to "无密码上滑解锁",
+                    UnlockMode.PIN to "PIN 自动解锁（单次尝试 + 跨天熔断）"
+                ).forEach { (mode, label) ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(
+                            selected = cfg.unlockMode == mode,
+                            onClick = { viewModel.updateConfig { it.copy(unlockMode = mode) } }
+                        )
+                        Text(label, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                if (cfg.unlockMode == UnlockMode.PIN) {
+                    OutlinedTextField(
+                        value = pinStr,
+                        onValueChange = { s ->
+                            pinStr = s.filter(Char::isDigit).take(12)
+                            viewModel.updateConfig { it.copy(unlockPin = pinStr) }
+                        },
+                        label = { Text("锁屏数字 PIN（Keystore 加密保存）") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(
+                            checked = cfg.bouncerTrigger == BouncerTrigger.SWIPE_UP,
+                            onCheckedChange = { swipe ->
+                                viewModel.updateConfig {
+                                    it.copy(bouncerTrigger = if (swipe) BouncerTrigger.SWIPE_UP else BouncerTrigger.KEYCODE_ENTER)
+                                }
+                            }
+                        )
+                        Text("上滑呼出密码框（取消则用确认键）", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(
+                            checked = cfg.pressEnterAfterPin,
+                            onCheckedChange = { v -> viewModel.updateConfig { it.copy(pressEnterAfterPin = v) } }
+                        )
+                        Text("输完 PIN 后按回车确认", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = { viewModel.testUnlockIn5Seconds() }) {
+                            Text("5 秒实测解锁")
+                        }
+                        if (cfg.pinCircuitBreakerTripped) {
+                            Button(onClick = { viewModel.resetPinCircuitBreaker() }) {
+                                Text("解除熔断")
+                            }
+                        }
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = cfg.lockAfterRun,
+                        onCheckedChange = { v -> viewModel.updateConfig { it.copy(lockAfterRun = v) } }
+                    )
+                    Text("自动解锁的任务完成后自动息屏", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+
+        // WeChat dual-engine share settings
+        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("微信双引擎分享策略", fontWeight = FontWeight.Bold)
+                listOf(
+                    ShareMode.SMART_OCR_FIRST to "智能模式（离线 OCR 优先 + 标定兜底）",
+                    ShareMode.OCR_ONLY to "纯离线 OCR 模式",
+                    ShareMode.CALIBRATED_ONLY to "纯 4 点标定坐标模式",
+                    ShareMode.SIGN_ONLY to "仅签到模式（不分享）"
+                ).forEach { (mode, label) ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(
+                            selected = cfg.shareMode == mode,
+                            onClick = { viewModel.updateConfig { it.copy(shareMode = mode) } }
+                        )
+                        Text(label, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                OutlinedTextField(
+                    value = chatStr,
+                    onValueChange = { v ->
+                        chatStr = v
+                        viewModel.updateConfig { it.copy(wechatTargetChat = v) }
+                    },
+                    label = { Text("目标聊天名称") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = cfg.allowStep1CalibratedFallback,
+                        onCheckedChange = { v -> viewModel.updateConfig { it.copy(allowStep1CalibratedFallback = v) } }
+                    )
+                    Text("我已置顶目标聊天，允许步骤 1 在 OCR 漏字时回退标定点 1", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+
+        // External push channels
+        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("多渠道推送通知（所有密钥本地加密）", fontWeight = FontWeight.Bold)
+                OutlinedTextField(
+                    value = barkKey,
+                    onValueChange = { v ->
+                        barkKey = v.trim()
+                        viewModel.updateConfig { it.copy(barkKey = barkKey) }
+                    },
+                    label = { Text("Bark Key") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = barkGroup,
+                        onValueChange = { v ->
+                            barkGroup = v.trim()
+                            viewModel.updateConfig { it.copy(barkGroup = barkGroup) }
+                        },
+                        label = { Text("Bark 分组") },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true
+                    )
+                    OutlinedButton(onClick = {
+                        val next = if (cfg.barkMethod == BarkMethod.GET) BarkMethod.POST else BarkMethod.GET
+                        viewModel.updateConfig { it.copy(barkMethod = next) }
+                    }) {
+                        Text("方式: ${cfg.barkMethod.name}")
+                    }
+                    OutlinedButton(onClick = { viewModel.testNotificationChannel("bark") }) {
+                        Text("测试")
+                    }
+                }
+
+                WebhookRow("飞书 Webhook", feishuUrl, {
+                    feishuUrl = it.trim()
+                    viewModel.updateConfig { c -> c.copy(feishuWebhook = feishuUrl) }
+                }) { viewModel.testNotificationChannel("feishu") }
+
+                WebhookRow("钉钉 Webhook", dingUrl, {
+                    dingUrl = it.trim()
+                    viewModel.updateConfig { c -> c.copy(dingtalkWebhook = dingUrl) }
+                }) { viewModel.testNotificationChannel("dingtalk") }
+
+                WebhookRow("企业微信 Webhook", wecomUrl, {
+                    wecomUrl = it.trim()
+                    viewModel.updateConfig { c -> c.copy(wecomWebhook = wecomUrl) }
+                }) { viewModel.testNotificationChannel("wecom") }
+            }
+        }
+
+        // Rules, OEM Guide & Onboarding entry
+        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("维护与帮助", fontWeight = FontWeight.Bold)
+                Text("机型保活指引：${oemGuide.brandTitle}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                Text(oemGuide.shizukuTips, style = MaterialTheme.typography.bodySmall)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = onOpenRulesEditor) { Text("规则 JSON 热更新") }
+                    OutlinedButton(onClick = { viewModel.openOnboarding() }) { Text("重新打开开箱向导") }
+                }
+                OutlinedButton(onClick = {
+                    context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                }) {
+                    Text("系统无障碍设置（受限 ROM 手动兜底）")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WebhookRow(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+    onTest: () -> Unit
+) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        OutlinedTextField(
+            value = value,
+            onValueChange = onValueChange,
+            label = { Text(label) },
+            visualTransformation = PasswordVisualTransformation(),
+            modifier = Modifier.weight(1f),
+            singleLine = true
+        )
+        OutlinedButton(onClick = onTest) { Text("测试") }
+    }
+}
