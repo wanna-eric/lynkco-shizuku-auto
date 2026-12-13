@@ -511,9 +511,14 @@ class DailyWorkflowEngine(
                 continue
             }
 
-            // Extract post title BEFORE clicking share icon (for WeChat Step 4 OCR matching!)
+            // Extract post title BEFORE clicking share icon (combining post page title + feed card title)
             val postRoots = device.dumpRoots()
-            extractedTitle = SelectorEngine.extractPostTitle(postRoots)
+            val detailTitle = SelectorEngine.extractPostTitle(postRoots)
+            val feedTitle = SelectorEngine.extractFeedCardTitle(fp)
+            extractedTitle = listOf(feedTitle, detailTitle)
+                .filter { it.isNotBlank() }
+                .distinct()
+                .joinToString(" | ")
             log("已提取帖子标题关键词: ${extractedTitle.ifBlank { "(未提取到)" }}")
 
             device.tap(shareIconHit.node.bounds.centerX, shareIconHit.node.bounds.centerY)

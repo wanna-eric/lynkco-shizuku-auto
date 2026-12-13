@@ -61,6 +61,7 @@ data class UiState(
     val calibrationProfile: CalibrationProfile? = null,
     val currentScreenSize: Pair<Int, Int> = 0 to 0,
     val calibrationCaptureFiles: Map<Int, Long> = emptyMap(),
+    val calibrationOcrPreview: String = "",
     val activeRulesRaw: String = "",
     val hasRulesOverride: Boolean = false,
     val rulesWarnings: List<String> = emptyList(),
@@ -315,6 +316,48 @@ class MainViewModel(
 
     fun getCalibrationCaptureFile(step: WeChatStep): File =
         container.calibrationSession.getCaptureFile(step)
+
+    fun testOcrOnCalibrationStep(step: WeChatStep) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val file = container.calibrationSession.getCaptureFile(step)
+            if (!file.exists() || file.length() == 0L) {
+                _state.update { it.copy(calibrationOcrPreview = "请先截取或导入步骤 ${step.index}/4 截图后再试测 OCR") }
+                return@launch
+            }
+            _state.update { it.copy(calibrationOcrPreview = "正在运行离线中文 OCR 识别...") }
+            runCatching {
+                val bytes = file.readBytes()
+                val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                val w = opts.outWidth.coerceAtLeast(1080)
+                val h = opts.outHeight.coerceAtLeast(2400)
+                val lines = container.ocrEngine.recognizePng(bytes)
+                val cfg = container.configStore.load()
+                val targetChat = cfg.wechatTargetChat.trim().ifEmpty { "文件传输助手" }
+                val hit = when (step) {
+                    WeChatStep.SELECT_CHAT -> io.github.lkyauto.lynkco.ocr.WeChatOcrLocator.findTargetChat(lines, targetChat, h)
+                    WeChatStep.CONFIRM_SEND -> io.github.lkyauto.lynkco.ocr.WeChatOcrLocator.findConfirmSendButton(lines, w, h)
+                    WeChatStep.STAY_IN_WECHAT -> io.github.lkyauto.lynkco.ocr.WeChatOcrLocator.findStayInWeChatButton(lines, h)
+                    WeChatStep.OPEN_SHARED_CARD -> io.github.lkyauto.lynkco.ocr.WeChatOcrLocator.findSharedCard(lines, "", h)
+                }
+                val sample = lines.take(10).joinToString(" | ") { it.text }.ifBlank { "(未识出任何文字)" }
+                val verdict = if (hit != null) {
+                    "✓ 离线 OCR 已精准命中：「${hit.text}」(${hit.bounds.centerX}, ${hit.bounds.centerY})"
+                } else if (step == WeChatStep.SELECT_CHAT && WeChatStep.isSymbolicOrShortChatName(targetChat)) {
+                    "✗ 离线 OCR 未命中「$targetChat」（符号/短昵称容易漏识）→ 请点选下方标定点并开启「允许步骤 1 回退标定点 1」"
+                } else {
+                    "✗ 离线 OCR 未命中本步目标，建议完成标定点兜底"
+                }
+                _state.update { it.copy(calibrationOcrPreview = "$verdict\n识别样例：$sample") }
+            }.onFailure { e ->
+                _state.update { it.copy(calibrationOcrPreview = "OCR 试测异常：${e.message}") }
+            }
+        }
+    }
+
+    fun clearCalibrationOcrPreview() {
+        _state.update { it.copy(calibrationOcrPreview = "") }
+    }
 
     fun saveCalibrationPoints(points: Map<Int, CalibrationPoint>, imageWidth: Int, imageHeight: Int) {
         viewModelScope.launch(Dispatchers.IO) {

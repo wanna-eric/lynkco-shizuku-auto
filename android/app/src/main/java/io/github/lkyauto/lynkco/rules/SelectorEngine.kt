@@ -114,10 +114,31 @@ object SelectorEngine {
         val preferred = candidates.filter { (node, _) ->
             node.className.endsWith("TextView") || node.className.isBlank()
         }.ifEmpty { candidates }
+
+        // Prefer the topmost substantial article title (above comments section) rather than long lower comments.
+        val upperSubstantial = preferred.filter { (node, text) ->
+            text.length >= 8 && node.bounds.top in 1..1450
+        }
+        if (upperSubstantial.isNotEmpty()) {
+            return upperSubstantial.minWithOrNull(
+                compareBy<Pair<UiNode, String>> { it.first.bounds.top }
+                    .thenByDescending { it.second.length.coerceAtMost(40) }
+            )?.second ?: ""
+        }
+
         return preferred.maxByOrNull { (node, text) ->
-            val upperBonus = if (node.bounds.top in 1..1100) 20 else 0
+            val upperBonus = if (node.bounds.top in 1..1450) 40 else 0
             text.length.coerceAtMost(40) + upperBonus
         }?.second ?: ""
+    }
+
+    fun extractFeedCardTitle(cardFingerprint: String): String {
+        if (cardFingerprint.isBlank()) return ""
+        return cardFingerprint.split('|')
+            .map { it.trim() }
+            .filter { it.length >= 6 && !it.endsWith("同学") && !it.endsWith("官方") }
+            .maxByOrNull { it.length }
+            .orEmpty()
     }
 
     fun serializeToXml(roots: List<UiNode>): String {

@@ -321,4 +321,19 @@ class WeChatDualEngineTest {
         val hit = io.github.lkyauto.lynkco.ocr.WeChatOcrLocator.findSharedCard(lines, "", 2400)
         assertTrue("Card footer at 88% height must be matched", hit != null)
     }
+
+    @Test
+    fun calibrationStepsMapToSixStepFlowAndDetectSymbolicChatNames() {
+        val steps = io.github.lkyauto.lynkco.calibration.WeChatStep.entries
+        assertEquals(listOf(2, 3, 4, 5), steps.map { it.flowStepNumber })
+        assertTrue(steps[0].screenTitle.contains("选择聊天"))
+        assertTrue(steps[1].screenTitle.contains("发送"))
+        assertTrue(steps[2].screenTitle.contains("已发送"))
+        assertTrue(steps[3].screenTitle.contains("聊天"))
+        assertTrue(steps.all { it.captureGuide.isNotBlank() && it.tapGuide.isNotBlank() })
+
+        assertTrue(io.github.lkyauto.lynkco.calibration.WeChatStep.isSymbolicOrShortChatName(":("))
+        assertTrue(io.github.lkyauto.lynkco.calibration.WeChatStep.isSymbolicOrShortChatName("😀"))
+        assertFalse(io.github.lkyauto.lynkco.calibration.WeChatStep.isSymbolicOrShortChatName("文件传输助手"))
+    }
 }

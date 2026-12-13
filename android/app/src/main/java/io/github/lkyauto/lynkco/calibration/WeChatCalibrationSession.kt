@@ -86,14 +86,15 @@ class WeChatCalibrationSession(
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val contentText = errorHint ?: "停留在微信「${step.label}」界面后，点下方按钮截取"
+        val contentText = errorHint ?: step.captureGuide
         val notif = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle("微信 4 点标定截屏（步骤 ${step.index}/4）")
+            .setContentTitle("微信标定（${step.index}/4 · 对应转发第 ${step.flowStepNumber}/6 步：${step.screenTitle}）")
             .setContentText(contentText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .addAction(0, "截取步骤 ${step.index}/4", capturePi)
+            .addAction(0, "截取 ${step.index}/4（${step.label}）", capturePi)
             .addAction(0, "结束引导", cancelPi)
             .build()
 

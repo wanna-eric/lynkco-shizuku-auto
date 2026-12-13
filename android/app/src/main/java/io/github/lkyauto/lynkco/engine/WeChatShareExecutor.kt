@@ -115,13 +115,13 @@ class WeChatShareExecutor(
             return WeChatShareOutcome(ok = false, detail = step4Err, engineTrace = trace)
         }
 
-        // Wait 4s for WeChat article webview to load and report share completion, then return to Lynk & Co
+        // Wait 4s on Step 6 (WeChat in-app article page app.lynkco.com) so Lynk & Co registers the share view, then return
         delayFn(4_000L)
         device.startApp(LYNKCO_PACKAGE)
-        trace += "wechat:completed_and_returned"
+        trace += "step6:article_loaded_and_returned"
         return WeChatShareOutcome(
             ok = true,
-            detail = "微信分享闭环已完成（${trace.joinToString(" -> ")}）",
+            detail = "微信 6 步分享闭环已完成（${trace.joinToString(" -> ")}）",
             engineTrace = trace
         )
     }
@@ -137,11 +137,13 @@ class WeChatShareExecutor(
         if (!ensureStillInWeChat()) return "步骤 1 前台已离开微信"
         val targetChat = config.wechatTargetChat.trim().ifEmpty { "文件传输助手" }
         var anyReadableOcrLines = false
+        var lastOcrPreview = ""
 
         for (attempt in 0..2) {
             val lines = captureAndRecognize()
             if (lines.isNotEmpty()) {
                 anyReadableOcrLines = true
+                lastOcrPreview = lines.take(8).joinToString("|") { it.text }
             }
             val hit = WeChatOcrLocator.findTargetChat(lines, targetChat, screenH)
             if (hit != null) {
@@ -160,13 +162,21 @@ class WeChatShareExecutor(
                 delayFn(900L)
             }
         }
+        if (lastOcrPreview.isNotBlank()) {
+            trace += "step1:ocr_seen=[$lastOcrPreview]"
+        }
 
         // Anti-spam guard: if OCR successfully read other screen text and user did NOT opt in, NEVER tap Point 1 blindly!
         if (!allowFallback) {
-            return "步骤 1（纯 OCR 模式）：滚动重扫 2 次后仍未找到目标聊天「$targetChat」，已安全中止防止误发"
+            return "步骤 1（纯 OCR 模式）：滚动重扫 2 次后仍未找到目标聊天「$targetChat」（OCR识别=$lastOcrPreview），已安全中止防止误发"
         }
         if (anyReadableOcrLines && !config.allowStep1CalibratedFallback) {
-            return "步骤 1（防误发保护）：OCR 正常识字但未找到目标聊天「$targetChat」，已禁止盲点标定点 1 并安全中止（建议在微信中置顶「$targetChat」）"
+            val symbolHint = if (WeChatStep.isSymbolicOrShortChatName(targetChat)) {
+                "；检测到「$targetChat」为短字符/符号昵称，中文 OCR 易漏识，建议在「标定」页完成标定并打开「允许步骤 1 回退标定点 1」"
+            } else {
+                "（建议在微信中置顶「$targetChat」，或在「标定」页打开回退开关）"
+            }
+            return "步骤 1（防误发保护）：OCR 正常识字但未找到目标聊天「$targetChat」，已禁止盲点标定点 1 并安全中止$symbolHint"
         }
 
         return tapCalibratedFallback(
