@@ -95,6 +95,8 @@ class AppContainer(context: Context) {
         capturesDir = File(appContext.filesDir, "calibration")
     )
 
+    val workflowMutex = kotlinx.coroutines.sync.Mutex()
+
     fun createWorkflowEngine(onStageProgress: (String) -> Unit = {}): DailyWorkflowEngine {
         return DailyWorkflowEngine(
             device = deviceController,
@@ -106,7 +108,8 @@ class AppContainer(context: Context) {
             dailyDoneStore = dailyDoneStore,
             runArchiveStore = runArchiveStore,
             notificationDispatcher = notificationDispatcher,
-            onStageProgress = onStageProgress
+            onStageProgress = onStageProgress,
+            executionMutex = workflowMutex
         )
     }
 }

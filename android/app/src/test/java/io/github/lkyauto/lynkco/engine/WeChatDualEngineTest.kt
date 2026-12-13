@@ -293,4 +293,32 @@ class WeChatDualEngineTest {
         assertTrue(outcome.detail.contains("标定"))
         assertTrue(device.taps.isEmpty())
     }
+
+    @Test
+    fun step1DoesNotMatchDifferentContactSharingFourCharPrefix() {
+        val lines = listOf(
+            OcrLine("领克车主大群", NodeBounds(120, 520, 480, 580)),
+            OcrLine("领克车主交流2群", NodeBounds(120, 720, 520, 780))
+        )
+        val hit = io.github.lkyauto.lynkco.ocr.WeChatOcrLocator.findTargetChat(lines, "领克车主测试群", 2400)
+        assertTrue("Must NOT match a different group sharing 4-char prefix", hit == null)
+
+        // Truncated horizontal chip ("文件传输..." or "文件传输") MUST still match "文件传输助手"
+        val truncatedHit = io.github.lkyauto.lynkco.ocr.WeChatOcrLocator.findTargetChat(
+            listOf(OcrLine("文件传输...", NodeBounds(80, 620, 260, 680))),
+            "文件传输助手",
+            2400
+        )
+        assertTrue("Truncated prefix of target must still match", truncatedHit != null)
+    }
+
+    @Test
+    fun step4MatchesLynkCoCardFooterAt88PercentHeight() {
+        // Real WeChat screenshot has "领克" card footer at ~88% of 2400px height (y=2112)
+        val lines = listOf(
+            OcrLine("领克", NodeBounds(240, 2090, 360, 2135))
+        )
+        val hit = io.github.lkyauto.lynkco.ocr.WeChatOcrLocator.findSharedCard(lines, "", 2400)
+        assertTrue("Card footer at 88% height must be matched", hit != null)
+    }
 }

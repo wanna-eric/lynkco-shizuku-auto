@@ -4,6 +4,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
+import io.github.lkyauto.lynkco.notify.AndroidLocalNotifier
+import io.github.lkyauto.lynkco.notify.NotifyPriority
 
 class DailyAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -15,6 +17,16 @@ class DailyAlarmReceiver : BroadcastReceiver() {
             putExtra(AutomationForegroundService.EXTRA_FORCE_RUN, false)
             putExtra(AutomationForegroundService.EXTRA_SIGN_ONLY, false)
         }
-        ContextCompat.startForegroundService(context, svcIntent)
+        runCatching {
+            ContextCompat.startForegroundService(context, svcIntent)
+        }.onFailure { err ->
+            runCatching {
+                AndroidLocalNotifier(context.applicationContext).post(
+                    title = "领克定时任务未能后台启动",
+                    body = "系统阻止了后台前台服务启动（${err.javaClass.simpleName}）。请进入 App 向导第 2 步授予「精确闹钟」与「忽略电池优化」权限。",
+                    priority = NotifyPriority.HIGH_ALERT
+                )
+            }
+        }
     }
 }

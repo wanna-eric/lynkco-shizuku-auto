@@ -219,11 +219,26 @@ fun OnboardingFlow(
 
             3 -> {
                 val cfg = uiState.config
-                var hourText by remember(cfg.scheduleHour) { mutableStateOf(cfg.scheduleHour.toString().padStart(2, '0')) }
-                var minText by remember(cfg.scheduleMinute) { mutableStateOf(cfg.scheduleMinute.toString().padStart(2, '0')) }
-                var pinInput by remember(cfg.unlockPin) { mutableStateOf(cfg.unlockPin) }
-                var targetChat by remember(cfg.wechatTargetChat) { mutableStateOf(cfg.wechatTargetChat) }
-                var barkInput by remember(cfg.barkKey) { mutableStateOf(cfg.barkKey) }
+                var hourText by remember { mutableStateOf(cfg.scheduleHour.toString().padStart(2, '0')) }
+                var minText by remember { mutableStateOf(cfg.scheduleMinute.toString().padStart(2, '0')) }
+                var pinInput by remember { mutableStateOf(cfg.unlockPin) }
+                var targetChat by remember { mutableStateOf(cfg.wechatTargetChat) }
+                var barkInput by remember { mutableStateOf(cfg.barkKey) }
+
+                fun persistStep3Inputs() {
+                    val h = hourText.toIntOrNull()?.coerceIn(0, 23) ?: cfg.scheduleHour
+                    val m = minText.toIntOrNull()?.coerceIn(0, 59) ?: cfg.scheduleMinute
+                    viewModel.updateConfig {
+                        it.copy(
+                            scheduleHour = h,
+                            scheduleMinute = m,
+                            unlockPin = pinInput.filter(Char::isDigit).take(12),
+                            pinCircuitBreakerTripped = false,
+                            wechatTargetChat = targetChat.trim().ifEmpty { "文件传输助手" },
+                            barkKey = barkInput.trim()
+                        )
+                    }
+                }
 
                 ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -239,12 +254,7 @@ fun OnboardingFlow(
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                             OutlinedTextField(
                                 value = hourText,
-                                onValueChange = { s ->
-                                    hourText = s.filter(Char::isDigit).take(2)
-                                    hourText.toIntOrNull()?.takeIf { it in 0..23 }?.let { h ->
-                                        viewModel.updateConfig { it.copy(scheduleHour = h) }
-                                    }
-                                },
+                                onValueChange = { s -> hourText = s.filter(Char::isDigit).take(2) },
                                 label = { Text("时 (0-23)") },
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                 modifier = Modifier.weight(1f),
@@ -252,12 +262,7 @@ fun OnboardingFlow(
                             )
                             OutlinedTextField(
                                 value = minText,
-                                onValueChange = { s ->
-                                    minText = s.filter(Char::isDigit).take(2)
-                                    minText.toIntOrNull()?.takeIf { it in 0..59 }?.let { m ->
-                                        viewModel.updateConfig { it.copy(scheduleMinute = m) }
-                                    }
-                                },
+                                onValueChange = { s -> minText = s.filter(Char::isDigit).take(2) },
                                 label = { Text("分 (0-59)") },
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                 modifier = Modifier.weight(1f),
@@ -283,10 +288,7 @@ fun OnboardingFlow(
                         if (cfg.unlockMode == UnlockMode.PIN) {
                             OutlinedTextField(
                                 value = pinInput,
-                                onValueChange = { s ->
-                                    pinInput = s.filter(Char::isDigit).take(12)
-                                    viewModel.updateConfig { it.copy(unlockPin = pinInput, pinCircuitBreakerTripped = false) }
-                                },
+                                onValueChange = { s -> pinInput = s.filter(Char::isDigit).take(12) },
                                 label = { Text("数字锁屏 PIN（Keystore 本地加密保存）") },
                                 visualTransformation = PasswordVisualTransformation(),
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
@@ -311,8 +313,11 @@ fun OnboardingFlow(
                                 )
                                 Text("输完 PIN 后按回车确认（输满自动解锁的机型请关闭）", style = MaterialTheme.typography.bodySmall)
                             }
-                            OutlinedButton(onClick = { viewModel.testUnlockIn5Seconds() }) {
-                                Text("5 秒后息屏实测解锁")
+                            OutlinedButton(onClick = {
+                                persistStep3Inputs()
+                                viewModel.testUnlockIn5Seconds()
+                            }) {
+                                Text("保存并 5 秒后息屏实测解锁")
                             }
                         }
 
@@ -336,29 +341,36 @@ fun OnboardingFlow(
                         if (cfg.shareMode != ShareMode.SIGN_ONLY) {
                             OutlinedTextField(
                                 value = targetChat,
-                                onValueChange = { v ->
-                                    targetChat = v
-                                    viewModel.updateConfig { it.copy(wechatTargetChat = v) }
-                                },
+                                onValueChange = { v -> targetChat = v },
                                 label = { Text("微信目标聊天名称（推荐置顶「文件传输助手」）") },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true
                             )
-                            OutlinedButton(onClick = onOpenCalibration) {
-                                Text("现在去完成微信 4 点标定（可选兜底）")
+                            OutlinedButton(onClick = {
+                                persistStep3Inputs()
+                                onOpenCalibration()
+                            }) {
+                                Text("保存并去完成微信 4 点标定（可选兜底）")
                             }
                         }
 
                         OutlinedTextField(
                             value = barkInput,
-                            onValueChange = { v ->
-                                barkInput = v.trim()
-                                viewModel.updateConfig { it.copy(barkKey = barkInput) }
-                            },
+                            onValueChange = { v -> barkInput = v },
                             label = { Text("可选：Bark Key（默认已开启本地系统通知，可留空）") },
+                            visualTransformation = PasswordVisualTransformation(),
                             modifier = Modifier.fillMaxWidth(),
                             singleLine = true
                         )
+                        Button(
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                persistStep3Inputs()
+                                viewModel.setBanner("第 3 步配置已加密保存")
+                            }
+                        ) {
+                            Text("保存本页输入配置")
+                        }
                     }
                 }
             }

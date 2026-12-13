@@ -38,15 +38,17 @@ class LynkCoAccessibilityService : AccessibilityService() {
     }
 
     suspend fun performGestureTap(x: Int, y: Int): Boolean {
-        val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+        val sx = x.coerceAtLeast(0).toFloat()
+        val sy = y.coerceAtLeast(0).toFloat()
+        val path = Path().apply { moveTo(sx, sy) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, 60L)
         return dispatchGestureAwait(GestureDescription.Builder().addStroke(stroke).build(), 3_000L)
     }
 
     suspend fun performGestureSwipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean {
         val path = Path().apply {
-            moveTo(x1.toFloat(), y1.toFloat())
-            lineTo(x2.toFloat(), y2.toFloat())
+            moveTo(x1.coerceAtLeast(0).toFloat(), y1.coerceAtLeast(0).toFloat())
+            lineTo(x2.coerceAtLeast(0).toFloat(), y2.coerceAtLeast(0).toFloat())
         }
         val safeDuration = durationMs.coerceIn(80L, 2_000L)
         val stroke = GestureDescription.StrokeDescription(path, 0L, safeDuration)

@@ -36,10 +36,13 @@ object AutomationServiceHooks {
 class AutomationForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val activeJobs = java.util.concurrent.atomic.AtomicInteger(0)
+    private val latestStartId = java.util.concurrent.atomic.AtomicInteger(0)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId.set(startId)
         ensureChannel()
         val notification = buildForegroundNotification("准备执行领克每日任务...")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -65,6 +68,7 @@ class AutomationForegroundService : Service() {
             isRetryRun = isRetry
         )
 
+        activeJobs.incrementAndGet()
         serviceScope.launch {
             val wakeLock = acquireGuardedWakeLock()
             try {
@@ -90,8 +94,10 @@ class AutomationForegroundService : Service() {
                 runCatching {
                     if (wakeLock?.isHeld == true) wakeLock.release()
                 }
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf(startId)
+                if (activeJobs.decrementAndGet() <= 0) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf(latestStartId.get())
+                }
             }
         }
         return START_NOT_STICKY

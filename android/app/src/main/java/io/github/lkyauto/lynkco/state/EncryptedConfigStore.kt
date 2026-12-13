@@ -57,11 +57,15 @@ class EncryptedConfigStore(
     }
 
     private fun registerSecrets(config: AppConfig) {
-        SecretMasker.register(config.unlockPin)
-        SecretMasker.register(config.barkKey)
-        SecretMasker.register(config.feishuWebhook)
-        SecretMasker.register(config.dingtalkWebhook)
-        SecretMasker.register(config.wecomWebhook)
+        SecretMasker.replaceAll(
+            listOf(
+                config.unlockPin,
+                config.barkKey,
+                config.feishuWebhook,
+                config.dingtalkWebhook,
+                config.wecomWebhook
+            )
+        )
     }
 
     private fun encryptField(plain: String): String {

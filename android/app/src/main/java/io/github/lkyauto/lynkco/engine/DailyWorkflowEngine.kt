@@ -16,6 +16,7 @@ import io.github.lkyauto.lynkco.state.RunArchiveStore
 import io.github.lkyauto.lynkco.state.RunRecord
 import io.github.lkyauto.lynkco.state.SecretMasker
 import io.github.lkyauto.lynkco.state.ShareMode
+import kotlinx.coroutines.sync.Mutex
 import java.io.File
 import java.time.LocalDate
 import java.time.OffsetDateTime
@@ -42,9 +43,27 @@ class DailyWorkflowEngine(
     private val clockDate: () -> LocalDate = { LocalDate.now() },
     private val nowIso: () -> String = { OffsetDateTime.now().toString() },
     private val delayFn: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) },
-    private val onStageProgress: (String) -> Unit = {}
+    private val onStageProgress: (String) -> Unit = {},
+    private val executionMutex: Mutex = Mutex()
 ) {
     suspend fun run(options: WorkflowRunOptions = WorkflowRunOptions()): RunRecord {
+        if (!executionMutex.tryLock()) {
+            val today = clockDate()
+            return RunRecord(
+                runId = "busy_${today}_${System.currentTimeMillis()}",
+                startedAtIso = nowIso(),
+                status = "busy",
+                error = "已有自动化任务正在执行，已跳过并发触发"
+            )
+        }
+        try {
+            return runLocked(options)
+        } finally {
+            executionMutex.unlock()
+        }
+    }
+
+    private suspend fun runLocked(options: WorkflowRunOptions): RunRecord {
         val config = configStore.load()
         val effectiveSignOnly = options.signOnlyOverride || config.shareMode == ShareMode.SIGN_ONLY
         val today = clockDate()
@@ -308,53 +327,88 @@ class DailyWorkflowEngine(
         var energy = ""
 
         val openSignSteps = rulesDoc.steps["open_sign"].orEmpty()
-        for (step in openSignSteps) {
-            val rootsBefore = device.dumpRoots()
-            extractMetrics(rootsBefore).let { (co, en) ->
-                if (co.isNotBlank()) coPoints = co
-                if (en.isNotBlank()) energy = en
+        for ((stepIdx, step) in openSignSteps.withIndex()) {
+            // Day-2 recovery: if Lynk & Co resumed on a leftover post/subpage, pressBack until main tab bar is visible
+            if (stepIdx == 0) {
+                for (backAttempt in 0..3) {
+                    val curRoots = device.dumpRoots()
+                    if (SelectorEngine.matchRule(curRoots, step) != null) break
+                    if (backAttempt < 3) {
+                        log("主导航 '${step.name}' 未显示，尝试返回上一页 (${backAttempt + 1}/3)")
+                        device.pressBack()
+                        delayFn(700L)
+                    }
+                }
             }
             val matched = findRuleWithRetries(step, interceptor, runDir, "DAILY_SIGN", stepTimeoutSec, onPopupDismissed, log)
                 ?: throw IllegalStateException("签到导航步骤 '${step.name}' 超时未找到控件")
+            // Capture Co points & energy metrics on the 'my' page right before entering signIn
+            extractMetrics(device.dumpRoots()).let { (co, en) ->
+                if (co.isNotBlank()) coPoints = co
+                if (en.isNotBlank()) energy = en
+            }
             if (step.waitBeforeSec > 0) delayFn((step.waitBeforeSec * 1000).toLong())
             device.tap(matched.node.bounds.centerX, matched.node.bounds.centerY)
             log("点击 ${step.name} (${matched.matchedBy})")
             delayFn((step.waitAfterSec * 1000).toLong().coerceAtLeast(600L))
         }
 
-        // Dismiss sign-page newbie guide overlay (^sign_guide_i_know_btn) if present
-        dismissSignGuideIfPresent(onPopupDismissed, log)
-
-        // Check already_signed_markers with 1.2s double-check parity
+        // Unified polling loop for slow H5 sign page: sign guide overlay + already_signed + do_sign
         val alreadyMarkers = rulesDoc.steps["already_signed_markers"].orEmpty()
         val doSignSteps = rulesDoc.steps["do_sign"].orEmpty()
         val signSuccessMarkers = rulesDoc.steps["sign_success_markers"].orEmpty()
 
-        val rootsSign1 = device.dumpRoots()
-        extractMetrics(rootsSign1).let { (co, en) ->
-            if (co.isNotBlank()) coPoints = co
-            if (en.isNotBlank()) energy = en
-        }
+        val maxSignPolls = (stepTimeoutSec.coerceAtLeast(4) * 2)
+        var didTapSign = false
+        var clearedMidway = false
 
-        if (alreadyMarkers.any { SelectorEngine.matchRule(rootsSign1, it) != null } &&
-            doSignSteps.none { SelectorEngine.matchRule(rootsSign1, it) != null }
-        ) {
-            delayFn(1_200L)
-            val rootsSign2 = device.dumpRoots()
-            if (alreadyMarkers.any { SelectorEngine.matchRule(rootsSign2, it) != null } &&
-                doSignSteps.none { SelectorEngine.matchRule(rootsSign2, it) != null }
-            ) {
-                log("复检确认今日已签到")
-                return SignResultInternal("already_signed", "今日已签到", coPoints, energy)
+        for (poll in 0 until maxSignPolls) {
+            if (dismissSignGuideIfPresent(onPopupDismissed, log)) {
+                continue
             }
+            val rootsSign = device.dumpRoots()
+            extractMetrics(rootsSign).let { (co, en) ->
+                if (co.isNotBlank()) coPoints = co
+                if (en.isNotBlank()) energy = en
+            }
+
+            val doSignTarget = doSignSteps.firstOrNull()?.let { SelectorEngine.matchRule(rootsSign, it) }
+            if (doSignTarget != null) {
+                val firstStep = doSignSteps.first()
+                device.tap(doSignTarget.node.bounds.centerX, doSignTarget.node.bounds.centerY)
+                log("已点击签到按钮 ${firstStep.name}")
+                delayFn((firstStep.waitAfterSec * 1000).toLong().coerceAtLeast(1_000L))
+                // Execute any additional do_sign steps if configured
+                for (extra in doSignSteps.drop(1)) {
+                    val m = findRuleWithRetries(extra, interceptor, runDir, "DAILY_SIGN", stepTimeoutSec, onPopupDismissed, log)
+                        ?: throw IllegalStateException("未找到签到后续步骤 '${extra.name}'")
+                    device.tap(m.node.bounds.centerX, m.node.bounds.centerY)
+                    delayFn((extra.waitAfterSec * 1000).toLong().coerceAtLeast(800L))
+                }
+                didTapSign = true
+                break
+            }
+
+            if (alreadyMarkers.any { SelectorEngine.matchRule(rootsSign, it) != null }) {
+                delayFn(1_200L)
+                val rootsRecheck = device.dumpRoots()
+                if (alreadyMarkers.any { SelectorEngine.matchRule(rootsRecheck, it) != null } &&
+                    doSignSteps.none { SelectorEngine.matchRule(rootsRecheck, it) != null }
+                ) {
+                    log("复检确认今日已签到")
+                    return SignResultInternal("already_signed", "今日已签到", coPoints, energy)
+                }
+            }
+
+            if (!clearedMidway && poll == maxSignPolls / 2) {
+                clearedMidway = true
+                onPopupDismissed(interceptor.intercept(runDir, "DAILY_SIGN", rootsSign, log))
+            }
+            delayFn(500L)
         }
 
-        for (step in doSignSteps) {
-            val matched = findRuleWithRetries(step, interceptor, runDir, "DAILY_SIGN", stepTimeoutSec, onPopupDismissed, log)
-                ?: throw IllegalStateException("未找到签到按钮 '${step.name}'")
-            device.tap(matched.node.bounds.centerX, matched.node.bounds.centerY)
-            log("已点击签到按钮 ${step.name}")
-            delayFn((step.waitAfterSec * 1000).toLong().coerceAtLeast(1_000L))
+        if (!didTapSign && doSignSteps.isNotEmpty()) {
+            throw IllegalStateException("签到页超时未出现「立即签到」或「已签到」状态")
         }
 
         // Confirm signed marker
@@ -423,12 +477,12 @@ class DailyWorkflowEngine(
         for (attempt in 0 until maxAttempts) {
             onPopupDismissed(interceptor.intercept(runDir, "POST_SHARE_FEED", log = log))
             var roots = device.dumpRoots()
-            var chosen = pickUnseenCard(roots, postCardRule, seenFingerprints)
+            var chosen = pickUnseenCard(roots, postCardRule, seenFingerprints, screenH)
             if (chosen == null) {
                 device.swipe(screenW / 2, (screenH * 0.78).toInt(), screenW / 2, (screenH * 0.28).toInt(), 320)
                 delayFn(900L)
                 roots = device.dumpRoots()
-                chosen = pickUnseenCard(roots, postCardRule, seenFingerprints)
+                chosen = pickUnseenCard(roots, postCardRule, seenFingerprints, screenH)
             }
             if (chosen == null) {
                 throw IllegalStateException("探索页未能找到可点击的帖子卡片（第 ${attempt + 1} 次尝试）")
@@ -500,11 +554,16 @@ class DailyWorkflowEngine(
     private fun pickUnseenCard(
         roots: List<UiNode>,
         cardRule: SelectorRule,
-        seenFingerprints: Set<String>
+        seenFingerprints: Set<String>,
+        screenH: Int
     ): MatchedNode? {
+        val minY = (screenH * 0.16).toInt()
+        val maxY = (screenH * 0.88).toInt()
         val allHits = SelectorEngine.findMatchingNodes(roots, cardRule)
         for (hit in allHits) {
-            val fp = SelectorEngine.extractCardFingerprint(roots, cardRule.resourceId, hit.node.bounds)
+            val b = hit.node.bounds
+            if (b.height < 80 || b.centerY !in minY..maxY) continue
+            val fp = SelectorEngine.extractCardFingerprint(roots, cardRule.resourceId, b)
             if (fp.isBlank() || fp !in seenFingerprints) {
                 return hit
             }
@@ -515,20 +574,19 @@ class DailyWorkflowEngine(
     private suspend fun dismissSignGuideIfPresent(
         onPopupDismissed: (Int) -> Unit,
         log: (String) -> Unit
-    ) {
+    ): Boolean {
         val roots = device.dumpRoots()
-        val guideRule = SelectorRule(
-            name = "sign_guide_i_know_btn",
-            resourceId = "sign_guide_i_know_btn"
-        )
-        val hit = SelectorEngine.matchRule(roots, guideRule)
+        val hit = SelectorEngine.matchRule(roots, SelectorRule(name = "sign_guide_id", resourceId = "sign_guide_i_know_btn"))
+            ?: SelectorEngine.matchRule(roots, SelectorRule(name = "sign_guide_regex", textRegex = "^sign_guide_i_know_btn"))
             ?: SelectorEngine.matchRule(roots, SelectorRule(name = "sign_guide_text", text = "我知道了"))
         if (hit != null) {
             log("检测到签到页新手引导遮罩 (${hit.ruleName})，点击关闭")
             device.tap(hit.node.bounds.centerX, hit.node.bounds.centerY)
             onPopupDismissed(1)
             delayFn(1_000L)
+            return true
         }
+        return false
     }
 
     private suspend fun findRuleWithRetries(
@@ -562,7 +620,14 @@ class DailyWorkflowEngine(
         while (queue.isNotEmpty()) {
             val n = queue.removeFirst()
             val txt = n.text.trim()
+            val resId = n.resourceId.trim()
             if (txt.isNotEmpty()) {
+                if (co.isEmpty() && resId == "com.lynkco.customer:id/points_score" && txt.all { it.isDigit() }) {
+                    co = txt
+                }
+                if (energy.isEmpty() && resId == "com.lynkco.customer:id/energy_body_value" && txt.all { it.isDigit() }) {
+                    energy = txt
+                }
                 if (co.isEmpty()) {
                     CO_POINTS_REGEX.find(txt)?.groupValues?.getOrNull(1)?.let { co = it }
                 }

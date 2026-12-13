@@ -29,7 +29,7 @@ open class DeviceController(
     open suspend fun checkLockStatus(): LockStatus {
         val sys = runCatching { systemLockReader() }.getOrNull()
         val powerOut = shell.exec("dumpsys power | grep -E 'mWakefulness|Display Power'", 5_000L).stdout
-        val windowOut = shell.exec("dumpsys window policy | grep -E 'mShowingLockscreen|isStatusBarKeyguard|mDreamingLockscreen|showing='", 5_000L).stdout
+        val windowOut = shell.exec("dumpsys window policy | grep -E 'mShowingLockscreen|isStatusBarKeyguard|mDreamingLockscreen|KeyguardServiceDelegate|showing='", 5_000L).stdout
         val trustOut = shell.exec("dumpsys trust | grep -E 'deviceLocked='", 5_000L).stdout
         val parsed = parseLockStatusFromDumpsys(powerOut, windowOut, trustOut)
 
@@ -122,7 +122,10 @@ open class DeviceController(
     }
 
     open suspend fun sleepScreen() {
-        shell.exec("input keyevent 223", 5_000L)
+        val res = shell.exec("input keyevent 223", 5_000L)
+        if (!res.isSuccess || isInputInjectionBlocked(res)) {
+            throw IllegalStateException("息屏按键注入失败（当前 ROM 可能限制 shell input）: ${res.combinedOutput}")
+        }
     }
 
     open suspend fun openPinBouncerByEnter() {
@@ -193,10 +196,11 @@ open class DeviceController(
                     powerOut.contains("state=OFF", ignoreCase = true) -> false
                 else -> null
             }
+            val keyguardDelegateShowing = isKeyguardServiceDelegateShowing(windowPolicyOut)
             val keyguardShown = windowPolicyOut.contains("mShowingLockscreen=true", ignoreCase = true) ||
                 windowPolicyOut.contains("isStatusBarKeyguard=true", ignoreCase = true) ||
                 windowPolicyOut.contains("mDreamingLockscreen=true", ignoreCase = true) ||
-                windowPolicyOut.contains("showing=true", ignoreCase = true)
+                keyguardDelegateShowing
             val trustLocked = trustOut.contains("deviceLocked=1", ignoreCase = true)
             val isLocked = (screenOn == false) || keyguardShown || trustLocked
             val reason = when {
@@ -206,6 +210,24 @@ open class DeviceController(
                 else -> "unlocked"
             }
             return LockStatus(screenOn = screenOn, isLocked = isLocked, reason = reason)
+        }
+
+        private fun isKeyguardServiceDelegateShowing(windowPolicyOut: String): Boolean {
+            var remainingDelegateLines = 0
+            for (rawLine in windowPolicyOut.lines()) {
+                val trimmed = rawLine.trim()
+                if (trimmed.contains("KeyguardServiceDelegate", ignoreCase = true)) {
+                    if (trimmed.contains("showing=true", ignoreCase = true)) return true
+                    remainingDelegateLines = 6
+                    continue
+                }
+                if (remainingDelegateLines > 0) {
+                    if (trimmed.startsWith("showing=true", ignoreCase = true)) return true
+                    if (trimmed.startsWith("showing=false", ignoreCase = true)) return false
+                    remainingDelegateLines--
+                }
+            }
+            return false
         }
 
         fun parseForegroundComponentFromDumpsys(activitiesOut: String, windowsOut: String): String {

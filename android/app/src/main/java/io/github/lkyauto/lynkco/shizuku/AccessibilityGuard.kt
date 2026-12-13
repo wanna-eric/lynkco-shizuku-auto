@@ -91,15 +91,22 @@ class AccessibilityGuard(
     private suspend fun restoreWithoutOurComponent(wasEnabledBeforeRun: Boolean) {
         val currentServices = readEnabledServices()
         val remaining = currentServices.filterNot { it == componentName }
-        if (remaining.isEmpty()) {
-            shell.exec("settings delete secure enabled_accessibility_services", 5_000L)
-            if (!wasEnabledBeforeRun) {
+        val writeRes = if (remaining.isEmpty()) {
+            val delRes = shell.exec("settings delete secure enabled_accessibility_services", 5_000L)
+            if (delRes.isSuccess && !wasEnabledBeforeRun) {
                 shell.exec("settings put secure accessibility_enabled 0", 5_000L)
             }
+            delRes
         } else {
             val joined = remaining.joinToString(":")
-            shell.exec("settings put secure enabled_accessibility_services '$joined'", 5_000L)
-            shell.exec("settings put secure accessibility_enabled 1", 5_000L)
+            val putRes = shell.exec("settings put secure enabled_accessibility_services '$joined'", 5_000L)
+            if (putRes.isSuccess) {
+                shell.exec("settings put secure accessibility_enabled 1", 5_000L)
+            }
+            putRes
+        }
+        if (!writeRes.isSuccess || writeRes.combinedOutput.contains("SecurityException", ignoreCase = true)) {
+            throw IllegalStateException("恢复系统无障碍列表失败，已保留待清理标记待下次自愈: ${writeRes.combinedOutput}")
         }
         configStore.update {
             it.copy(
@@ -111,6 +118,11 @@ class AccessibilityGuard(
 
     private suspend fun readEnabledServices(): List<String> {
         val res = shell.exec("settings get secure enabled_accessibility_services", 5_000L)
+        if (!res.isSuccess) {
+            throw IllegalStateException(
+                "读取 enabled_accessibility_services 失败（exit=${res.exitCode}），为保护已有无障碍服务已安全中止: ${res.combinedOutput}"
+            )
+        }
         val raw = res.stdout.trim()
         if (raw.isEmpty() || raw.equals("null", ignoreCase = true)) {
             return emptyList()
@@ -123,6 +135,11 @@ class AccessibilityGuard(
 
     private suspend fun readAccessibilityEnabledFlag(): Boolean {
         val res = shell.exec("settings get secure accessibility_enabled", 5_000L)
+        if (!res.isSuccess) {
+            throw IllegalStateException(
+                "读取 accessibility_enabled 失败（exit=${res.exitCode}）: ${res.combinedOutput}"
+            )
+        }
         return res.stdout.trim() == "1"
     }
 }

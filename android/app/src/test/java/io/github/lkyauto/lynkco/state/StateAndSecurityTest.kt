@@ -154,4 +154,22 @@ class StateAndSecurityTest {
             assertTrue("Expected redaction placeholder", texts.contains("***"))
         }
     }
+
+    @Test
+    fun savingUpdatedConfigRefreshesSecretsWithoutPollutingHttpPrefixes() {
+        val cfgFile = File(tempFolder.root, "refresh_cfg.json")
+        val store = EncryptedConfigStore(cfgFile, fakeCipher)
+        SecretMasker.register("https://")
+        SecretMasker.register("oldPin9999")
+        store.save(
+            AppConfig(
+                unlockPin = "778899",
+                feishuWebhook = "https://open.feishu.cn/open-apis/bot/v2/hook/new-secret-abc"
+            )
+        )
+        val redacted = SecretMasker.redact("check https://example.com pin=778899 old=oldPin9999")
+        assertTrue("Must not over-redact unrelated https:// URLs: $redacted", redacted.contains("https://example.com"))
+        assertTrue("Current PIN must be redacted: $redacted", redacted.contains("pin=***"))
+        assertTrue("Stale old secret should be cleared on refresh: $redacted", redacted.contains("old=oldPin9999"))
+    }
 }

@@ -43,9 +43,14 @@ class WeChatCalibrationSession(
 
     suspend fun handleCaptureAction(stepIndex: Int): Boolean {
         val step = WeChatStep.fromIndex(stepIndex) ?: return false
-        // Wait briefly for notification shade to collapse after tapping action button
-        delay(650L)
-        val png = shell.captureScreenPng() ?: return false
+        // Explicitly collapse notification shade on Android 12-17 so screencap captures WeChat instead of the drawer
+        runCatching { shell.exec("cmd statusbar collapse", 2_000L) }
+        delay(550L)
+        val png = runCatching { shell.captureScreenPng() }.getOrNull()
+        if (png == null || png.isEmpty()) {
+            postStepNotification(step.index, errorHint = "截屏失败（请确认 Shizuku 在线），点按钮重试")
+            return false
+        }
         val target = getCaptureFile(step)
         target.parentFile?.mkdirs()
         target.writeBytes(png)
@@ -59,7 +64,7 @@ class WeChatCalibrationSession(
         return true
     }
 
-    private fun postStepNotification(stepIndex: Int) {
+    private fun postStepNotification(stepIndex: Int, errorHint: String? = null) {
         val step = WeChatStep.fromIndex(stepIndex) ?: return
         val captureIntent = Intent(context, CalibrationActionReceiver::class.java).apply {
             action = ACTION_CAPTURE_STEP
@@ -81,10 +86,11 @@ class WeChatCalibrationSession(
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val contentText = errorHint ?: "停留在微信「${step.label}」界面后，点下方按钮截取"
         val notif = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle("微信 4 点标定截屏（步骤 ${step.index}/4）")
-            .setContentText("停留在微信「${step.label}」界面后，点下方按钮截取")
+            .setContentText(contentText)
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .addAction(0, "截取步骤 ${step.index}/4", capturePi)

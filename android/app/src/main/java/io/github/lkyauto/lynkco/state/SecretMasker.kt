@@ -8,11 +8,18 @@ object SecretMasker {
     private val QUERY_SECRET_REGEX = Regex("""(?i)([?&](?:access_token|key|token|secret)=)([^&\s]+)""")
     private val HOOK_PATH_REGEX = Regex("""(/hook/)([^/\s?]+)""")
 
+    private val SCHEME_ONLY_REGEX = Regex("""^https?:/{0,2}$""", RegexOption.IGNORE_CASE)
+
     fun register(secret: String?) {
         val trimmed = secret?.trim().orEmpty()
-        if (trimmed.length >= 4) {
+        if (trimmed.length >= 4 && !SCHEME_ONLY_REGEX.matches(trimmed)) {
             secrets.add(trimmed)
         }
+    }
+
+    fun replaceAll(newSecrets: Collection<String?>) {
+        secrets.clear()
+        newSecrets.forEach { register(it) }
     }
 
     fun clear() {

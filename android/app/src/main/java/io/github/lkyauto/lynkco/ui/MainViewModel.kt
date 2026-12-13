@@ -6,6 +6,8 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
+import android.util.DisplayMetrics
+import android.view.WindowManager
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -29,6 +31,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.Instant
@@ -68,6 +72,7 @@ class MainViewModel(
     private val container: AppContainer
 ) : ViewModel() {
 
+    private val configMutex = Mutex()
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
 
@@ -99,8 +104,7 @@ class MainViewModel(
             val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
             val batteryIgnored = pm?.isIgnoringBatteryOptimizations(ctx.packageName) ?: false
 
-            val metrics = ctx.resources.displayMetrics
-            val screenSize = metrics.widthPixels to metrics.heightPixels
+            val screenSize = readPhysicalDisplaySize(ctx)
 
             val nextText = if (cfg.scheduleEnabled) {
                 val trigger = DailyAlarmScheduler.computeNextTriggerMillis(
@@ -182,11 +186,13 @@ class MainViewModel(
 
     fun updateConfig(transform: (AppConfig) -> AppConfig) {
         viewModelScope.launch(Dispatchers.IO) {
-            val updated = container.configStore.update(transform)
-            if (updated.scheduleEnabled) {
-                container.alarmScheduler.scheduleNextDaily(updated)
-            } else {
-                container.alarmScheduler.cancelAll()
+            configMutex.withLock {
+                val updated = container.configStore.update(transform)
+                if (updated.scheduleEnabled) {
+                    container.alarmScheduler.scheduleNextDaily(updated)
+                } else {
+                    container.alarmScheduler.cancelAll()
+                }
             }
             refreshAll()
         }
@@ -213,7 +219,14 @@ class MainViewModel(
             runCatching {
                 container.deviceController.sleepScreen()
                 delay(1_800L)
+                val lockedState = container.deviceController.checkLockStatus()
+                if (!lockedState.isLocked) {
+                    error("设备息屏后未进入锁屏状态（可能锁屏延迟未生效或 ROM 限制按键），无法验证解锁")
+                }
                 val outcome = container.unlockController.unlockIfNeeded(container.configStore.load())
+                if (!outcome.attempted) {
+                    error("未触发实际解锁动作：${outcome.detail}")
+                }
                 setBanner("解锁实测成功：${outcome.detail}")
             }.onFailure { err ->
                 setBanner("解锁实测未通过：${err.message}")
@@ -370,6 +383,27 @@ class MainViewModel(
     }
 
     fun getRunDir(runId: String): File = container.runArchiveStore.getRunDir(runId)
+
+    private fun readPhysicalDisplaySize(ctx: Context): Pair<Int, Int> {
+        val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        if (wm != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bounds = wm.maximumWindowMetrics.bounds
+                if (bounds.width() > 0 && bounds.height() > 0) {
+                    return bounds.width() to bounds.height()
+                }
+            } else {
+                val dm = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                wm.defaultDisplay?.getRealMetrics(dm)
+                if (dm.widthPixels > 0 && dm.heightPixels > 0) {
+                    return dm.widthPixels to dm.heightPixels
+                }
+            }
+        }
+        val fallback = ctx.resources.displayMetrics
+        return fallback.widthPixels to fallback.heightPixels
+    }
 
     class Factory(private val container: AppContainer) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")

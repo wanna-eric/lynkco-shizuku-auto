@@ -14,13 +14,13 @@ object WeChatOcrLocator {
             t == normalize(target) || t.contains(normalize(target))
         }?.let { return it }
 
-        // 2. Truncated prefix match for horizontal "最近转发" chips (e.g. "文件传输..." / "文件传输")
+        // 2. Truncated prefix match for horizontal "最近转发" chips (e.g. "文件传输..." / "文件传输" for "文件传输助手").
+        // Strict anti-spam: ONLY match when OCR text itself is a true prefix of targetName (never another chat sharing 4 chars).
         val normTarget = normalize(target)
         if (normTarget.length >= 4) {
-            val prefix4 = normTarget.substring(0, 4)
             eligible.firstOrNull { line ->
                 val t = normalize(line.text).trimEnd('.', '…')
-                t.length >= 4 && (t.startsWith(prefix4) || normTarget.startsWith(t))
+                t.length >= 4 && t.length < normTarget.length && normTarget.startsWith(t)
             }?.let { return it }
         }
         return null
@@ -61,7 +61,7 @@ object WeChatOcrLocator {
 
     fun findSharedCard(lines: List<OcrLine>, postTitle: String, screenH: Int): OcrLine? {
         val msgMinY = (screenH * 0.15).toInt()
-        val msgMaxY = (screenH * 0.86).toInt()
+        val msgMaxY = (screenH * 0.90).toInt()
         val inMessageArea = lines.filter { it.bounds.centerY in msgMinY..msgMaxY }
         if (inMessageArea.isEmpty()) return null
 

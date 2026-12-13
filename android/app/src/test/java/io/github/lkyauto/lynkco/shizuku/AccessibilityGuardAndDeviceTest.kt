@@ -26,7 +26,9 @@ class AccessibilityGuardAndDeviceTest {
     private class FakeShell(
         initialEnabledServices: String = "",
         initialA11yEnabled: String = "0",
-        var blockInputWithSecurityException: Boolean = false
+        var blockInputWithSecurityException: Boolean = false,
+        var failSettingsGet: Boolean = false,
+        var failSettingsPut: Boolean = false
     ) : PrivilegedShell {
         val executedCommands = mutableListOf<String>()
         var enabledServices: String = initialEnabledServices
@@ -43,10 +45,11 @@ class AccessibilityGuardAndDeviceTest {
             executedCommands += cmd
             return when {
                 cmd.startsWith("settings get secure enabled_accessibility_services") ->
-                    ShellExecResult(0, enabledServices, "")
+                    if (failSettingsGet) ShellExecResult(1, "", "binder timeout") else ShellExecResult(0, enabledServices, "")
                 cmd.startsWith("settings get secure accessibility_enabled") ->
-                    ShellExecResult(0, a11yEnabled, "")
+                    if (failSettingsGet) ShellExecResult(1, "", "binder timeout") else ShellExecResult(0, a11yEnabled, "")
                 cmd.startsWith("settings put secure enabled_accessibility_services ") -> {
+                    if (failSettingsPut) return ShellExecResult(1, "", "write failed")
                     val value = cmd.removePrefix("settings put secure enabled_accessibility_services ")
                         .trim().removeSurrounding("'").removeSurrounding("\"")
                     enabledServices = value
@@ -54,10 +57,12 @@ class AccessibilityGuardAndDeviceTest {
                     ShellExecResult(0, "", "")
                 }
                 cmd.startsWith("settings put secure accessibility_enabled ") -> {
+                    if (failSettingsPut) return ShellExecResult(1, "", "write failed")
                     a11yEnabled = cmd.removePrefix("settings put secure accessibility_enabled ").trim()
                     ShellExecResult(0, "", "")
                 }
                 cmd.startsWith("settings delete secure enabled_accessibility_services") -> {
+                    if (failSettingsPut) return ShellExecResult(1, "", "delete failed")
                     enabledServices = ""
                     onServicesChanged?.invoke("")
                     ShellExecResult(0, "", "")
@@ -204,5 +209,63 @@ class AccessibilityGuardAndDeviceTest {
             "com.tencent.mm/com.tencent.mm.ui.transmit.SelectConversationUI",
             device.getForegroundComponent()
         )
+    }
+
+    @Test
+    fun acquireAndRestoreDoNotWipeExistingServicesOnSettingsFailure() = runTest {
+        val ourComponent = "io.github.lkyauto.lynkco/io.github.lkyauto.lynkco.a11y.LynkCoAccessibilityService"
+        val talkback = "com.google.android.marvin.talkback/.TalkBackService"
+        val shell = FakeShell(initialEnabledServices = talkback, initialA11yEnabled = "1", failSettingsGet = true)
+        val a11y = FakeA11y(isConnected = false)
+        val cfgStore = EncryptedConfigStore(File(tempFolder.root, "cfg_fail.json"), passThroughCipher)
+        val guard = AccessibilityGuard(shell, a11y, cfgStore, ourComponent, delayFn = {})
+
+        val acquireThrew = runCatching { guard.acquire() }.isFailure
+        assertTrue("acquire must fail when settings get fails", acquireThrew)
+        assertEquals("Existing services must never be wiped", talkback, shell.enabledServices)
+
+        // Failed restore must keep pendingA11yCleanup = true for crash recovery
+        cfgStore.update { it.copy(pendingA11yCleanup = true, a11yWasEnabledBeforeRun = true) }
+        shell.failSettingsGet = false
+        shell.failSettingsPut = true
+        shell.enabledServices = "$talkback:$ourComponent"
+        runCatching { guard.recoverPendingCleanupIfNeeded() }
+        assertTrue("pendingA11yCleanup must stay true when restore write fails", cfgStore.load().pendingA11yCleanup)
+    }
+
+    @Test
+    fun parseLockStatusIgnoresUnrelatedShowingTrueLines() = runTest {
+        val shell = FakeShell().apply {
+            dumpsysPower = "  mWakefulness=Awake"
+            dumpsysWindowPolicy = """
+                mShowingLockscreen=false
+                StatusBar showing=true
+                NavigationBar showing=true
+                KeyguardServiceDelegate
+                  showing=false
+            """.trimIndent()
+            dumpsysTrust = "  deviceLocked=0"
+        }
+        val device = DeviceController(shell, FakeA11y()) {
+            io.github.lkyauto.lynkco.engine.LockStatus(screenOn = true, isLocked = false, reason = "unlocked")
+        }
+        val status = device.checkLockStatus()
+        assertFalse("Unrelated StatusBar showing=true must NOT mark unlocked phone as locked", status.isLocked)
+
+        // KeyguardServiceDelegate showing=true MUST still detect locked state
+        val kgLocked = DeviceController.parseLockStatusFromDumpsys(
+            powerOut = "mWakefulness=Awake",
+            windowPolicyOut = "KeyguardServiceDelegate\n  showing=true\n  inputRestricted=true",
+            trustOut = "deviceLocked=0"
+        )
+        assertTrue("KeyguardServiceDelegate showing=true must mark locked", kgLocked.isLocked)
+    }
+
+    @Test
+    fun sleepScreenThrowsWhenShellBlocksInputKeyevent() = runTest {
+        val shell = FakeShell(blockInputWithSecurityException = true)
+        val device = DeviceController(shell, FakeA11y())
+        val failed = runCatching { device.sleepScreen() }.isFailure
+        assertTrue("sleepScreen must throw when input keyevent 223 fails", failed)
     }
 }

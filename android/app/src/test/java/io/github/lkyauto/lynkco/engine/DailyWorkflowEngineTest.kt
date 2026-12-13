@@ -92,7 +92,7 @@ class DailyWorkflowEngineTest {
         override fun performBack(): Boolean = true
     }
 
-    private class ScriptedWorkflowDevice(
+    private open class ScriptedWorkflowDevice(
         private val shell: FakeShell,
         private val a11y: FakeA11y,
         var lockStatus: LockStatus = LockStatus(true, false, "unlocked")
@@ -439,5 +439,106 @@ class DailyWorkflowEngineTest {
         val trigNextDay = DailyAlarmScheduler.computeNextTriggerMillis(6, 30, afterRun)
         val expectedNextDay = ZonedDateTime.of(2026, 12, 14, 6, 30, 0, 0, zone).toInstant().toEpochMilli()
         assertEquals(expectedNextDay, trigNextDay)
+    }
+
+    @Test
+    fun slowH5AlreadySignedAndSignGuideRegexAndDay2PostPageRecoveryAndRealMetrics() = runTest {
+        val shell = FakeShell(shizukuAlive = true)
+        val a11y = FakeA11y()
+        var signPagePollCount = 0
+        val device = object : ScriptedWorkflowDevice(shell, a11y) {
+            init {
+                screenState = "day2_post_leftover"
+                signed = true
+            }
+
+            override suspend fun dumpRoots(): List<UiNode> = when (screenState) {
+                "day2_post_leftover" -> listOf(
+                    UiNode(
+                        packageName = "com.lynkco.customer",
+                        children = listOf(UiNode(resourceId = "articleContent", packageName = "com.lynkco.customer"))
+                    )
+                )
+                "my" -> listOf(
+                    UiNode(
+                        packageName = "com.lynkco.customer",
+                        children = listOf(
+                            UiNode(resourceId = "com.lynkco.customer:id/mine_root_ly", packageName = "com.lynkco.customer"),
+                            UiNode(resourceId = "com.lynkco.customer:id/signIn", packageName = "com.lynkco.customer", clickable = true, bounds = NodeBounds(760, 220, 980, 320)),
+                            UiNode(resourceId = "com.lynkco.customer:id/points_score", text = "501", packageName = "com.lynkco.customer", bounds = NodeBounds(60, 420, 200, 480)),
+                            UiNode(resourceId = "com.lynkco.customer:id/energy_body_value", text = "1502", packageName = "com.lynkco.customer", bounds = NodeBounds(300, 420, 460, 480))
+                        )
+                    )
+                )
+                "sign_guide" -> listOf(
+                    UiNode(
+                        packageName = "com.lynkco.customer",
+                        children = listOf(
+                            UiNode(resourceId = "sign_task", packageName = "com.lynkco.customer"),
+                            // Non-exact suffix matching Python ^sign_guide_i_know_btn regex
+                            UiNode(text = "sign_guide_i_know_btn_2026", packageName = "com.lynkco.customer", clickable = true, bounds = NodeBounds(340, 1400, 740, 1500))
+                        )
+                    )
+                )
+                "sign" -> {
+                    signPagePollCount++
+                    if (signPagePollCount < 3) {
+                        // Slow H5 page still loading before "已签到" renders
+                        listOf(UiNode(packageName = "com.lynkco.customer", children = listOf(UiNode(resourceId = "sign_task", packageName = "com.lynkco.customer"))))
+                    } else {
+                        super.dumpRoots()
+                    }
+                }
+                else -> super.dumpRoots()
+            }
+
+            override suspend fun pressBack() {
+                if (screenState == "day2_post_leftover") {
+                    screenState = "home"
+                } else {
+                    super.pressBack()
+                }
+            }
+        }
+        val notices = mutableListOf<Pair<String, NotifyPriority>>()
+        val (engine, _, _) = buildEngine(
+            shell, a11y, device,
+            AppConfig(shareMode = ShareMode.SIGN_ONLY, stepTimeoutSec = 6),
+            notices
+        )
+
+        val rec = engine.run()
+        assertEquals("Expected success on Day-2 slow H5 already_signed, error=${rec.error}", "success", rec.status)
+        assertEquals("already_signed", rec.signStatus)
+        assertEquals("501", rec.coPoints)
+        assertEquals("1502", rec.energy)
+    }
+
+    @Test
+    fun concurrentRunsRejectedBySingleFlightMutex() = runTest {
+        val shell = FakeShell(shizukuAlive = true)
+        val a11y = FakeA11y()
+        val device = ScriptedWorkflowDevice(shell, a11y)
+        val notices = mutableListOf<Pair<String, NotifyPriority>>()
+        val sharedMutex = kotlinx.coroutines.sync.Mutex(locked = true)
+        val (baseEngine, _, _) = buildEngine(shell, a11y, device, AppConfig(shareMode = ShareMode.SIGN_ONLY), notices)
+        // Verify DailyWorkflowEngine rejects overlapping execution cleanly when mutex is already held
+        val lockedEngine = DailyWorkflowEngine(
+            device = device,
+            a11yGuard = AccessibilityGuard(shell, a11y, EncryptedConfigStore(File(tempFolder.root, "c2.json"), passCipher), "pkg/.Svc", delayFn = {}),
+            unlockController = UnlockController(device, EncryptedConfigStore(File(tempFolder.root, "c2.json"), passCipher), delayFn = {}),
+            rulesRepository = RulesRepository({ defaultRulesJson() }, File(tempFolder.root, "r2.json")),
+            weChatShareExecutor = WeChatShareExecutor(device, object : OcrEngine { override suspend fun recognizePng(pngBytes: ByteArray) = emptyList<OcrLine>() }, CalibrationStore(File(tempFolder.root, "cal2.json")), delayFn = {}),
+            configStore = EncryptedConfigStore(File(tempFolder.root, "c2.json"), passCipher),
+            dailyDoneStore = DailyDoneStore(File(tempFolder.root, "d2.json")),
+            runArchiveStore = RunArchiveStore(File(tempFolder.root, "runs2")),
+            notificationDispatcher = NotificationDispatcher(object : LocalNotificationSink { override fun post(title: String, body: String, priority: NotifyPriority) = Unit }),
+            executionMutex = sharedMutex,
+            delayFn = {}
+        )
+        val rec = lockedEngine.run(WorkflowRunOptions(sendNotifications = false))
+        assertEquals("busy", rec.status)
+        assertTrue(rec.error.contains("正在执行"))
+        assertTrue(baseEngine.toString().isNotEmpty())
     }
 }
