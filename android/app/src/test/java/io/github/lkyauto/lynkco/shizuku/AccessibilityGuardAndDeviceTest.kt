@@ -1,0 +1,208 @@
+package io.github.lkyauto.lynkco.shizuku
+
+import io.github.lkyauto.lynkco.engine.DeviceController
+import io.github.lkyauto.lynkco.rules.UiNode
+import io.github.lkyauto.lynkco.state.EncryptedConfigStore
+import io.github.lkyauto.lynkco.state.SecretCipher
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class AccessibilityGuardAndDeviceTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private val passThroughCipher = object : SecretCipher {
+        override fun encrypt(plain: String): String = plain
+        override fun decrypt(cipherText: String): String = cipherText
+    }
+
+    private class FakeShell(
+        initialEnabledServices: String = "",
+        initialA11yEnabled: String = "0",
+        var blockInputWithSecurityException: Boolean = false
+    ) : PrivilegedShell {
+        val executedCommands = mutableListOf<String>()
+        var enabledServices: String = initialEnabledServices
+        var a11yEnabled: String = initialA11yEnabled
+        var onServicesChanged: ((String) -> Unit)? = null
+        var dumpsysPower: String = "mWakefulness=Awake"
+        var dumpsysWindowPolicy: String = "mShowingLockscreen=false"
+        var dumpsysTrust: String = "deviceLocked=0"
+        var dumpsysActivities: String = ""
+        var dumpsysWindows: String = ""
+        var screenSize: Pair<Int, Int> = 1080 to 2400
+
+        override suspend fun exec(cmd: String, timeoutMs: Long): ShellExecResult {
+            executedCommands += cmd
+            return when {
+                cmd.startsWith("settings get secure enabled_accessibility_services") ->
+                    ShellExecResult(0, enabledServices, "")
+                cmd.startsWith("settings get secure accessibility_enabled") ->
+                    ShellExecResult(0, a11yEnabled, "")
+                cmd.startsWith("settings put secure enabled_accessibility_services ") -> {
+                    val value = cmd.removePrefix("settings put secure enabled_accessibility_services ")
+                        .trim().removeSurrounding("'").removeSurrounding("\"")
+                    enabledServices = value
+                    onServicesChanged?.invoke(value)
+                    ShellExecResult(0, "", "")
+                }
+                cmd.startsWith("settings put secure accessibility_enabled ") -> {
+                    a11yEnabled = cmd.removePrefix("settings put secure accessibility_enabled ").trim()
+                    ShellExecResult(0, "", "")
+                }
+                cmd.startsWith("settings delete secure enabled_accessibility_services") -> {
+                    enabledServices = ""
+                    onServicesChanged?.invoke("")
+                    ShellExecResult(0, "", "")
+                }
+                cmd.startsWith("cmd appops set ") -> ShellExecResult(0, "", "")
+                cmd.startsWith("input ") && blockInputWithSecurityException ->
+                    ShellExecResult(1, "", "java.lang.SecurityException: Injecting input events requires INJECT_EVENTS")
+                cmd.startsWith("input ") -> ShellExecResult(0, "", "")
+                cmd.startsWith("dumpsys power") -> ShellExecResult(0, dumpsysPower, "")
+                cmd.startsWith("dumpsys window policy") -> ShellExecResult(0, dumpsysWindowPolicy, "")
+                cmd.startsWith("dumpsys trust") -> ShellExecResult(0, dumpsysTrust, "")
+                cmd.startsWith("dumpsys activity activities") -> ShellExecResult(0, dumpsysActivities, "")
+                cmd.startsWith("dumpsys window displays") -> ShellExecResult(0, dumpsysWindows, "")
+                else -> ShellExecResult(0, "", "")
+            }
+        }
+
+        override suspend fun captureScreenPng(): ByteArray? = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47)
+        override suspend fun getScreenSize(): Pair<Int, Int> = screenSize
+        override fun isShizukuAliveAndAuthorized(): Boolean = true
+    }
+
+    private class FakeA11y(override var isConnected: Boolean = false) : AccessibilityBackend {
+        val tappedPoints = mutableListOf<Pair<Int, Int>>()
+        val swipedPaths = mutableListOf<List<Int>>()
+        var backCount = 0
+        var roots: List<UiNode> = emptyList()
+
+        override fun dumpRoots(): List<UiNode> = roots
+        override suspend fun dispatchTap(x: Int, y: Int): Boolean {
+            tappedPoints += x to y
+            return true
+        }
+
+        override suspend fun dispatchSwipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean {
+            swipedPaths += listOf(x1, y1, x2, y2)
+            return true
+        }
+
+        override fun performBack(): Boolean {
+            backCount++
+            return true
+        }
+    }
+
+    @Test
+    fun acquirePreservesExistingServicesAndReleaseRemovesOnlyOurs() = runTest {
+        val ourComponent = "io.github.lkyauto.lynkco/io.github.lkyauto.lynkco.a11y.LynkCoAccessibilityService"
+        val talkback = "com.google.android.marvin.talkback/com.google.android.marvin.talkback.TalkBackService"
+        val shell = FakeShell(initialEnabledServices = talkback, initialA11yEnabled = "1")
+        val a11y = FakeA11y(isConnected = false)
+        shell.onServicesChanged = { services ->
+            a11y.isConnected = services.contains(ourComponent)
+        }
+        val cfgStore = EncryptedConfigStore(File(tempFolder.root, "cfg.json"), passThroughCipher)
+        val guard = AccessibilityGuard(shell, a11y, cfgStore, ourComponent, delayFn = {})
+
+        val session = guard.acquire()
+        assertTrue(session.ownedByRun)
+        assertTrue(shell.enabledServices.contains(talkback))
+        assertTrue(shell.enabledServices.contains(ourComponent))
+        assertTrue(cfgStore.load().pendingA11yCleanup)
+
+        guard.release(session)
+        assertEquals(talkback, shell.enabledServices)
+        assertEquals("1", shell.a11yEnabled)
+        assertFalse(cfgStore.load().pendingA11yCleanup)
+    }
+
+    @Test
+    fun acquireDoesNotDisableUserManuallyEnabledServiceOnRelease() = runTest {
+        val ourComponent = "io.github.lkyauto.lynkco/io.github.lkyauto.lynkco.a11y.LynkCoAccessibilityService"
+        val shell = FakeShell(initialEnabledServices = ourComponent, initialA11yEnabled = "1")
+        val a11y = FakeA11y(isConnected = true)
+        val cfgStore = EncryptedConfigStore(File(tempFolder.root, "cfg.json"), passThroughCipher)
+        val guard = AccessibilityGuard(shell, a11y, cfgStore, ourComponent, delayFn = {})
+
+        val session = guard.acquire()
+        assertFalse(session.ownedByRun)
+        guard.release(session)
+
+        assertTrue(
+            "Should never call settings put when user manually enabled accessibility",
+            shell.executedCommands.none { it.startsWith("settings put") || it.startsWith("settings delete") }
+        )
+        assertEquals(ourComponent, shell.enabledServices)
+    }
+
+    @Test
+    fun recoverPendingCleanupRestoresAfterSimulatedCrash() = runTest {
+        val ourComponent = "io.github.lkyauto.lynkco/io.github.lkyauto.lynkco.a11y.LynkCoAccessibilityService"
+        val otherSvc = "com.example.helper/.HelperService"
+        val shell = FakeShell(
+            initialEnabledServices = "$otherSvc:$ourComponent",
+            initialA11yEnabled = "1"
+        )
+        val a11y = FakeA11y(isConnected = true)
+        val cfgStore = EncryptedConfigStore(File(tempFolder.root, "cfg.json"), passThroughCipher)
+        cfgStore.update { it.copy(pendingA11yCleanup = true, a11yWasEnabledBeforeRun = true) }
+
+        val guard = AccessibilityGuard(shell, a11y, cfgStore, ourComponent, delayFn = {})
+        guard.recoverPendingCleanupIfNeeded()
+
+        assertEquals(otherSvc, shell.enabledServices)
+        assertEquals("1", shell.a11yEnabled)
+        assertFalse(cfgStore.load().pendingA11yCleanup)
+    }
+
+    @Test
+    fun deviceControllerFallsBackToAccessibilityGestureOnOemSecurityException() = runTest {
+        val shell = FakeShell(blockInputWithSecurityException = true)
+        val a11y = FakeA11y(isConnected = true)
+        val device = DeviceController(shell, a11y)
+
+        device.tap(540, 1200)
+        device.swipe(540, 1800, 540, 600, 300)
+        device.pressBack()
+
+        assertTrue(device.usedGestureFallback)
+        assertEquals(listOf(540 to 1200), a11y.tappedPoints)
+        assertEquals(listOf(listOf(540, 1800, 540, 600)), a11y.swipedPaths)
+        assertEquals(1, a11y.backCount)
+    }
+
+    @Test
+    fun parseLockStatusAndForegroundPackageFromDumpsys() = runTest {
+        val shell = FakeShell().apply {
+            dumpsysPower = "  mWakefulness=Asleep\n  mWakefulnessRaw=Asleep"
+            dumpsysWindowPolicy = "  mShowingLockscreen=true\n  mDreamingLockscreen=false"
+            dumpsysTrust = "  user=0 deviceLocked=1"
+            dumpsysWindows = "  mCurrentFocus=Window{a1b2c3 u0 com.tencent.mm/com.tencent.mm.ui.transmit.SelectConversationUI}"
+        }
+        val a11y = FakeA11y(isConnected = true).apply {
+            roots = emptyList() // WeChat exposes zero accessibility nodes
+        }
+        val device = DeviceController(shell, a11y)
+
+        val lock = device.checkLockStatus()
+        assertEquals(false, lock.screenOn)
+        assertTrue(lock.isLocked)
+
+        assertEquals("com.tencent.mm", device.getForegroundPackage(emptyList()))
+        assertEquals(
+            "com.tencent.mm/com.tencent.mm.ui.transmit.SelectConversationUI",
+            device.getForegroundComponent()
+        )
+    }
+}

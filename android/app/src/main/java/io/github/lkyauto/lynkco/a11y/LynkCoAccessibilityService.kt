@@ -1,0 +1,115 @@
+package io.github.lkyauto.lynkco.a11y
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.graphics.Path
+import android.view.accessibility.AccessibilityEvent
+import io.github.lkyauto.lynkco.rules.UiNode
+import io.github.lkyauto.lynkco.shizuku.AccessibilityBackend
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
+
+class LynkCoAccessibilityService : AccessibilityService() {
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // Pull-based snapshots via NodeTreeSnapshotter; no heavy event listeners needed.
+    }
+
+    override fun onInterrupt() = Unit
+
+    override fun onUnbind(intent: android.content.Intent?): Boolean {
+        if (instance === this) {
+            instance = null
+        }
+        return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        if (instance === this) {
+            instance = null
+        }
+        super.onDestroy()
+    }
+
+    suspend fun performGestureTap(x: Int, y: Int): Boolean {
+        val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 60L)
+        return dispatchGestureAwait(GestureDescription.Builder().addStroke(stroke).build(), 3_000L)
+    }
+
+    suspend fun performGestureSwipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean {
+        val path = Path().apply {
+            moveTo(x1.toFloat(), y1.toFloat())
+            lineTo(x2.toFloat(), y2.toFloat())
+        }
+        val safeDuration = durationMs.coerceIn(80L, 2_000L)
+        val stroke = GestureDescription.StrokeDescription(path, 0L, safeDuration)
+        return dispatchGestureAwait(GestureDescription.Builder().addStroke(stroke).build(), safeDuration + 3_000L)
+    }
+
+    private suspend fun dispatchGestureAwait(gesture: GestureDescription, timeoutMs: Long): Boolean {
+        return withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine { cont ->
+                val dispatched = dispatchGesture(
+                    gesture,
+                    object : GestureResultCallback() {
+                        override fun onCompleted(gestureDescription: GestureDescription?) {
+                            if (cont.isActive) cont.resume(true)
+                        }
+
+                        override fun onCancelled(gestureDescription: GestureDescription?) {
+                            if (cont.isActive) cont.resume(false)
+                        }
+                    },
+                    null
+                )
+                if (!dispatched && cont.isActive) {
+                    cont.resume(false)
+                }
+            }
+        } ?: false
+    }
+
+    companion object {
+        @Volatile
+        var instance: LynkCoAccessibilityService? = null
+            private set
+
+        val backend: AccessibilityBackend = object : AccessibilityBackend {
+            override val isConnected: Boolean
+                get() = instance != null
+
+            override fun dumpRoots(): List<UiNode> {
+                val svc = instance ?: return emptyList()
+                return NodeTreeSnapshotter.snapshot(svc)
+            }
+
+            override suspend fun dispatchTap(x: Int, y: Int): Boolean {
+                val svc = instance ?: return false
+                return svc.performGestureTap(x, y)
+            }
+
+            override suspend fun dispatchSwipe(
+                x1: Int,
+                y1: Int,
+                x2: Int,
+                y2: Int,
+                durationMs: Long
+            ): Boolean {
+                val svc = instance ?: return false
+                return svc.performGestureSwipe(x1, y1, x2, y2, durationMs)
+            }
+
+            override fun performBack(): Boolean {
+                val svc = instance ?: return false
+                return svc.performGlobalAction(GLOBAL_ACTION_BACK)
+            }
+        }
+    }
+}
