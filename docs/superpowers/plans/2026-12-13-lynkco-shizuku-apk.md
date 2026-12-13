@@ -94,7 +94,7 @@ Configure `android/app/build.gradle.kts` with:
 - Default ABI filter `arm64-v8a` unless `-PuniversalApk=true`.
 - Dependencies: Compose BOM `2024.12.01`, `material3`, `material-icons-extended`, `activity-compose`, `navigation-compose`, `lifecycle-runtime-compose`, `dev.rikka.shizuku:api:13.1.5`, `dev.rikka.shizuku:provider:13.1.5`, `com.google.mlkit:text-recognition-chinese:16.0.1`, `com.squareup.okhttp3:okhttp:4.12.0`, `org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3`, `org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0`; test dependencies: `junit:junit:4.13.2`, `com.squareup.okhttp3:mockwebserver:4.12.0`, `org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0`, `org.json:json:20240303`.
 - Declare permissions in `AndroidManifest.xml`: `INTERNET`, `WAKE_LOCK`, `POST_NOTIFICATIONS`, `RECEIVE_BOOT_COMPLETED`, `SCHEDULE_EXACT_ALARM`, `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_SPECIAL_USE`, and `<queries><package android:name="com.lynkco.customer"/><package android:name="com.tencent.mm"/><package android:name="moe.shizuku.privileged.api"/></queries>`, plus Shizuku `ShizukuProvider` and `FileProvider`.
-- Create `assets/rules_default.json` by copying Lynk & Co `popup_exclude_markers`, `popup_dismiss_rules`, `pages`, and `steps` from `src/ui_auto/rules.json`, stripping `46111FDAS001FR` / `Pixel 9 Pro XL` from `description`, and removing all `com.tencent.mm` `ratio_tap` items from `steps.complete_share` (leaving only `tap_share_wechat_friend`).
+- Create `assets/rules_default.json` by copying Lynk & Co `popup_exclude_markers`, `popup_dismiss_rules`, `pages`, and `steps` from `src/ui_auto/rules.json`, stripping personal device serial / `Pixel 9 Pro XL` from `description`, and removing all `com.tencent.mm` `ratio_tap` items from `steps.complete_share` (leaving only `tap_share_wechat_friend`).
 
 - [ ] **Step 3: Write `DefaultRulesAssetTest.kt` verifying bundled asset sanitization and Gradle test runner**
 
@@ -102,7 +102,7 @@ Configure `android/app/build.gradle.kts` with:
 class DefaultRulesAssetTest {
     @Test fun bundledDefaultRulesContainNoPersonalSerialOrWeChatRatios() {
         val text = File("src/main/assets/rules_default.json").readText(Charsets.UTF_8)
-        assertFalse(text.contains("46111FDAS001FR"))
+        assertFalse(Regex("\\b(?=[A-Z0-9]*\\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{14}\\b").containsMatchIn(text))
         assertFalse(text.contains("com.tencent.mm"))
         assertFalse(text.contains("ratio_tap"))
         assertTrue(text.contains("\"app_package\": \"com.lynkco.customer\""))
@@ -611,7 +611,7 @@ Expected:
 
 - [ ] **Step 5: Run existing Python regression suite to confirm zero breakage**
 
-Run (in repo root `d:\Antigravity work\lky`):
+Run (in repo root `<repo-root>`):
 ```powershell
 .\.venv\Scripts\python.exe -m compileall -q src tests; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v
 ```

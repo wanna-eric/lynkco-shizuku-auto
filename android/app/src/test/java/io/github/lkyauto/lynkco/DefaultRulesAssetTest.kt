@@ -9,7 +9,7 @@ class DefaultRulesAssetTest {
     @Test
     fun bundledDefaultRulesContainNoPersonalSerialOrWeChatRatios() {
         val text = File("src/main/assets/rules_default.json").readText(Charsets.UTF_8)
-        assertFalse(text.contains("46111FDAS001FR"))
+        assertFalse(Regex("\\b(?=[A-Z0-9]*\\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{14}\\b").containsMatchIn(text))
         assertFalse(text.contains("Pixel 9 Pro XL"))
         assertFalse(text.contains("com.tencent.mm"))
         assertFalse(text.contains("ratio_tap"))

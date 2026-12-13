@@ -94,12 +94,12 @@ class TestConfigAndSerialGuard(unittest.TestCase):
     def test_assert_serial_online_rejects_absent_or_offline_among_multiple_devices(self) -> None:
         fake_adb = mock.MagicMock()
         dev_emu = mock.MagicMock(serial="127.0.0.1:16384", state="device")
-        dev_phone_offline = mock.MagicMock(serial="46111FDAS001FR", state="offline")
+        dev_phone_offline = mock.MagicMock(serial="TESTSERIAL0001", state="offline")
         fake_adb.list.return_value = [dev_emu, dev_phone_offline]
 
         # 目标实体机 offline 时绝不回退连接模拟器
         with self.assertRaises(device.DeviceNotConnectedError) as ctx:
-            device.assert_serial_online("46111FDAS001FR", adb_client=fake_adb)
+            device.assert_serial_online("TESTSERIAL0001", adb_client=fake_adb)
         self.assertIn("offline", str(ctx.exception))
 
         # 目标序列号不存在时明确报错
@@ -111,16 +111,16 @@ class TestConfigAndSerialGuard(unittest.TestCase):
         fake_adb = mock.MagicMock()
         fake_adb.list.return_value = [
             mock.MagicMock(serial="127.0.0.1:16384", state="device"),
-            mock.MagicMock(serial="46111FDAS001FR", state="device"),
+            mock.MagicMock(serial="TESTSERIAL0001", state="device"),
         ]
         fake_u2 = mock.MagicMock()
         fake_u2.connect.return_value = _make_mock_raw_device()
 
         ctrl = device.DeviceController.connect(
-            "46111FDAS001FR", u2_module=fake_u2, adb_client=fake_adb
+            "TESTSERIAL0001", u2_module=fake_u2, adb_client=fake_adb
         )
-        fake_u2.connect.assert_called_once_with("46111FDAS001FR")
-        self.assertEqual(ctrl.serial, "46111FDAS001FR")
+        fake_u2.connect.assert_called_once_with("TESTSERIAL0001")
+        self.assertEqual(ctrl.serial, "TESTSERIAL0001")
 
 
 class TestSelectorEngine(unittest.TestCase):
@@ -209,11 +209,11 @@ class TestLockScreenSafetyGuard(unittest.TestCase):
             screen_on=True,
             window_policy="isStatusBarKeyguard=true",
         )
-        ctrl = device.DeviceController("46111FDAS001FR", raw)
+        ctrl = device.DeviceController("TESTSERIAL0001", raw)
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             cfg = config.UIAutoConfig(
-                serial="46111FDAS001FR",
+                serial="TESTSERIAL0001",
                 app_package="com.example.demo",
                 rules_file=config.DEFAULT_RULES_FILE,
                 step_timeout=1.0,
@@ -246,7 +246,7 @@ class TestDumpDryRunAndWorkflow(unittest.TestCase):
 
     def test_dump_current_ui_exports_all_artifacts_with_zero_clicks(self) -> None:
         raw = _make_mock_raw_device()
-        ctrl = device.DeviceController("46111FDAS001FR", raw)
+        ctrl = device.DeviceController("TESTSERIAL0001", raw)
         with tempfile.TemporaryDirectory() as tmp:
             res = dump_ui.dump_current_ui(ctrl, tag="home page!", dumps_dir=Path(tmp))
             self.assertTrue(Path(res["xml_path"]).is_file())
@@ -256,14 +256,14 @@ class TestDumpDryRunAndWorkflow(unittest.TestCase):
             self.assertEqual(res["summary_node_count"], 5)
             meta = json.loads(Path(res["meta_path"]).read_text(encoding="utf-8"))
             self.assertEqual(meta["tag"], "home_page")
-            self.assertEqual(meta["snapshot"]["serial"], "46111FDAS001FR")
+            self.assertEqual(meta["snapshot"]["serial"], "TESTSERIAL0001")
 
         raw.click.assert_not_called()
         raw.app_start.assert_not_called()
 
     def test_dry_run_draws_preview_and_performs_zero_clicks(self) -> None:
         raw = _make_mock_raw_device()
-        ctrl = device.DeviceController("46111FDAS001FR", raw)
+        ctrl = device.DeviceController("TESTSERIAL0001", raw)
         rules_doc = {
             "schema_version": 1,
             "app_package": "com.example.demo",
@@ -288,7 +288,7 @@ class TestDumpDryRunAndWorkflow(unittest.TestCase):
 
     def test_workflow_placeholder_rules_fail_safely_without_clicking(self) -> None:
         raw = _make_mock_raw_device()
-        ctrl = device.DeviceController("46111FDAS001FR", raw)
+        ctrl = device.DeviceController("TESTSERIAL0001", raw)
         empty_placeholder_rules = {
             "schema_version": 1,
             "app_package": "",
@@ -299,7 +299,7 @@ class TestDumpDryRunAndWorkflow(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             cfg = config.UIAutoConfig(
-                serial="46111FDAS001FR",
+                serial="TESTSERIAL0001",
                 app_package="",
                 rules_file=config.DEFAULT_RULES_FILE,
                 step_timeout=0.1,
@@ -323,7 +323,7 @@ class TestDumpDryRunAndWorkflow(unittest.TestCase):
 
     def test_required_package_blocks_ratio_tap_when_wrong_app_in_foreground(self) -> None:
         raw = _make_mock_raw_device(xml_sequence=[SAMPLE_XML])
-        ctrl = device.DeviceController("46111FDAS001FR", raw)
+        ctrl = device.DeviceController("TESTSERIAL0001", raw)
         rules_doc = {
             "schema_version": 1,
             "app_package": "com.example.demo",
@@ -348,7 +348,7 @@ class TestDumpDryRunAndWorkflow(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             cfg = config.UIAutoConfig(
-                serial="46111FDAS001FR",
+                serial="TESTSERIAL0001",
                 app_package="com.example.demo",
                 rules_file=config.DEFAULT_RULES_FILE,
                 step_timeout=0.05,
@@ -424,12 +424,12 @@ class TestDumpDryRunAndWorkflow(unittest.TestCase):
         # 故意把 already_signed_markers 置空，验证仅靠 sign_success_markers（sign_page_signed_confirmed）也能幂等跳过
         rules_doc = config.load_rules(config.DEFAULT_RULES_FILE)
         rules_doc["steps"]["already_signed_markers"] = []
-        ctrl = device.DeviceController("46111FDAS001FR", raw)
+        ctrl = device.DeviceController("TESTSERIAL0001", raw)
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             cfg = config.UIAutoConfig(
-                serial="46111FDAS001FR",
+                serial="TESTSERIAL0001",
                 app_package="com.lynkco.customer",
                 rules_file=config.DEFAULT_RULES_FILE,
                 step_timeout=0.5,
@@ -480,7 +480,7 @@ class TestDumpDryRunAndWorkflow(unittest.TestCase):
                     return "37\n"
                 return ""
 
-        ctrl = device.DeviceController("46111FDAS001FR", BrokenInfoRawDevice())
+        ctrl = device.DeviceController("TESTSERIAL0001", BrokenInfoRawDevice())
         snap = ctrl.get_device_snapshot()
         self.assertEqual(snap["model"], "Pixel 9 Pro XL")
         self.assertEqual(snap["android_release"], "17")
@@ -524,7 +524,7 @@ class TestDumpDryRunAndWorkflow(unittest.TestCase):
             ],
             current_app={"package": "com.other.launcher", "activity": ".Home"},
         )
-        ctrl = device.DeviceController("46111FDAS001FR", raw)
+        ctrl = device.DeviceController("TESTSERIAL0001", raw)
         rules_doc = {
             "schema_version": 1,
             "app_package": "com.example.demo",
@@ -550,7 +550,7 @@ class TestDumpDryRunAndWorkflow(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             cfg = config.UIAutoConfig(
-                serial="46111FDAS001FR",
+                serial="TESTSERIAL0001",
                 app_package="com.example.demo",
                 rules_file=config.DEFAULT_RULES_FILE,
                 step_timeout=0.5,
@@ -580,16 +580,16 @@ class TestDumpDryRunAndWorkflow(unittest.TestCase):
 
     def test_runner_check_device_cli_is_strictly_read_only(self) -> None:
         raw = _make_mock_raw_device()
-        ctrl = device.DeviceController("46111FDAS001FR", raw)
+        ctrl = device.DeviceController("TESTSERIAL0001", raw)
         with (
-            mock.patch.dict(os.environ, {"ANDROID_SERIAL": "46111FDAS001FR"}, clear=True),
+            mock.patch.dict(os.environ, {"ANDROID_SERIAL": "TESTSERIAL0001"}, clear=True),
             mock.patch("src.ui_auto.runner.load_project_env"),
             mock.patch("src.ui_auto.runner.DeviceController.connect", return_value=ctrl) as m_conn,
         ):
             rc = runner.main(["--check-device", "--no-file-log"])
 
         self.assertEqual(rc, 0)
-        m_conn.assert_called_once_with("46111FDAS001FR")
+        m_conn.assert_called_once_with("TESTSERIAL0001")
         raw.click.assert_not_called()
         raw.press.assert_not_called()
         raw.app_start.assert_not_called()
@@ -656,11 +656,11 @@ class TestPopupInterceptor(unittest.TestCase):
             "</node></hierarchy>"
         )
         raw = _make_mock_raw_device(xml_sequence=[clean_home_xml])
-        ctrl = device.DeviceController("46111FDAS001FR", raw)
+        ctrl = device.DeviceController("TESTSERIAL0001", raw)
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             cfg = config.UIAutoConfig(
-                serial="46111FDAS001FR",
+                serial="TESTSERIAL0001",
                 app_package="com.lynkco.customer",
                 rules_file=config.DEFAULT_RULES_FILE,
                 step_timeout=0.5,
@@ -723,7 +723,7 @@ class TestPopupInterceptor(unittest.TestCase):
                 clean_xml,    # retry wait target -> hits target_btn!
             ]
         )
-        ctrl = device.DeviceController("46111FDAS001FR", raw)
+        ctrl = device.DeviceController("TESTSERIAL0001", raw)
         rules_doc = {
             "schema_version": 2,
             "app_package": "com.lynkco.customer",
@@ -743,7 +743,7 @@ class TestPopupInterceptor(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             cfg = config.UIAutoConfig(
-                serial="46111FDAS001FR",
+                serial="TESTSERIAL0001",
                 app_package="com.lynkco.customer",
                 rules_file=config.DEFAULT_RULES_FILE,
                 step_timeout=0.0,
@@ -770,7 +770,7 @@ class TestPopupInterceptor(unittest.TestCase):
             "</node></hierarchy>"
         )
         raw = _make_mock_raw_device(xml_sequence=[unknown_popup_xml])
-        ctrl = device.DeviceController("46111FDAS001FR", raw)
+        ctrl = device.DeviceController("TESTSERIAL0001", raw)
         rules_doc = {
             "schema_version": 2,
             "app_package": "com.lynkco.customer",
@@ -785,7 +785,7 @@ class TestPopupInterceptor(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             cfg = config.UIAutoConfig(
-                serial="46111FDAS001FR",
+                serial="TESTSERIAL0001",
                 app_package="com.lynkco.customer",
                 rules_file=config.DEFAULT_RULES_FILE,
                 step_timeout=0.0,
@@ -858,10 +858,10 @@ class TestAutoUnlockAndSleep(unittest.TestCase):
 
     def test_already_unlocked_skips_unlock_and_never_sleeps(self) -> None:
         raw = _make_mock_raw_device(screen_on=True)
-        ctrl = device.DeviceController("46111FDAS001FR", raw)
+        ctrl = device.DeviceController("TESTSERIAL0001", raw)
         with tempfile.TemporaryDirectory() as tmp:
             cfg = config.UIAutoConfig(
-                serial="46111FDAS001FR",
+                serial="TESTSERIAL0001",
                 app_package="com.lynkco.customer",
                 rules_file=config.DEFAULT_RULES_FILE,
                 step_timeout=1.0,
@@ -880,10 +880,10 @@ class TestAutoUnlockAndSleep(unittest.TestCase):
 
     def test_pin_unlock_success_and_auto_sleep(self) -> None:
         raw, cmds = self._make_stateful_lock_device(unlock_on="pin")
-        ctrl = device.DeviceController("46111FDAS001FR", raw)
+        ctrl = device.DeviceController("TESTSERIAL0001", raw)
         with tempfile.TemporaryDirectory() as tmp:
             cfg = config.UIAutoConfig(
-                serial="46111FDAS001FR",
+                serial="TESTSERIAL0001",
                 app_package="com.lynkco.customer",
                 rules_file=config.DEFAULT_RULES_FILE,
                 step_timeout=1.0,
@@ -911,7 +911,7 @@ class TestAutoUnlockAndSleep(unittest.TestCase):
 
     def test_pin_unlock_failure_strictly_once_aborts_and_triggers_bark_alert(self) -> None:
         raw, cmds = self._make_stateful_lock_device(unlock_on=None)  # 始终锁屏，模拟 PIN 解锁失败
-        ctrl = device.DeviceController("46111FDAS001FR", raw)
+        ctrl = device.DeviceController("TESTSERIAL0001", raw)
         notify_calls: list[dict] = []
 
         def fake_notify(**kwargs):
@@ -921,7 +921,7 @@ class TestAutoUnlockAndSleep(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             cfg = config.UIAutoConfig(
-                serial="46111FDAS001FR",
+                serial="TESTSERIAL0001",
                 app_package="com.lynkco.customer",
                 rules_file=config.DEFAULT_RULES_FILE,
                 step_timeout=1.0,
@@ -959,10 +959,10 @@ class TestAutoUnlockAndSleep(unittest.TestCase):
 
     def test_swipe_mode_success_and_failure(self) -> None:
         raw_ok, cmds_ok = self._make_stateful_lock_device(unlock_on="swipe")
-        ctrl_ok = device.DeviceController("46111FDAS001FR", raw_ok)
+        ctrl_ok = device.DeviceController("TESTSERIAL0001", raw_ok)
         with tempfile.TemporaryDirectory() as tmp:
             cfg = config.UIAutoConfig(
-                serial="46111FDAS001FR",
+                serial="TESTSERIAL0001",
                 app_package="com.lynkco.customer",
                 rules_file=config.DEFAULT_RULES_FILE,
                 step_timeout=1.0,
@@ -979,7 +979,7 @@ class TestAutoUnlockAndSleep(unittest.TestCase):
             self.assertFalse(any("input keyevent 8" in c for c in cmds_ok))
 
             raw_fail, cmds_fail = self._make_stateful_lock_device(unlock_on=None)
-            ctrl_fail = device.DeviceController("46111FDAS001FR", raw_fail)
+            ctrl_fail = device.DeviceController("TESTSERIAL0001", raw_fail)
             with self.assertRaises(unlock.DeviceUnlockFailedError):
                 unlock.unlock_device_if_needed(ctrl_fail, cfg, sleep_fn=lambda _: None)
             self.assertEqual(sum(1 for c in cmds_fail if c.startswith("input swipe ")), 1)
@@ -993,7 +993,7 @@ class TestLoopbackAndTermuxCompat(unittest.TestCase):
     def test_auto_loopback_resolves_online_loopback_and_preserves_exact_serial(self) -> None:
         fake_adb = mock.MagicMock()
         fake_adb.list.return_value = [
-            mock.MagicMock(serial="46111FDAS001FR", state="device"),
+            mock.MagicMock(serial="TESTSERIAL0001", state="device"),
             mock.MagicMock(serial="127.0.0.1:5555", state="offline"),
             mock.MagicMock(serial="127.0.0.1:41235", state="device"),
         ]
@@ -1024,7 +1024,7 @@ class TestLoopbackAndTermuxCompat(unittest.TestCase):
 
         # 4) 无在线回环设备时绝不回退连接 USB 设备
         fake_adb.list.return_value = [
-            mock.MagicMock(serial="46111FDAS001FR", state="device"),
+            mock.MagicMock(serial="TESTSERIAL0001", state="device"),
             mock.MagicMock(serial="127.0.0.1:41235", state="offline"),
         ]
         with self.assertRaises(device.DeviceNotConnectedError) as ctx:
@@ -1033,8 +1033,8 @@ class TestLoopbackAndTermuxCompat(unittest.TestCase):
 
         # 5) 精确序列号模式保持原有强绑定，不受影响
         self.assertEqual(
-            device.resolve_target_serial("46111FDAS001FR", adb_client=fake_adb),
-            "46111FDAS001FR",
+            device.resolve_target_serial("TESTSERIAL0001", adb_client=fake_adb),
+            "TESTSERIAL0001",
         )
 
     def test_daily_done_lock_skip_if_done_and_force_override(self) -> None:
@@ -1274,10 +1274,10 @@ class TestLoopbackAndTermuxCompat(unittest.TestCase):
         import struct
 
         # 构造含 DNS 名称压缩指针的真实风格 mDNS 响应包：
-        # PTR: _adb-tls-connect._tcp.local -> adb-46111FDAS001FR-3JjKSq._adb-tls-connect._tcp.local
-        # SRV: adb-46111FDAS001FR-3JjKSq._adb-tls-connect._tcp.local -> port 41961
+        # PTR: _adb-tls-connect._tcp.local -> adb-TESTSERIAL0001-3JjKSq._adb-tls-connect._tcp.local
+        # SRV: adb-TESTSERIAL0001-3JjKSq._adb-tls-connect._tcp.local -> port 41961
         svc_name = mdns_adb.encode_dns_name("_adb-tls-connect._tcp.local")
-        inst_prefix = b"\x19adb-46111FDAS001FR-3JjKSq"
+        inst_prefix = b"\x19adb-TESTSERIAL0001-3JjKSq"
         header = struct.pack("!HHHHHH", 0, 0x8400, 0, 2, 0, 0)
         # RR1 (PTR) at offset 12 -> service name starts at offset 12
         ptr_rdata = inst_prefix + struct.pack("!H", 0xC000 | 12)
@@ -1294,7 +1294,7 @@ class TestLoopbackAndTermuxCompat(unittest.TestCase):
         hits = mdns_adb.parse_adb_srv_ports(pkt)
         self.assertEqual(len(hits), 1)
         self.assertEqual(hits[0][1], 41961)
-        self.assertIn("46111FDAS001FR", hits[0][0])
+        self.assertIn("TESTSERIAL0001", hits[0][0])
 
         # 畸形/循环指针报文不崩溃、返回空
         bad_ptr_pkt = struct.pack("!HHHHHH", 0, 0x8400, 0, 1, 0, 0) + b"\xc0\x0c" + b"\x00" * 12
@@ -1412,12 +1412,12 @@ class TestOpenShareRecoveryAndGuards(unittest.TestCase):
         raw.shell.side_effect = tracking_shell
 
         rules_doc = config.load_rules(config.DEFAULT_RULES_FILE)
-        ctrl = device.DeviceController("46111FDAS001FR", raw)
+        ctrl = device.DeviceController("TESTSERIAL0001", raw)
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             cfg = config.UIAutoConfig(
-                serial="46111FDAS001FR",
+                serial="TESTSERIAL0001",
                 app_package="com.lynkco.customer",
                 rules_file=config.DEFAULT_RULES_FILE,
                 step_timeout=0.0,
@@ -1471,7 +1471,7 @@ class TestOpenShareRecoveryAndGuards(unittest.TestCase):
                 recovered_xml,       # attempt 1 wait -> hits target
             ]
         )
-        ctrl = device.DeviceController("46111FDAS001FR", raw)
+        ctrl = device.DeviceController("TESTSERIAL0001", raw)
         rules_doc = {
             "schema_version": 1,
             "app_package": "com.lynkco.customer",
@@ -1492,7 +1492,7 @@ class TestOpenShareRecoveryAndGuards(unittest.TestCase):
 
             raw.press.side_effect = check_dump_on_press
             cfg = config.UIAutoConfig(
-                serial="46111FDAS001FR",
+                serial="TESTSERIAL0001",
                 app_package="com.lynkco.customer",
                 rules_file=config.DEFAULT_RULES_FILE,
                 step_timeout=0.0,
@@ -1549,12 +1549,12 @@ class TestOpenShareRecoveryAndGuards(unittest.TestCase):
                 signed_xml,    # sign_success_markers -> 已签到
             ]
         )
-        ctrl = device.DeviceController("46111FDAS001FR", raw)
+        ctrl = device.DeviceController("TESTSERIAL0001", raw)
         rules_doc = config.load_rules(config.DEFAULT_RULES_FILE)
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             cfg = config.UIAutoConfig(
-                serial="46111FDAS001FR",
+                serial="TESTSERIAL0001",
                 app_package="com.lynkco.customer",
                 rules_file=config.DEFAULT_RULES_FILE,
                 step_timeout=1.0,
@@ -1585,7 +1585,7 @@ class TestOpenShareRecoveryAndGuards(unittest.TestCase):
             return orig_shell(cmd)
 
         raw_unlocked.shell.side_effect = capture_shell
-        ctrl_unlocked = device.DeviceController("46111FDAS001FR", raw_unlocked)
+        ctrl_unlocked = device.DeviceController("TESTSERIAL0001", raw_unlocked)
         ctrl_unlocked.swipe_ratio(0.5, 0.78, 0.5, 0.24, duration_ms=350, reason="next_card")
         self.assertIn("input swipe 672 2333 672 718 350", cmds_unlocked)
 
@@ -1598,7 +1598,7 @@ class TestOpenShareRecoveryAndGuards(unittest.TestCase):
             return orig_locked_shell(cmd)
 
         raw_locked.shell.side_effect = capture_locked_shell
-        ctrl_locked = device.DeviceController("46111FDAS001FR", raw_locked)
+        ctrl_locked = device.DeviceController("TESTSERIAL0001", raw_locked)
         with self.assertRaises(device.DeviceLockedError):
             ctrl_locked.swipe_ratio(0.5, 0.78, 0.5, 0.24, duration_ms=350, reason="locked")
         self.assertFalse(any(c.startswith("input swipe ") for c in cmds_locked))

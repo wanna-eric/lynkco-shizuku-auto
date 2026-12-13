@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "description": "基于 Pixel 9 Pro XL (46111FDAS001FR) 实机采集的真实页面控件树生成的规则：领克 App 内 100% 纯 XML 控件树定位 + 弹窗免疫白名单；微信内受 com.tencent.mm 前台校验的受控比例坐标兜底。",
+  "description": "基于 Android 实机采集的真实页面控件树生成的规则：领克 App 内 100% 纯 XML 控件树定位 + 弹窗免疫白名单；微信内受 com.tencent.mm 前台校验的受控比例坐标兜底。",
   "app_package": "com.lynkco.customer",
   "popups": [],
   "popup_exclude_markers": [

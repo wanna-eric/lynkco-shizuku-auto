@@ -25,7 +25,7 @@
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\scripts\termux\deploy_to_pixel.ps1 -Preview
-    powershell -ExecutionPolicy Bypass -File .\scripts\termux\deploy_to_pixel.ps1 -Serial 46111FDAS001FR -CronTime "06:30"
+    powershell -ExecutionPolicy Bypass -File .\scripts\termux\deploy_to_pixel.ps1 -Serial EXAMPLE0000001 -CronTime "06:30"
 #>
 [CmdletBinding()]
 param(
@@ -57,7 +57,11 @@ if ([string]::IsNullOrWhiteSpace($Serial) -and (Test-Path -LiteralPath $LocalEnv
     }
 }
 if ([string]::IsNullOrWhiteSpace($Serial)) {
-    $Serial = "46111FDAS001FR"
+    if ($Preview) {
+        $Serial = "<ANDROID_SERIAL>"
+    } else {
+        throw "未指定设备序列号：请传入 -Serial 参数，或在本地 .env 中配置 ANDROID_SERIAL。"
+    }
 }
 
 $StageRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("lky_termux_stage_" + (Get-Date -Format "yyyyMMdd_HHmmss"))
