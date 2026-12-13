@@ -104,6 +104,7 @@ object SelectorEngine {
 
     fun extractPostTitle(roots: List<UiNode>): String {
         val candidates = flatten(roots).mapNotNull { node ->
+            if (node.packageName == SYSTEM_UI_PACKAGE) return@mapNotNull null
             val raw = node.text.trim().ifEmpty { node.contentDesc.trim() }
             if (raw.length !in 4..60) return@mapNotNull null
             if (raw in IGNORED_POST_TITLE_TEXTS) return@mapNotNull null

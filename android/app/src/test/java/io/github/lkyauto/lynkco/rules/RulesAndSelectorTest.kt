@@ -209,13 +209,15 @@ class RulesAndSelectorTest {
         assertEquals("提车半年真实用车体验与油耗汇报", SelectorEngine.extractPostTitle(listOf(postRoot)))
 
         // Real-device regression: upper article title MUST beat a longer comment further down the page
+        // AND must ignore com.android.systemui status-bar notification nodes
         val realPostRoot = UiNode(
             packageName = "com.lynkco.customer",
             bounds = NodeBounds(0, 0, 1080, 2400),
             children = listOf(
-                UiNode(text = "Co客大会福利专区上线：十周年先把福利给到Co客！", className = "android.widget.TextView", bounds = NodeBounds(60, 1140, 1020, 1280)),
-                UiNode(text = "Co:club同学", className = "android.widget.TextView", bounds = NodeBounds(200, 1340, 500, 1390)),
-                UiNode(text = "倒计时ing！一边蹲十周年福利，一边期待900L发布会，希望能看到更多重磅消息！", className = "android.widget.TextView", bounds = NodeBounds(140, 1850, 1000, 2020))
+                UiNode(contentDesc = "领克自动签到通知：", packageName = "com.android.systemui", bounds = NodeBounds(171, 3, 237, 199)),
+                UiNode(text = "Co客大会福利专区上线：十周年先把福利给到Co客！", className = "android.widget.TextView", packageName = "com.lynkco.customer", bounds = NodeBounds(60, 1140, 1020, 1280)),
+                UiNode(text = "Co:club同学", className = "android.widget.TextView", packageName = "com.lynkco.customer", bounds = NodeBounds(200, 1340, 500, 1390)),
+                UiNode(text = "倒计时ing！一边蹲十周年福利，一边期待900L发布会，希望能看到更多重磅消息！", className = "android.widget.TextView", packageName = "com.lynkco.customer", bounds = NodeBounds(140, 1850, 1000, 2020))
             )
         )
         assertEquals(

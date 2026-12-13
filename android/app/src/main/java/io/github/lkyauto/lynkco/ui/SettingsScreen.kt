@@ -92,6 +92,12 @@ fun SettingsScreen(
         ElevatedCard(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("定时调度", fontWeight = FontWeight.Bold)
+                Text(
+                    "当前已生效闹钟：${uiState.nextTriggerText}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold
+                )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("开启每日定时", modifier = Modifier.weight(1f))
                     Switch(
@@ -99,7 +105,7 @@ fun SettingsScreen(
                         onCheckedChange = { v -> viewModel.updateConfig { it.copy(scheduleEnabled = v) } }
                     )
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
                         value = hourStr,
                         onValueChange = { s -> hourStr = s.filter(Char::isDigit).take(2) },
@@ -117,6 +123,39 @@ fun SettingsScreen(
                         singleLine = true
                     )
                 }
+                val parsedH = hourStr.toIntOrNull()
+                val parsedM = minStr.toIntOrNull()
+                val scheduleDirty = (parsedH != null && parsedH != cfg.scheduleHour) ||
+                    (parsedM != null && parsedM != cfg.scheduleMinute)
+                if (scheduleDirty) {
+                    Text(
+                        "时间已修改，请点击下方「应用定时时间」立即写入系统闹钟",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        modifier = Modifier.weight(1f),
+                        enabled = parsedH in 0..23 && parsedM in 0..59,
+                        onClick = {
+                            if (parsedH != null && parsedM != null) {
+                                hourStr = parsedH.toString().padStart(2, '0')
+                                minStr = parsedM.toString().padStart(2, '0')
+                                viewModel.applyScheduleTime(parsedH, parsedM)
+                            }
+                        }
+                    ) {
+                        Text("应用定时时间")
+                    }
+                    OutlinedButton(onClick = { viewModel.clearTodayDoneOnly() }) {
+                        Text("清今日锁")
+                    }
+                }
+                Text(
+                    "提示：若今天已执行成功过，定时响铃会自动跳过不亮屏；测试定时前可先点「清今日锁」。",
+                    style = MaterialTheme.typography.bodySmall
+                )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(
                         checked = cfg.retryOnceOnTransientError,

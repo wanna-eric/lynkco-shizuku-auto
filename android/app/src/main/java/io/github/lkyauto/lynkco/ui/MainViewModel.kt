@@ -410,6 +410,34 @@ class MainViewModel(
         }
     }
 
+    fun clearTodayDoneOnly() {
+        viewModelScope.launch(Dispatchers.IO) {
+            container.dailyDoneStore.clearToday()
+            setBanner("已清除今日完成锁（历史记录已保留），下次定时闹钟将正常唤醒执行")
+            refreshAll()
+        }
+    }
+
+    fun applyScheduleTime(hour: Int, minute: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val safeH = hour.coerceIn(0, 23)
+            val safeM = minute.coerceIn(0, 59)
+            var nextDesc = "未开启定时"
+            configMutex.withLock {
+                val updated = container.configStore.update {
+                    it.copy(scheduleEnabled = true, scheduleHour = safeH, scheduleMinute = safeM)
+                }
+                val triggerAt = container.alarmScheduler.scheduleNextDaily(updated)
+                if (triggerAt != null) {
+                    val dt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(triggerAt), ZoneId.systemDefault())
+                    nextDesc = dt.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+                }
+            }
+            setBanner("定时已生效！下次精准唤醒时间：$nextDesc")
+            refreshAll()
+        }
+    }
+
     fun clearRunHistory() {
         viewModelScope.launch(Dispatchers.IO) {
             container.runArchiveStore.clearAll()
