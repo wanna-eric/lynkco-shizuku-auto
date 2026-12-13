@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">领克自动签到</string>
+    <string name="accessibility_service_label">领克自动签到辅助服务</string>
+    <string name="accessibility_service_description">仅在每日领克 App 签到与发帖分享任务窗口期读取界面控件树并在受限国产 ROM 上执行点击兜底；默认由 Shizuku 临时开启并在任务结束后自动关闭。</string>
+</resources>
