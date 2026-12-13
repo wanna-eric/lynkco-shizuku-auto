@@ -11,8 +11,8 @@
 
 前往 [**Releases**](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/latest) 页面下载最新版安装包：
 
-- **最新版本**：[`v1.0.1`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v1.0.1)
-- **安装包**：[`lynkco-shizuku-auto-v1.0.1-arm64.apk`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v1.0.1/lynkco-shizuku-auto-v1.0.1-arm64.apk)（Android 10+ / `arm64-v8a`）
+- **最新版本**：[`v1.0.2`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v1.0.2)
+- **安装包**：[`lynkco-shizuku-auto-v1.0.2-arm64.apk`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v1.0.2/lynkco-shizuku-auto-v1.0.2-arm64.apk)（Android 10+ / `arm64-v8a`）
 - **应用包名**：`io.github.lkyauto.lynkco`（安装后桌面显示名称：`领克自动签到`）
 
 ---
