@@ -259,4 +259,43 @@ class RulesAndSelectorTest {
         assertFalse(repo.hasOverride())
         assertEquals("立即签到", repo.load().document.steps["do_sign"]?.firstOrNull()?.text)
     }
+
+    @Test
+    fun v433WhiteUiPostBottomShareButtonAndTextBasedShareSheetMatch() {
+        // Exact v4.3.3 white-UI post detail bottom bar captured from Pixel 9 Pro XL (1344x2992)
+        val postV433 = UiNode(
+            packageName = "com.lynkco.customer",
+            bounds = NodeBounds(0, 0, 1344, 2920),
+            children = listOf(
+                UiNode(text = "\ue61a", className = "android.widget.TextView", packageName = "com.lynkco.customer", bounds = NodeBounds(1146, 171, 1278, 303)),
+                UiNode(text = "留下你的精彩回复", className = "android.widget.TextView", packageName = "com.lynkco.customer", bounds = NodeBounds(132, 2709, 477, 2793)),
+                UiNode(text = "base64star", className = "android.widget.Image", packageName = "com.lynkco.customer", bounds = NodeBounds(627, 2715, 702, 2790)),
+                UiNode(text = "99", className = "android.widget.TextView", packageName = "com.lynkco.customer", bounds = NodeBounds(714, 2724, 765, 2778)),
+                UiNode(text = "resize,w_750", className = "android.widget.Image", packageName = "com.lynkco.customer", bounds = NodeBounds(849, 2715, 924, 2790)),
+                UiNode(text = "2311", className = "android.widget.TextView", packageName = "com.lynkco.customer", bounds = NodeBounds(933, 2724, 1035, 2778)),
+                UiNode(text = "resize,w_750", className = "android.widget.Image", packageName = "com.lynkco.customer", bounds = NodeBounds(1089, 2715, 1164, 2790)),
+                UiNode(text = "9431", className = "android.widget.TextView", packageName = "com.lynkco.customer", bounds = NodeBounds(1173, 2724, 1275, 2778))
+            )
+        )
+        val shareBtn = SelectorEngine.findPostBottomShareButton(listOf(postV433), 1344, 2992)
+        assertNotNull("Must locate v4.3.3 rightmost bottom-bar share image icon", shareBtn)
+        assertEquals(1126, shareBtn!!.node.bounds.centerX)
+        assertEquals(2752, shareBtn.node.bounds.centerY)
+
+        // Verify bundled rules_default.json matches v4.3.3 text-based "微信好友" & "分享到"
+        val defaultJson = File("src/main/assets/rules_default.json").readText(Charsets.UTF_8)
+        val doc = RulesParser.parse(defaultJson).document
+        val shareSheetV433 = UiNode(
+            packageName = "com.lynkco.customer",
+            bounds = NodeBounds(0, 0, 1344, 2920),
+            children = listOf(
+                UiNode(text = "分享到", className = "android.widget.TextView", packageName = "com.lynkco.customer", bounds = NodeBounds(585, 2073, 759, 2145)),
+                UiNode(text = "微信好友", className = "android.widget.TextView", packageName = "com.lynkco.customer", bounds = NodeBounds(435, 2442, 609, 2493))
+            )
+        )
+        val wxRule = doc.steps["complete_share"]!!.first()
+        val wxHit = SelectorEngine.matchRule(listOf(shareSheetV433), wxRule)
+        assertNotNull("Bundled tap_share_wechat_friend must match v4.3.3 text='微信好友'", wxHit)
+        assertTrue(doc.popupExcludeMarkers.any { SelectorEngine.matchRule(listOf(shareSheetV433), it) != null })
+    }
 }

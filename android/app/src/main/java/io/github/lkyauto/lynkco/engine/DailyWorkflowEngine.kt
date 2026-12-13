@@ -577,15 +577,27 @@ class DailyWorkflowEngine(
             device.tap(chosen.node.bounds.centerX, chosen.node.bounds.centerY)
             delayFn((postCardRule.waitAfterSec * 1000).toLong().coerceAtLeast(1_000L))
 
-            // Look for open_share icon inside post
+            // Look for open_share icon inside post (v4.3.1 \ue61b OR v4.3.3 white-UI bottom-bar relative share icon)
             val shareRule = openShareSteps.firstOrNull()
             var shareIconHit: MatchedNode? = null
-            if (shareRule != null) {
-                val quickTimeoutSec = config.stepTimeoutSec.coerceAtMost(5)
-                shareIconHit = findRuleWithRetries(shareRule, interceptor, runDir, "POST_DETAIL", quickTimeoutSec, onPopupDismissed, log)
+            val quickPolls = (config.stepTimeoutSec.coerceAtMost(5).coerceAtLeast(2) * 2)
+            var clearedPostMidway = false
+            for (p in 0 until quickPolls) {
+                val curRoots = device.dumpRoots()
+                shareIconHit = shareRule?.let { SelectorEngine.matchRule(curRoots, it) }
+                    ?: SelectorEngine.findPostBottomShareButton(curRoots, screenW, screenH)
+                if (shareIconHit != null) break
+                if (!clearedPostMidway && p == quickPolls / 2) {
+                    clearedPostMidway = true
+                    onPopupDismissed(interceptor.intercept(runDir, "POST_DETAIL", curRoots, log))
+                }
+                delayFn(500L)
             }
 
             if (shareIconHit == null) {
+                if (attempt == maxAttempts - 1) {
+                    onDump("post_no_share_button")
+                }
                 log("当前帖子未出现分享按钮，返回探索页下滑切换下一张卡片")
                 device.pressBack()
                 delayFn(800L)
@@ -604,14 +616,14 @@ class DailyWorkflowEngine(
                 .joinToString(" | ")
             log("已提取帖子标题关键词: ${extractedTitle.ifBlank { "(未提取到)" }}")
 
+            log("已定位分享按钮: ${shareIconHit.ruleName} (${shareIconHit.matchedBy}) -> (${shareIconHit.node.bounds.centerX}, ${shareIconHit.node.bounds.centerY})")
             device.tap(shareIconHit.node.bounds.centerX, shareIconHit.node.bounds.centerY)
-            delayFn((shareRule!!.waitAfterSec * 1000).toLong().coerceAtLeast(800L))
+            delayFn(((shareRule?.waitAfterSec ?: 1.5) * 1000).toLong().coerceAtLeast(800L))
             shareSheetOpened = true
             break
         }
 
         if (!shareSheetOpened) {
-            onDump("post_no_share_button")
             throw IllegalStateException("连续切换 $maxAttempts 张帖子卡片均未找到分享按钮")
         }
 

@@ -6,11 +6,13 @@
   "popup_exclude_markers": [
     {
       "name": "protect_share_sheet_title",
-      "description": "分享到"
+      "description": "分享到",
+      "text": "分享到"
     },
     {
       "name": "protect_share_wechat",
-      "description": "微信好友"
+      "description": "微信好友",
+      "text": "微信好友"
     },
     {
       "name": "protect_sign_page",
@@ -55,6 +57,7 @@
       "enabled": true,
       "allowed_packages": ["com.lynkco.customer"],
       "description": "关闭弹窗",
+      "text": "关闭弹窗",
       "clickable_only": false,
       "wait_after_sec": 0.8
     },
@@ -64,6 +67,7 @@
       "enabled": true,
       "allowed_packages": ["com.lynkco.customer"],
       "description": "关闭",
+      "text": "关闭",
       "exclude_if_present": [
         {
           "name": "exclude_post_detail",
@@ -124,7 +128,8 @@
         },
         {
           "name": "post_reply_hint",
-          "description": "留下你的精彩回复"
+          "description": "留下你的精彩回复",
+          "text": "留下你的精彩回复"
         }
       ]
     },
@@ -132,11 +137,13 @@
       "markers": [
         {
           "name": "share_sheet_title",
-          "description": "分享到"
+          "description": "分享到",
+          "text": "分享到"
         },
         {
           "name": "share_sheet_wechat_friend",
-          "description": "微信好友"
+          "description": "微信好友",
+          "text": "微信好友"
         }
       ]
     }
@@ -197,6 +204,7 @@
       {
         "name": "tap_post_share_icon",
         "description": "\ue61b",
+        "text": "\ue61b",
         "clickable_only": false,
         "wait_after_sec": 1.5
       }
@@ -205,6 +213,7 @@
       {
         "name": "tap_share_wechat_friend",
         "description": "微信好友",
+        "text": "微信好友",
         "clickable_only": false,
         "wait_after_sec": 2.5
       }

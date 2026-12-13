@@ -142,6 +142,52 @@ object SelectorEngine {
             .orEmpty()
     }
 
+    /**
+     * Lynk & Co v4.3.3+ white-UI post detail bottom bar replaced the iconfont "\ue61b" with a PNG Image
+     * aligned on the same horizontal row as "留下你的精彩回复" ([收藏] [点赞] [分享]).
+     * Locates the rightmost share icon on that row dynamically across any screen resolution.
+     */
+    fun findPostBottomShareButton(
+        roots: List<UiNode>,
+        screenW: Int,
+        screenH: Int
+    ): MatchedNode? {
+        if (screenW <= 0 || screenH <= 0) return null
+        val allNodes = flatten(roots).filter { it.packageName != SYSTEM_UI_PACKAGE }
+        val minBarY = (screenH * 0.72).toInt()
+        val replyAnchor = allNodes.firstOrNull { node ->
+            val label = node.text.trim().ifEmpty { node.contentDesc.trim() }
+            label.contains("留下你的精彩回复") && node.bounds.centerY >= minBarY
+        } ?: return null
+
+        val barY = replyAnchor.bounds.centerY
+        val yTolerance = (screenH * 0.045).toInt().coerceAtLeast(80)
+        val rowRightCandidates = allNodes.filter { node ->
+            val b = node.bounds
+            b.left > replyAnchor.bounds.right &&
+                kotlin.math.abs(b.centerY - barY) <= yTolerance &&
+                b.width in 20..(screenW / 3) &&
+                b.height in 20..220
+        }
+        if (rowRightCandidates.isEmpty()) return null
+
+        val imageIcons = rowRightCandidates.filter { node ->
+            (node.className.endsWith("Image") || node.className.endsWith("ImageView")) &&
+                node.bounds.centerX >= (screenW * 0.68).toInt()
+        }
+        val chosen = imageIcons.maxByOrNull { it.bounds.centerX }
+            ?: rowRightCandidates
+                .filter { it.bounds.centerX >= (screenW * 0.72).toInt() }
+                .maxByOrNull { it.bounds.centerX }
+            ?: return null
+
+        return MatchedNode(
+            ruleName = "post_bottom_bar_share_v433",
+            matchedBy = "bottom_bar_relative",
+            node = chosen
+        )
+    }
+
     fun serializeToXml(roots: List<UiNode>): String {
         val sb = StringBuilder(2048)
         sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
