@@ -59,6 +59,30 @@
             android:name=".calibration.CalibrationActionReceiver"
             android:exported="false" />
 
+        <receiver
+            android:name=".scheduler.DailyAlarmReceiver"
+            android:exported="false" />
+
+        <receiver
+            android:name=".scheduler.BootRescheduleReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
+            </intent-filter>
+        </receiver>
+
+        <service
+            android:name=".scheduler.AutomationForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Scheduled daily Lynk &amp; Co check-in and WeChat share automation via Shizuku" />
+        </service>
+
     </application>
 
 </manifest>

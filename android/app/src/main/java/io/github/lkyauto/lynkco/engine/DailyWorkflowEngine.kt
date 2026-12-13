@@ -1,0 +1,599 @@
+package io.github.lkyauto.lynkco.engine
+
+import io.github.lkyauto.lynkco.notify.NotificationDispatcher
+import io.github.lkyauto.lynkco.notify.NotifyPriority
+import io.github.lkyauto.lynkco.rules.MatchedNode
+import io.github.lkyauto.lynkco.rules.RulesDocument
+import io.github.lkyauto.lynkco.rules.RulesRepository
+import io.github.lkyauto.lynkco.rules.SelectorEngine
+import io.github.lkyauto.lynkco.rules.SelectorRule
+import io.github.lkyauto.lynkco.rules.UiNode
+import io.github.lkyauto.lynkco.shizuku.AccessibilityGuard
+import io.github.lkyauto.lynkco.shizuku.AccessibilitySession
+import io.github.lkyauto.lynkco.state.DailyDoneStore
+import io.github.lkyauto.lynkco.state.EncryptedConfigStore
+import io.github.lkyauto.lynkco.state.RunArchiveStore
+import io.github.lkyauto.lynkco.state.RunRecord
+import io.github.lkyauto.lynkco.state.SecretMasker
+import io.github.lkyauto.lynkco.state.ShareMode
+import java.io.File
+import java.time.LocalDate
+import java.time.OffsetDateTime
+import java.time.format.DateTimeFormatter
+
+data class WorkflowRunOptions(
+    val forceRun: Boolean = false,
+    val signOnlyOverride: Boolean = false,
+    val sendNotifications: Boolean = true,
+    val triggeredByAlarm: Boolean = false,
+    val isRetryRun: Boolean = false
+)
+
+class DailyWorkflowEngine(
+    private val device: DeviceController,
+    private val a11yGuard: AccessibilityGuard,
+    private val unlockController: UnlockController,
+    private val rulesRepository: RulesRepository,
+    private val weChatShareExecutor: WeChatShareExecutor,
+    private val configStore: EncryptedConfigStore,
+    private val dailyDoneStore: DailyDoneStore,
+    private val runArchiveStore: RunArchiveStore,
+    private val notificationDispatcher: NotificationDispatcher,
+    private val clockDate: () -> LocalDate = { LocalDate.now() },
+    private val nowIso: () -> String = { OffsetDateTime.now().toString() },
+    private val delayFn: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) },
+    private val onStageProgress: (String) -> Unit = {}
+) {
+    suspend fun run(options: WorkflowRunOptions = WorkflowRunOptions()): RunRecord {
+        val config = configStore.load()
+        val effectiveSignOnly = options.signOnlyOverride || config.shareMode == ShareMode.SIGN_ONLY
+        val today = clockDate()
+        val runId = "run_${today}_${System.currentTimeMillis()}"
+        val startedAt = nowIso()
+
+        val states = mutableListOf<String>()
+        val logs = mutableListOf<String>()
+        val xmlFiles = mutableListOf<String>()
+        val pngFiles = mutableListOf<String>()
+
+        fun enterState(state: String) {
+            states += state
+            logs += "[$state] 进入阶段"
+            onStageProgress(state)
+        }
+
+        fun log(msg: String) {
+            logs += SecretMasker.redact(msg)
+        }
+
+        enterState("INIT")
+        enterState("PRECHECK")
+
+        // 1. Daily idempotency check (zero Shizuku/screen wake when already done)
+        if (!options.forceRun) {
+            val doneCheck = dailyDoneStore.isDoneToday(today, requireShare = !effectiveSignOnly)
+            if (doneCheck.done) {
+                log("今日 ($today) 已完成签到与分享（runId=${doneCheck.runId}），跳过执行")
+                val skippedRecord = RunRecord(
+                    runId = runId,
+                    startedAtIso = startedAt,
+                    status = "skipped",
+                    stateHistory = states,
+                    signStatus = doneCheck.signStatus,
+                    signDetail = "当日防重锁生效，跳过重复执行",
+                    shareStatus = doneCheck.shareStatus,
+                    shareDetail = "当日防重锁生效，跳过重复执行",
+                    logLines = logs
+                )
+                runArchiveStore.saveRecord(skippedRecord)
+                if (config.notifyOnSkip && options.sendNotifications) {
+                    notificationDispatcher.dispatch(
+                        config = config,
+                        title = "领克每日任务已跳过",
+                        body = "今日（$today）任务已完成，无需重复亮屏执行。",
+                        priority = NotifyPriority.NORMAL
+                    )
+                }
+                return skippedRecord
+            }
+        }
+
+        // 2. Shizuku liveness precheck before touching screen
+        if (!device.isShizukuAliveAndAuthorized()) {
+            val err = "Shizuku 未运行或未授权，请打开 Shizuku 激活（非 Root 设备重启后需重新通过无线调试启动）"
+            log(err)
+            val failedRecord = RunRecord(
+                runId = runId,
+                startedAtIso = startedAt,
+                status = "failed",
+                stateHistory = states,
+                error = err,
+                logLines = logs
+            )
+            runArchiveStore.saveRecord(failedRecord)
+            if (options.sendNotifications) {
+                notificationDispatcher.dispatch(
+                    config = config,
+                    title = "领克自动签到失败：Shizuku 离线",
+                    body = err,
+                    priority = NotifyPriority.HIGH_ALERT
+                )
+            }
+            return failedRecord
+        }
+
+        val runDir = runArchiveStore.createRunDir(runId)
+        val parsedRules = rulesRepository.load()
+        val rulesDoc = parsedRules.document
+        parsedRules.warnings.forEach { log("规则提示: $it") }
+        val interceptor = PopupInterceptor(device, rulesDoc, config.maxPopupDismiss, delayFn)
+
+        var unlockOutcome: UnlockOutcome? = null
+        var a11ySession: AccessibilitySession? = null
+        var status = "failed"
+        var signStatus = ""
+        var signDetail = ""
+        var shareStatus = if (effectiveSignOnly) "skipped" else ""
+        var shareDetail = if (effectiveSignOnly) "仅签到模式已跳过" else ""
+        var popupsDismissed = 0
+        var coPoints = ""
+        var energy = ""
+        var errorMsg = ""
+        var failureIsUnlockOrShizuku = false
+
+        try {
+            // 3. UNLOCK_CHECK
+            enterState("UNLOCK_CHECK")
+            unlockOutcome = unlockController.unlockIfNeeded(config)
+            log("解锁检查: ${unlockOutcome.detail}")
+
+            // 4. ENABLE_A11Y
+            enterState("ENABLE_A11Y")
+            a11ySession = a11yGuard.acquire()
+            log("无障碍已就绪（ownedByRun=${a11ySession.ownedByRun}）")
+
+            // 5. LAUNCH_APP
+            enterState("LAUNCH_APP")
+            device.startApp(rulesDoc.appPackage)
+            delayFn(2_000L)
+
+            // 6. CLEAR_POPUPS
+            enterState("CLEAR_POPUPS")
+            popupsDismissed += interceptor.intercept(runDir, "CLEAR_POPUPS", log = ::log)
+
+            // 7. DAILY_SIGN
+            enterState("DAILY_SIGN")
+            val signMetrics = executeDailySign(
+                rulesDoc = rulesDoc,
+                interceptor = interceptor,
+                runDir = runDir,
+                stepTimeoutSec = config.stepTimeoutSec,
+                onPopupDismissed = { popupsDismissed += it },
+                log = ::log
+            )
+            signStatus = signMetrics.signStatus
+            signDetail = signMetrics.signDetail
+            if (signMetrics.coPoints.isNotBlank()) coPoints = signMetrics.coPoints
+            if (signMetrics.energy.isNotBlank()) energy = signMetrics.energy
+
+            // 8. POST_SHARE
+            enterState("POST_SHARE")
+            if (effectiveSignOnly) {
+                shareStatus = "skipped"
+                shareDetail = "仅签到模式已跳过分享"
+                log(shareDetail)
+            } else {
+                val shareOutcome = executePostShare(
+                    config = config,
+                    rulesDoc = rulesDoc,
+                    interceptor = interceptor,
+                    runDir = runDir,
+                    onPopupDismissed = { popupsDismissed += it },
+                    onDump = { tag ->
+                        val (xml, png) = interceptor.dumpUnknownBlocker(runDir, "POST_SHARE", tag)
+                        xml?.let { xmlFiles += it }
+                        png?.let { pngFiles += it }
+                    },
+                    log = ::log
+                )
+                if (!shareOutcome.ok) {
+                    shareStatus = "failed"
+                    shareDetail = shareOutcome.detail
+                    throw IllegalStateException("微信分享失败: ${shareOutcome.detail}")
+                }
+                shareStatus = "shared"
+                shareDetail = shareOutcome.detail
+            }
+
+            status = "success"
+        } catch (e: DeviceLockedException) {
+            failureIsUnlockOrShizuku = true
+            errorMsg = e.message ?: "设备锁屏中止"
+            log("锁屏安全中止: $errorMsg")
+        } catch (e: Throwable) {
+            errorMsg = SecretMasker.redact(e.message ?: e.toString())
+            log("执行异常: $errorMsg")
+            if (a11ySession != null) {
+                val (xml, png) = interceptor.dumpUnknownBlocker(runDir, states.lastOrNull() ?: "ERR", "failure")
+                xml?.let { xmlFiles += it }
+                png?.let { pngFiles += it }
+            }
+        } finally {
+            enterState("METRICS_AND_ARCHIVE")
+
+            if (a11ySession != null) {
+                enterState("DISABLE_A11Y")
+                runCatching { a11yGuard.release(a11ySession) }
+                    .onFailure { log("关闭临时无障碍失败: ${it.message}") }
+            }
+
+            enterState("SLEEP_LOCK")
+            runCatching {
+                val slept = unlockController.lockAfterRunIfNeeded(config, unlockOutcome)
+                if (slept) log("已执行任务后自动息屏 (KEYCODE_SLEEP)")
+            }.onFailure { log("自动息屏失败: ${it.message}") }
+
+            if (status == "success") {
+                dailyDoneStore.recordSuccess(today, runId, signStatus, shareStatus)
+            }
+
+            val record = RunRecord(
+                runId = runId,
+                startedAtIso = startedAt,
+                status = status,
+                stateHistory = states,
+                signStatus = signStatus,
+                signDetail = signDetail,
+                shareStatus = shareStatus,
+                shareDetail = shareDetail,
+                popupsDismissed = popupsDismissed,
+                coPoints = coPoints,
+                energy = energy,
+                error = errorMsg,
+                logLines = logs,
+                screenshotFiles = pngFiles,
+                xmlFiles = xmlFiles
+            )
+            runArchiveStore.saveRecord(record)
+            runArchiveStore.pruneOldRuns()
+
+            if (options.sendNotifications) {
+                enterState("NOTIFY")
+                val priority = if (status == "success") NotifyPriority.NORMAL else NotifyPriority.HIGH_ALERT
+                val title = if (status == "success") {
+                    "领克每日任务完成（$today）"
+                } else {
+                    "领克每日任务失败（$today）"
+                }
+                val body = buildNotificationSummary(record, failureIsUnlockOrShizuku)
+                runCatching { notificationDispatcher.dispatch(config, title, body, priority) }
+            }
+        }
+
+        return runArchiveStore.listRecent().firstOrNull { it.runId == runId } ?: RunRecord(
+            runId = runId,
+            startedAtIso = startedAt,
+            status = status,
+            stateHistory = states,
+            signStatus = signStatus,
+            signDetail = signDetail,
+            shareStatus = shareStatus,
+            shareDetail = shareDetail,
+            popupsDismissed = popupsDismissed,
+            coPoints = coPoints,
+            energy = energy,
+            error = errorMsg,
+            logLines = logs,
+            screenshotFiles = pngFiles,
+            xmlFiles = xmlFiles
+        )
+    }
+
+    private data class SignResultInternal(
+        val signStatus: String,
+        val signDetail: String,
+        val coPoints: String,
+        val energy: String
+    )
+
+    private suspend fun executeDailySign(
+        rulesDoc: RulesDocument,
+        interceptor: PopupInterceptor,
+        runDir: File,
+        stepTimeoutSec: Int,
+        onPopupDismissed: (Int) -> Unit,
+        log: (String) -> Unit
+    ): SignResultInternal {
+        var coPoints = ""
+        var energy = ""
+
+        val openSignSteps = rulesDoc.steps["open_sign"].orEmpty()
+        for (step in openSignSteps) {
+            val rootsBefore = device.dumpRoots()
+            extractMetrics(rootsBefore).let { (co, en) ->
+                if (co.isNotBlank()) coPoints = co
+                if (en.isNotBlank()) energy = en
+            }
+            val matched = findRuleWithRetries(step, interceptor, runDir, "DAILY_SIGN", stepTimeoutSec, onPopupDismissed, log)
+                ?: throw IllegalStateException("签到导航步骤 '${step.name}' 超时未找到控件")
+            if (step.waitBeforeSec > 0) delayFn((step.waitBeforeSec * 1000).toLong())
+            device.tap(matched.node.bounds.centerX, matched.node.bounds.centerY)
+            log("点击 ${step.name} (${matched.matchedBy})")
+            delayFn((step.waitAfterSec * 1000).toLong().coerceAtLeast(600L))
+        }
+
+        // Dismiss sign-page newbie guide overlay (^sign_guide_i_know_btn) if present
+        dismissSignGuideIfPresent(onPopupDismissed, log)
+
+        // Check already_signed_markers with 1.2s double-check parity
+        val alreadyMarkers = rulesDoc.steps["already_signed_markers"].orEmpty()
+        val doSignSteps = rulesDoc.steps["do_sign"].orEmpty()
+        val signSuccessMarkers = rulesDoc.steps["sign_success_markers"].orEmpty()
+
+        val rootsSign1 = device.dumpRoots()
+        extractMetrics(rootsSign1).let { (co, en) ->
+            if (co.isNotBlank()) coPoints = co
+            if (en.isNotBlank()) energy = en
+        }
+
+        if (alreadyMarkers.any { SelectorEngine.matchRule(rootsSign1, it) != null } &&
+            doSignSteps.none { SelectorEngine.matchRule(rootsSign1, it) != null }
+        ) {
+            delayFn(1_200L)
+            val rootsSign2 = device.dumpRoots()
+            if (alreadyMarkers.any { SelectorEngine.matchRule(rootsSign2, it) != null } &&
+                doSignSteps.none { SelectorEngine.matchRule(rootsSign2, it) != null }
+            ) {
+                log("复检确认今日已签到")
+                return SignResultInternal("already_signed", "今日已签到", coPoints, energy)
+            }
+        }
+
+        for (step in doSignSteps) {
+            val matched = findRuleWithRetries(step, interceptor, runDir, "DAILY_SIGN", stepTimeoutSec, onPopupDismissed, log)
+                ?: throw IllegalStateException("未找到签到按钮 '${step.name}'")
+            device.tap(matched.node.bounds.centerX, matched.node.bounds.centerY)
+            log("已点击签到按钮 ${step.name}")
+            delayFn((step.waitAfterSec * 1000).toLong().coerceAtLeast(1_000L))
+        }
+
+        // Confirm signed marker
+        val deadlinePolls = (stepTimeoutSec.coerceAtLeast(3) * 2)
+        for (i in 0 until deadlinePolls) {
+            val roots = device.dumpRoots()
+            extractMetrics(roots).let { (co, en) ->
+                if (co.isNotBlank()) coPoints = co
+                if (en.isNotBlank()) energy = en
+            }
+            if (signSuccessMarkers.isEmpty() || signSuccessMarkers.any { SelectorEngine.matchRule(roots, it) != null }) {
+                log("签到成功确认通过")
+                return SignResultInternal("signed", "今日签到成功", coPoints, energy)
+            }
+            delayFn(500L)
+        }
+        throw IllegalStateException("点击签到后超时未出现「已签到」确认标记")
+    }
+
+    private suspend fun executePostShare(
+        config: io.github.lkyauto.lynkco.state.AppConfig,
+        rulesDoc: RulesDocument,
+        interceptor: PopupInterceptor,
+        runDir: File,
+        onPopupDismissed: (Int) -> Unit,
+        onDump: suspend (String) -> Unit,
+        log: (String) -> Unit
+    ): WeChatShareOutcome {
+        val openPostSteps = rulesDoc.steps["open_post"].orEmpty()
+        val tabExploreRule = openPostSteps.firstOrNull()
+            ?: throw IllegalStateException("规则缺少 open_post 探索 Tab 步骤")
+        val postCardRule = openPostSteps.getOrNull(1)
+            ?: throw IllegalStateException("规则缺少 open_post 帖子卡片步骤")
+        val openShareSteps = rulesDoc.steps["open_share"].orEmpty()
+        val completeShareSteps = rulesDoc.steps["complete_share"].orEmpty()
+        val tapWeChatFriendRule = completeShareSteps.firstOrNull()
+            ?: throw IllegalStateException("规则缺少 tap_share_wechat_friend 步骤")
+
+        // Leave sign page back to main tab bar
+        var tabHit: MatchedNode? = null
+        for (attempt in 0..3) {
+            val roots = device.dumpRoots()
+            tabHit = SelectorEngine.matchRule(roots, tabExploreRule)
+            if (tabHit != null) break
+            device.pressBack()
+            delayFn(800L)
+        }
+        if (tabHit == null) {
+            device.startApp(rulesDoc.appPackage)
+            delayFn(1_500L)
+            tabHit = findRuleWithRetries(tabExploreRule, interceptor, runDir, "POST_SHARE", config.stepTimeoutSec, onPopupDismissed, log)
+                ?: throw IllegalStateException("返回首页后仍未找到探索 Tab")
+        }
+
+        device.tap(tabHit.node.bounds.centerX, tabHit.node.bounds.centerY)
+        log("点击探索 Tab")
+        delayFn((tabExploreRule.waitAfterSec * 1000).toLong().coerceAtLeast(800L))
+
+        val (screenW, screenH) = device.windowSize()
+        val seenFingerprints = mutableSetOf<String>()
+        val maxAttempts = (config.maxFallbackRetries + 1).coerceAtLeast(1)
+
+        var extractedTitle = ""
+        var shareSheetOpened = false
+
+        for (attempt in 0 until maxAttempts) {
+            onPopupDismissed(interceptor.intercept(runDir, "POST_SHARE_FEED", log = log))
+            var roots = device.dumpRoots()
+            var chosen = pickUnseenCard(roots, postCardRule, seenFingerprints)
+            if (chosen == null) {
+                device.swipe(screenW / 2, (screenH * 0.78).toInt(), screenW / 2, (screenH * 0.28).toInt(), 320)
+                delayFn(900L)
+                roots = device.dumpRoots()
+                chosen = pickUnseenCard(roots, postCardRule, seenFingerprints)
+            }
+            if (chosen == null) {
+                throw IllegalStateException("探索页未能找到可点击的帖子卡片（第 ${attempt + 1} 次尝试）")
+            }
+
+            val fp = SelectorEngine.extractCardFingerprint(roots, postCardRule.resourceId, chosen.node.bounds)
+            if (fp.isNotBlank()) seenFingerprints += fp
+            log("打开帖子卡片 #${attempt + 1}: ${fp.ifBlank { chosen.node.bounds.toBoundsString() }}")
+            device.tap(chosen.node.bounds.centerX, chosen.node.bounds.centerY)
+            delayFn((postCardRule.waitAfterSec * 1000).toLong().coerceAtLeast(1_000L))
+
+            // Look for open_share icon inside post
+            val shareRule = openShareSteps.firstOrNull()
+            var shareIconHit: MatchedNode? = null
+            if (shareRule != null) {
+                val quickTimeoutSec = config.stepTimeoutSec.coerceAtMost(5)
+                shareIconHit = findRuleWithRetries(shareRule, interceptor, runDir, "POST_DETAIL", quickTimeoutSec, onPopupDismissed, log)
+            }
+
+            if (shareIconHit == null) {
+                log("当前帖子未出现分享按钮，返回探索页下滑切换下一张卡片")
+                device.pressBack()
+                delayFn(800L)
+                device.swipe(screenW / 2, (screenH * 0.78).toInt(), screenW / 2, (screenH * 0.28).toInt(), 320)
+                delayFn(800L)
+                continue
+            }
+
+            // Extract post title BEFORE clicking share icon (for WeChat Step 4 OCR matching!)
+            val postRoots = device.dumpRoots()
+            extractedTitle = SelectorEngine.extractPostTitle(postRoots)
+            log("已提取帖子标题关键词: ${extractedTitle.ifBlank { "(未提取到)" }}")
+
+            device.tap(shareIconHit.node.bounds.centerX, shareIconHit.node.bounds.centerY)
+            delayFn((shareRule!!.waitAfterSec * 1000).toLong().coerceAtLeast(800L))
+            shareSheetOpened = true
+            break
+        }
+
+        if (!shareSheetOpened) {
+            onDump("post_no_share_button")
+            throw IllegalStateException("连续切换 $maxAttempts 张帖子卡片均未找到分享按钮")
+        }
+
+        // Tap "微信好友" in share sheet
+        val weChatBtn = findRuleWithRetries(
+            tapWeChatFriendRule,
+            interceptor,
+            runDir,
+            "SHARE_SHEET",
+            config.stepTimeoutSec,
+            onPopupDismissed,
+            log
+        ) ?: run {
+            onDump("missing_wechat_friend_btn")
+            throw IllegalStateException("分享面板未找到「微信好友」按钮")
+        }
+        device.tap(weChatBtn.node.bounds.centerX, weChatBtn.node.bounds.centerY)
+        log("已点击「微信好友」，移交微信双引擎执行器")
+        delayFn((tapWeChatFriendRule.waitAfterSec * 1000).toLong().coerceAtLeast(1_000L))
+
+        return weChatShareExecutor.execute(
+            config = config,
+            postTitle = extractedTitle,
+            onStepFailureDump = onDump
+        )
+    }
+
+    private fun pickUnseenCard(
+        roots: List<UiNode>,
+        cardRule: SelectorRule,
+        seenFingerprints: Set<String>
+    ): MatchedNode? {
+        val allHits = SelectorEngine.findMatchingNodes(roots, cardRule)
+        for (hit in allHits) {
+            val fp = SelectorEngine.extractCardFingerprint(roots, cardRule.resourceId, hit.node.bounds)
+            if (fp.isBlank() || fp !in seenFingerprints) {
+                return hit
+            }
+        }
+        return null
+    }
+
+    private suspend fun dismissSignGuideIfPresent(
+        onPopupDismissed: (Int) -> Unit,
+        log: (String) -> Unit
+    ) {
+        val roots = device.dumpRoots()
+        val guideRule = SelectorRule(
+            name = "sign_guide_i_know_btn",
+            resourceId = "sign_guide_i_know_btn"
+        )
+        val hit = SelectorEngine.matchRule(roots, guideRule)
+            ?: SelectorEngine.matchRule(roots, SelectorRule(name = "sign_guide_text", text = "我知道了"))
+        if (hit != null) {
+            log("检测到签到页新手引导遮罩 (${hit.ruleName})，点击关闭")
+            device.tap(hit.node.bounds.centerX, hit.node.bounds.centerY)
+            onPopupDismissed(1)
+            delayFn(1_000L)
+        }
+    }
+
+    private suspend fun findRuleWithRetries(
+        rule: SelectorRule,
+        interceptor: PopupInterceptor,
+        runDir: File,
+        stage: String,
+        timeoutSec: Int,
+        onPopupDismissed: (Int) -> Unit,
+        log: (String) -> Unit
+    ): MatchedNode? {
+        val maxPolls = (timeoutSec.coerceAtLeast(2) * 2)
+        var clearedMidway = false
+        for (i in 0 until maxPolls) {
+            val roots = device.dumpRoots()
+            val hit = SelectorEngine.matchRule(roots, rule)
+            if (hit != null) return hit
+            if (!clearedMidway && i == maxPolls / 2) {
+                clearedMidway = true
+                onPopupDismissed(interceptor.intercept(runDir, stage, roots, log))
+            }
+            delayFn(500L)
+        }
+        return null
+    }
+
+    private fun extractMetrics(roots: List<UiNode>): Pair<String, String> {
+        var co = ""
+        var energy = ""
+        val queue = ArrayDeque(roots)
+        while (queue.isNotEmpty()) {
+            val n = queue.removeFirst()
+            val txt = n.text.trim()
+            if (txt.isNotEmpty()) {
+                if (co.isEmpty()) {
+                    CO_POINTS_REGEX.find(txt)?.groupValues?.getOrNull(1)?.let { co = it }
+                }
+                if (energy.isEmpty()) {
+                    ENERGY_REGEX.find(txt)?.groupValues?.getOrNull(1)?.let { energy = it }
+                }
+            }
+            n.children.forEach { queue.addLast(it) }
+        }
+        return co to energy
+    }
+
+    private fun buildNotificationSummary(record: RunRecord, isUnlockOrShizuku: Boolean): String {
+        val lines = mutableListOf<String>()
+        if (record.status == "success") {
+            lines += "签到：${if (record.signStatus == "already_signed") "今日已签到" else "签到成功"}"
+            lines += "分享：${if (record.shareStatus == "skipped") "已跳过（仅签到模式）" else "微信分享完成"}"
+            if (record.coPoints.isNotBlank()) lines += "Co 积分：${record.coPoints}"
+            if (record.energy.isNotBlank()) lines += "能量体：${record.energy}"
+            if (record.popupsDismissed > 0) lines += "弹窗清障：${record.popupsDismissed} 次"
+        } else {
+            lines += "原因：${record.error}"
+            if (isUnlockOrShizuku) {
+                lines += "提示：本类安全中止不会自动重试，请打开 App 查看引导或重置状态。"
+            }
+        }
+        return lines.joinToString("\n")
+    }
+
+    companion object {
+        private val CO_POINTS_REGEX = Regex("""Co\s*积分[:：\s]*(\d+)""", RegexOption.IGNORE_CASE)
+        private val ENERGY_REGEX = Regex("""能量体?[:：\s]*(\d+)""")
+    }
+}
