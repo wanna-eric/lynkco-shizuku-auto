@@ -2,12 +2,19 @@ package io.github.lkyauto.lynkco
 
 import android.app.Application
 import io.github.lkyauto.lynkco.calibration.WeChatCalibrationSession
+import io.github.lkyauto.lynkco.scheduler.AutomationForegroundService
 import io.github.lkyauto.lynkco.scheduler.AutomationServiceHooks
+import io.github.lkyauto.lynkco.scheduler.DailyAlarmScheduler
+import io.github.lkyauto.lynkco.scheduler.KeepAliveStatus
 import io.github.lkyauto.lynkco.ui.OemGuideHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import java.time.Instant
+import java.time.ZoneId
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 
 class LynkCoApp : Application() {
 
@@ -42,11 +49,27 @@ class LynkCoApp : Application() {
                 c.alarmScheduler.scheduleTransientRetry(cfg)
             }
         }
+        AutomationServiceHooks.getKeepAliveStatus = {
+            val cfg = c.configStore.load()
+            val summary = if (cfg.scheduleEnabled) {
+                val triggerAt = DailyAlarmScheduler.computeNextTriggerMillis(
+                    cfg.scheduleHour,
+                    cfg.scheduleMinute,
+                    ZonedDateTime.now()
+                )
+                val dt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(triggerAt), ZoneId.systemDefault())
+                "下次定时：${dt.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))}（防杀后台已开启）"
+            } else {
+                "每日定时未开启（仅保持后台常驻）"
+            }
+            KeepAliveStatus(enabled = cfg.keepAliveEnabled, scheduleSummary = summary)
+        }
         AutomationServiceHooks.onSystemReschedule = {
             val cfg = c.configStore.load()
             if (cfg.scheduleEnabled) {
                 c.alarmScheduler.scheduleNextDaily(cfg)
             }
+            AutomationForegroundService.syncKeepAlive(this, cfg.keepAliveEnabled)
             runCatching { c.accessibilityGuard.recoverPendingCleanupIfNeeded() }
         }
 
@@ -54,6 +77,9 @@ class LynkCoApp : Application() {
             val cfg = c.configStore.load()
             if (cfg.onboardingCompleted && cfg.scheduleEnabled) {
                 c.alarmScheduler.scheduleNextDaily(cfg)
+            }
+            if (cfg.keepAliveEnabled) {
+                AutomationForegroundService.syncKeepAlive(this@LynkCoApp, true)
             }
             runCatching { c.accessibilityGuard.recoverPendingCleanupIfNeeded() }
         }

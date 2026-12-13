@@ -89,6 +89,12 @@ fun DashboardScreen(
                 }
                 Text("Shizuku 状态：$shizukuText", style = MaterialTheme.typography.bodyMedium)
                 Text("下次定时唤醒：${uiState.nextTriggerText}", style = MaterialTheme.typography.bodyMedium)
+                val keepAliveText = when {
+                    !uiState.config.keepAliveEnabled -> "按需冷启动（未常驻）"
+                    uiState.isKeepAliveRunning -> "常驻通知保活运行中"
+                    else -> "已开启常驻保活（待启动）"
+                }
+                Text("后台保活：$keepAliveText", style = MaterialTheme.typography.bodySmall)
 
                 val shareLabel = when (uiState.config.shareMode) {
                     ShareMode.SMART_OCR_FIRST -> "智能模式（OCR 优先 + 标定兜底）"

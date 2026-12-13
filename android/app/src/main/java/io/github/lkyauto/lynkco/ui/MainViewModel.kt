@@ -18,6 +18,7 @@ import io.github.lkyauto.lynkco.calibration.CalibrationPoint
 import io.github.lkyauto.lynkco.calibration.CalibrationProfile
 import io.github.lkyauto.lynkco.calibration.WeChatStep
 import io.github.lkyauto.lynkco.engine.WorkflowRunOptions
+import io.github.lkyauto.lynkco.scheduler.AutomationForegroundService
 import io.github.lkyauto.lynkco.scheduler.DailyAlarmScheduler
 import io.github.lkyauto.lynkco.shizuku.ShizukuCapabilityProbe
 import io.github.lkyauto.lynkco.state.AppConfig
@@ -54,6 +55,7 @@ data class UiState(
     val canScheduleExactAlarms: Boolean = true,
     val ignoringBatteryOptimizations: Boolean = false,
     val nextTriggerText: String = "未开启定时",
+    val isKeepAliveRunning: Boolean = false,
     val isRunning: Boolean = false,
     val liveStage: String = "",
     val lastRunResult: RunRecord? = null,
@@ -136,6 +138,7 @@ class MainViewModel(
                     canScheduleExactAlarms = exactAlarmOk,
                     ignoringBatteryOptimizations = batteryIgnored,
                     nextTriggerText = nextText,
+                    isKeepAliveRunning = AutomationForegroundService.isKeepAliveActive,
                     recentRuns = recent,
                     calibrationProfile = cal,
                     currentScreenSize = screenSize,
@@ -194,7 +197,26 @@ class MainViewModel(
                 } else {
                     container.alarmScheduler.cancelAll()
                 }
+                AutomationForegroundService.syncKeepAlive(container.appContext, updated.keepAliveEnabled)
             }
+            refreshAll()
+        }
+    }
+
+    fun toggleKeepAlive(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            var startedOk = true
+            configMutex.withLock {
+                val updated = container.configStore.update { it.copy(keepAliveEnabled = enabled) }
+                startedOk = AutomationForegroundService.syncKeepAlive(container.appContext, updated.keepAliveEnabled)
+            }
+            delay(250L)
+            val msg = when {
+                !enabled -> "已关闭常驻通知栏保活（恢复平时零驻留、闹钟冷启动模式）"
+                startedOk -> "已开启常驻通知栏保活（静音低优先级通知，防止国产 ROM 清理后台）"
+                else -> "配置已保存，但系统暂未允许启动常驻通知；请检查通知权限与忽略电池优化"
+            }
+            setBanner(msg)
             refreshAll()
         }
     }
@@ -431,6 +453,9 @@ class MainViewModel(
                 if (triggerAt != null) {
                     val dt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(triggerAt), ZoneId.systemDefault())
                     nextDesc = dt.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+                }
+                if (updated.keepAliveEnabled) {
+                    AutomationForegroundService.syncKeepAlive(container.appContext, true)
                 }
             }
             setBanner("定时已生效！下次精准唤醒时间：$nextDesc")

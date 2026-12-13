@@ -35,6 +35,7 @@ data class AppConfig(
     val scheduleEnabled: Boolean = true,
     val scheduleHour: Int = 6,
     val scheduleMinute: Int = 30,
+    val keepAliveEnabled: Boolean = false,
     val retryOnceOnTransientError: Boolean = true,
     val retryDelayMinutes: Int = 30,
     val unlockMode: UnlockMode = UnlockMode.ABORT,

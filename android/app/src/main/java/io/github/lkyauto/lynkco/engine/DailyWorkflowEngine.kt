@@ -47,7 +47,9 @@ class DailyWorkflowEngine(
     private val delayFn: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) },
     private val onStageProgress: (String) -> Unit = {},
     private val executionMutex: Mutex = Mutex(),
-    private val ocrEngine: OcrEngine? = null
+    private val ocrEngine: OcrEngine? = null,
+    private val shizukuReadyTimeoutMs: Long = 5_000L,
+    private val shizukuPollIntervalMs: Long = 250L
 ) {
     suspend fun run(options: WorkflowRunOptions = WorkflowRunOptions()): RunRecord {
         if (!executionMutex.tryLock()) {
@@ -120,8 +122,8 @@ class DailyWorkflowEngine(
             }
         }
 
-        // 2. Shizuku liveness precheck before touching screen
-        if (!device.isShizukuAliveAndAuthorized()) {
+        // 2. Shizuku liveness precheck before touching screen (wait briefly for async cold-start binder delivery)
+        if (!awaitShizukuReady(::log)) {
             val err = "Shizuku 未运行或未授权，请打开 Shizuku 激活（非 Root 设备重启后需重新通过无线调试启动）"
             log(err)
             val failedRecord = RunRecord(
@@ -738,6 +740,24 @@ class DailyWorkflowEngine(
             n.children.forEach { queue.addLast(it) }
         }
         return co to energy
+    }
+
+    private suspend fun awaitShizukuReady(log: (String) -> Unit): Boolean {
+        if (device.isShizukuAliveAndAuthorized()) return true
+        val maxWait = shizukuReadyTimeoutMs.coerceAtLeast(0L)
+        if (maxWait == 0L) return false
+        val stepMs = shizukuPollIntervalMs.coerceIn(50L, 1_000L)
+        log("Shizuku 尚未就绪，等待冷启动 Binder 回调（最多 ${maxWait}ms）...")
+        var waited = 0L
+        while (waited < maxWait) {
+            delayFn(stepMs)
+            waited += stepMs
+            if (device.isShizukuAliveAndAuthorized()) {
+                log("Shizuku 冷启动等待 ${waited}ms 后已就绪")
+                return true
+            }
+        }
+        return false
     }
 
     private fun buildNotificationSummary(record: RunRecord, isUnlockOrShizuku: Boolean): String {

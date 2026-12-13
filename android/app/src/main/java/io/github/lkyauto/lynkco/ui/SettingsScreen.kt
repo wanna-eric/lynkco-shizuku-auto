@@ -157,6 +157,30 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodySmall
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("常驻通知栏保活（国产 ROM 推荐）", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                        Text(
+                            "开启后挂一条静音低优先级通知让进程常驻，防止划掉任务卡后被国产系统清理；Pixel / 原生系统一般无需开启。",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    Switch(
+                        checked = cfg.keepAliveEnabled,
+                        onCheckedChange = { v -> viewModel.toggleKeepAlive(v) }
+                    )
+                }
+                if (cfg.keepAliveEnabled) {
+                    Text(
+                        if (uiState.isKeepAliveRunning) {
+                            "状态：常驻前台保活服务运行中（定时闹钟与冷启动 Shizuku 5 秒等待已同步加固）"
+                        } else {
+                            "状态：已启用常驻保活（若通知栏未出现，请确认已授予「通知」与「忽略电池优化」权限）"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (uiState.isKeepAliveRunning) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(
                         checked = cfg.retryOnceOnTransientError,
                         onCheckedChange = { v -> viewModel.updateConfig { it.copy(retryOnceOnTransientError = v) } }

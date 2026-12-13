@@ -46,7 +46,10 @@ class DailyWorkflowEngineTest {
     private fun defaultRulesJson(): String =
         File("src/main/assets/rules_default.json").readText(Charsets.UTF_8)
 
-    private class FakeShell(var shizukuAlive: Boolean = true) : PrivilegedShell {
+    private class FakeShell(
+        var shizukuAlive: Boolean = true,
+        var aliveSupplier: (() -> Boolean)? = null
+    ) : PrivilegedShell {
         var enabledServices: String = ""
         var a11yEnabled: String = "0"
         var onServicesChanged: ((String) -> Unit)? = null
@@ -80,7 +83,7 @@ class DailyWorkflowEngineTest {
 
         override suspend fun captureScreenPng(): ByteArray? = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2)
         override suspend fun getScreenSize(): Pair<Int, Int> = 1080 to 2400
-        override fun isShizukuAliveAndAuthorized(): Boolean = shizukuAlive
+        override fun isShizukuAliveAndAuthorized(): Boolean = aliveSupplier?.invoke() ?: shizukuAlive
     }
 
     private class FakeA11y : AccessibilityBackend {
@@ -602,5 +605,96 @@ class DailyWorkflowEngineTest {
         val rec = engine.run(WorkflowRunOptions(sendNotifications = false))
         assertEquals("Expected WebView OCR fallback to confirm already_signed, error=${rec.error}", "success", rec.status)
         assertEquals("already_signed", rec.signStatus)
+    }
+
+    @Test
+    fun coldStartDelayedShizukuBinderRecoversWithinWaitWindow() = runTest {
+        var checkCount = 0
+        val shell = FakeShell(aliveSupplier = {
+            checkCount++
+            checkCount >= 5 // First 4 checks false (simulates ~1000ms cold-start sendBinder delay), 5th succeeds
+        })
+        val a11y = FakeA11y()
+        val device = ScriptedWorkflowDevice(shell, a11y).apply { screenState = "home" }
+        val ourComp = "io.github.lkyauto.lynkco/io.github.lkyauto.lynkco.a11y.LynkCoAccessibilityService"
+        shell.onServicesChanged = { s -> a11y.isConnected = s.contains(ourComp) }
+        val cfgStore = EncryptedConfigStore(File(tempFolder.root, "cfg_cold.json"), passCipher).apply {
+            save(AppConfig(shareMode = ShareMode.SIGN_ONLY))
+        }
+        val delays = mutableListOf<Long>()
+        val engine = DailyWorkflowEngine(
+            device = device,
+            a11yGuard = AccessibilityGuard(shell, a11y, cfgStore, ourComp, delayFn = {}),
+            unlockController = UnlockController(device, cfgStore, delayFn = {}),
+            rulesRepository = RulesRepository({ defaultRulesJson() }, File(tempFolder.root, "rules_cold.json")),
+            weChatShareExecutor = WeChatShareExecutor(
+                device,
+                object : OcrEngine { override suspend fun recognizePng(pngBytes: ByteArray) = emptyList<OcrLine>() },
+                CalibrationStore(File(tempFolder.root, "cal_cold.json")),
+                delayFn = {}
+            ),
+            configStore = cfgStore,
+            dailyDoneStore = DailyDoneStore(File(tempFolder.root, "done_cold.json")),
+            runArchiveStore = RunArchiveStore(File(tempFolder.root, "runs_cold")),
+            notificationDispatcher = NotificationDispatcher(object : LocalNotificationSink {
+                override fun post(title: String, body: String, priority: NotifyPriority) = Unit
+            }),
+            delayFn = { ms -> delays += ms },
+            shizukuReadyTimeoutMs = 5_000L,
+            shizukuPollIntervalMs = 250L
+        )
+
+        val rec = engine.run(WorkflowRunOptions(sendNotifications = false))
+        assertEquals("Expected delayed cold-start Shizuku binder to recover cleanly, error=${rec.error}", "success", rec.status)
+        assertTrue("Should have polled at least 4 times before succeeding", checkCount >= 5)
+        assertTrue("Should log cold-start recovery wait", rec.logLines.any { it.contains("冷启动等待") && it.contains("已就绪") })
+        assertTrue("Should have delayed 250ms per poll", delays.take(4).all { it == 250L })
+    }
+
+    @Test
+    fun shizukuStaysOfflinePastWaitWindowFailsAndAlerts() = runTest {
+        var checkCount = 0
+        val shell = FakeShell(aliveSupplier = {
+            checkCount++
+            false
+        })
+        val a11y = FakeA11y()
+        val device = ScriptedWorkflowDevice(shell, a11y)
+        val notices = mutableListOf<Pair<String, NotifyPriority>>()
+        val cfgStore = EncryptedConfigStore(File(tempFolder.root, "cfg_offline.json"), passCipher).apply {
+            save(AppConfig(shareMode = ShareMode.SIGN_ONLY))
+        }
+        val delays = mutableListOf<Long>()
+        val engine = DailyWorkflowEngine(
+            device = device,
+            a11yGuard = AccessibilityGuard(shell, a11y, cfgStore, "pkg/.Svc", delayFn = {}),
+            unlockController = UnlockController(device, cfgStore, delayFn = {}),
+            rulesRepository = RulesRepository({ defaultRulesJson() }, File(tempFolder.root, "rules_offline.json")),
+            weChatShareExecutor = WeChatShareExecutor(
+                device,
+                object : OcrEngine { override suspend fun recognizePng(pngBytes: ByteArray) = emptyList<OcrLine>() },
+                CalibrationStore(File(tempFolder.root, "cal_offline.json")),
+                delayFn = {}
+            ),
+            configStore = cfgStore,
+            dailyDoneStore = DailyDoneStore(File(tempFolder.root, "done_offline.json")),
+            runArchiveStore = RunArchiveStore(File(tempFolder.root, "runs_offline")),
+            notificationDispatcher = NotificationDispatcher(object : LocalNotificationSink {
+                override fun post(title: String, body: String, priority: NotifyPriority) {
+                    notices += title to priority
+                }
+            }),
+            delayFn = { ms -> delays += ms },
+            shizukuReadyTimeoutMs = 1_000L,
+            shizukuPollIntervalMs = 250L
+        )
+
+        val rec = engine.run(WorkflowRunOptions(sendNotifications = true))
+        assertEquals("failed", rec.status)
+        assertTrue(rec.error.contains("Shizuku"))
+        assertEquals("Initial check + 4 polls = 5 checks", 5, checkCount)
+        assertEquals(4, delays.size)
+        assertEquals(1, notices.size)
+        assertEquals(NotifyPriority.HIGH_ALERT, notices.first().second)
     }
 }
