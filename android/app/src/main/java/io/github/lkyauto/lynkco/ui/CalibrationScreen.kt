@@ -175,9 +175,9 @@ fun CalibrationScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("允许步骤 1 在 OCR 漏字时回退标定点 1", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                        Text("目标聊天已置顶 / 在第 1 位（允许回退点击第 1 位）", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
                         Text(
-                            "仅当目标聊天位置固定/已置顶（或使用符号/表情昵称）时开启，防止误发其他联系人",
+                            "开启后若 OCR 漏识符号/表情昵称（如 :(），优先走已保存标定点 1；未做 4 点标定时也会自动定位微信「最近聊天」第 1 行，免标定即可用",
                             style = MaterialTheme.typography.bodySmall
                         )
                     }

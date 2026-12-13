@@ -336,4 +336,51 @@ class WeChatDualEngineTest {
         assertTrue(io.github.lkyauto.lynkco.calibration.WeChatStep.isSymbolicOrShortChatName("😀"))
         assertFalse(io.github.lkyauto.lynkco.calibration.WeChatStep.isSymbolicOrShortChatName("文件传输助手"))
     }
+
+    @Test
+    fun fullWidthTargetChatMatchesHalfWidthOcrViaNfkc() {
+        val lines = listOf(
+            OcrLine("选择聊天", NodeBounds(450, 220, 880, 290)),
+            OcrLine(":(", NodeBounds(240, 1280, 320, 1360))
+        )
+        val hit = io.github.lkyauto.lynkco.ocr.WeChatOcrLocator.findTargetChat(lines, "：（", 2992)
+        assertTrue("Full-width ：（ must match half-width :( via NFKC", hit != null)
+    }
+
+    @Test
+    fun pinnedOptInFallsBackToRecentChatHeaderAnchorWithoutFourPointCalibration() = runTest {
+        val device = FakeWeChatDevice(screenW = 1344, screenH = 2992)
+        val calStore = CalibrationStore(File(tempFolder.root, "empty_cal.json")) // NO 4-point calibration saved!
+        // Real Pixel 9 Pro XL WeChat screen where OCR reads headers ("选择聊天", "最近转发", "最近聊天") but misses symbol ":("
+        val step1Lines = listOf(
+            OcrLine("选择聊天", NodeBounds(520, 220, 820, 290)),
+            OcrLine("最近转发", NodeBounds(54, 620, 260, 680)),
+            OcrLine("最近聊天", NodeBounds(54, 1130, 260, 1190))
+        )
+        val ocr = ScriptedOcrEngine(
+            ArrayDeque(
+                listOf(
+                    step1Lines, step1Lines, step1Lines,
+                    listOf(OcrLine("发送", NodeBounds(760, 2560, 1080, 2680))),
+                    listOf(OcrLine("留在微信", NodeBounds(740, 1840, 1060, 1940))),
+                    listOf(OcrLine("Co客大会福利专区上线", NodeBounds(320, 2180, 1060, 2320)))
+                )
+            )
+        )
+        val executor = WeChatShareExecutor(device, ocr, calStore, delayFn = {})
+        val outcome = executor.execute(
+            config = AppConfig(
+                shareMode = ShareMode.SMART_OCR_FIRST,
+                wechatTargetChat = "：（",
+                allowStep1CalibratedFallback = true
+            ),
+            postTitle = "Co客大会福利专区上线：十周年先把福利给到Co客！",
+            onStepFailureDump = {}
+        )
+        assertTrue("Expected zero-calibration pinned anchor fallback to succeed, got: ${outcome.detail}", outcome.ok)
+        assertEquals(4, device.taps.size)
+        // Step 1 tap should land right below "最近聊天" header (y ~ 1320..1360)
+        val step1Y = device.taps.first().second
+        assertTrue("Expected Step 1 tap right below 最近聊天 header, got y=$step1Y", step1Y in 1260..1420)
+    }
 }

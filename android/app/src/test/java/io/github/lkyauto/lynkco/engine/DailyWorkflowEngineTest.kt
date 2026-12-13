@@ -541,4 +541,66 @@ class DailyWorkflowEngineTest {
         assertTrue(rec.error.contains("正在执行"))
         assertTrue(baseEngine.toString().isNotEmpty())
     }
+
+    @Test
+    fun collapsedWebViewOnSignPageFallsBackToOfflineOcr() = runTest {
+        val shell = FakeShell(shizukuAlive = true)
+        val a11y = FakeA11y()
+        val device = object : ScriptedWorkflowDevice(shell, a11y) {
+            init {
+                screenState = "home"
+            }
+
+            override suspend fun dumpRoots(): List<UiNode> = when (screenState) {
+                "sign_guide", "sign" -> listOf(
+                    // Mirrors real Android 17 Chromium WebView bug: collapsed empty <node resource-id="app" bounds=[0,0][1344,0]>
+                    UiNode(
+                        className = "android.webkit.WebView",
+                        packageName = "com.lynkco.customer",
+                        bounds = NodeBounds(0, 0, 1344, 2920),
+                        children = listOf(
+                            UiNode(
+                                resourceId = "app",
+                                className = "android.widget.TextView",
+                                packageName = "com.lynkco.customer",
+                                bounds = NodeBounds(0, 0, 1344, 0)
+                            )
+                        )
+                    )
+                )
+                else -> super.dumpRoots()
+            }
+        }
+        val ourComp = "io.github.lkyauto.lynkco/io.github.lkyauto.lynkco.a11y.LynkCoAccessibilityService"
+        shell.onServicesChanged = { s -> a11y.isConnected = s.contains(ourComp) }
+        val cfgStore = EncryptedConfigStore(File(tempFolder.root, "cfg_wv.json"), passCipher).apply {
+            save(AppConfig(shareMode = ShareMode.SIGN_ONLY, stepTimeoutSec = 6))
+        }
+        val signOcr = object : OcrEngine {
+            override suspend fun recognizePng(pngBytes: ByteArray): List<OcrLine> = listOf(
+                OcrLine("签到", NodeBounds(580, 210, 760, 290)),
+                OcrLine("已连续签到 42 天", NodeBounds(120, 650, 560, 730)),
+                OcrLine("已签到", NodeBounds(580, 2720, 760, 2820))
+            )
+        }
+        val engine = DailyWorkflowEngine(
+            device = device,
+            a11yGuard = AccessibilityGuard(shell, a11y, cfgStore, ourComp, delayFn = {}),
+            unlockController = UnlockController(device, cfgStore, delayFn = {}),
+            rulesRepository = RulesRepository({ defaultRulesJson() }, File(tempFolder.root, "rules_wv.json")),
+            weChatShareExecutor = WeChatShareExecutor(device, signOcr, CalibrationStore(File(tempFolder.root, "cal_wv.json")), delayFn = {}),
+            configStore = cfgStore,
+            dailyDoneStore = DailyDoneStore(File(tempFolder.root, "done_wv.json")),
+            runArchiveStore = RunArchiveStore(File(tempFolder.root, "runs_wv")),
+            notificationDispatcher = NotificationDispatcher(object : LocalNotificationSink {
+                override fun post(title: String, body: String, priority: NotifyPriority) = Unit
+            }),
+            ocrEngine = signOcr,
+            delayFn = {}
+        )
+
+        val rec = engine.run(WorkflowRunOptions(sendNotifications = false))
+        assertEquals("Expected WebView OCR fallback to confirm already_signed, error=${rec.error}", "success", rec.status)
+        assertEquals("already_signed", rec.signStatus)
+    }
 }

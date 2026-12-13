@@ -137,12 +137,15 @@ class WeChatShareExecutor(
         if (!ensureStillInWeChat()) return "步骤 1 前台已离开微信"
         val targetChat = config.wechatTargetChat.trim().ifEmpty { "文件传输助手" }
         var anyReadableOcrLines = false
+        var lastOcrLines: List<OcrLine> = emptyList()
         var lastOcrPreview = ""
+        var scrolledDown = 0
 
         for (attempt in 0..2) {
             val lines = captureAndRecognize()
             if (lines.isNotEmpty()) {
                 anyReadableOcrLines = true
+                lastOcrLines = lines
                 lastOcrPreview = lines.take(8).joinToString("|") { it.text }
             }
             val hit = WeChatOcrLocator.findTargetChat(lines, targetChat, screenH)
@@ -159,6 +162,7 @@ class WeChatShareExecutor(
                     (screenH * 0.30).toInt(),
                     320
                 )
+                scrolledDown++
                 delayFn(900L)
             }
         }
@@ -166,17 +170,49 @@ class WeChatShareExecutor(
             trace += "step1:ocr_seen=[$lastOcrPreview]"
         }
 
-        // Anti-spam guard: if OCR successfully read other screen text and user did NOT opt in, NEVER tap Point 1 blindly!
+        // Anti-spam guard: if OCR successfully read other screen text and user did NOT opt in, NEVER tap slot #1 blindly!
         if (!allowFallback) {
             return "步骤 1（纯 OCR 模式）：滚动重扫 2 次后仍未找到目标聊天「$targetChat」（OCR识别=$lastOcrPreview），已安全中止防止误发"
         }
         if (anyReadableOcrLines && !config.allowStep1CalibratedFallback) {
             val symbolHint = if (WeChatStep.isSymbolicOrShortChatName(targetChat)) {
-                "；检测到「$targetChat」为短字符/符号昵称，中文 OCR 易漏识，建议在「标定」页完成标定并打开「允许步骤 1 回退标定点 1」"
+                "；检测到「$targetChat」为短字符/符号昵称，中文 OCR 易漏识，建议在「标定」页打开「目标聊天已置顶/在第 1 位」开关"
             } else {
-                "（建议在微信中置顶「$targetChat」，或在「标定」页打开回退开关）"
+                "（建议在微信中置顶「$targetChat」，并在「标定」页打开回退开关）"
             }
-            return "步骤 1（防误发保护）：OCR 正常识字但未找到目标聊天「$targetChat」，已禁止盲点标定点 1 并安全中止$symbolHint"
+            return "步骤 1（防误发保护）：OCR 正常识字但未找到目标聊天「$targetChat」，已禁止盲点第 1 位并安全中止$symbolHint"
+        }
+
+        // Scroll back to top if we scrolled down while searching, so pinned slot #1 / calibrated Point 1 aligns cleanly
+        if (scrolledDown > 0 && config.allowStep1CalibratedFallback) {
+            val topAnchorPresent = WeChatOcrLocator.findFirstRecentChatSlotAnchor(lastOcrLines, screenW, screenH) != null
+            if (!topAnchorPresent) {
+                repeat(scrolledDown) {
+                    device.swipe(screenW / 2, (screenH * 0.30).toInt(), screenW / 2, (screenH * 0.82).toInt(), 300)
+                    delayFn(500L)
+                }
+                lastOcrLines = captureAndRecognize()
+            }
+        }
+
+        // Priority 1: saved 4-point calibration (if complete & aspect-ratio compatible)
+        if (calProfile != null && calProfile.isComplete() && calProfile.isAspectRatioCompatible(screenW, screenH)) {
+            val pt = calProfile.resolvePixel(WeChatStep.SELECT_CHAT, screenW, screenH)
+            if (pt != null) {
+                device.tap(pt.first, pt.second)
+                trace += "step1:calibrated_fallback(${pt.first},${pt.second})"
+                return null
+            }
+        }
+
+        // Priority 2 (zero-calibration pinned fallback): when user explicitly opted in, anchor below "最近聊天" / "最近转发"
+        if (config.allowStep1CalibratedFallback) {
+            val anchor = WeChatOcrLocator.findFirstRecentChatSlotAnchor(lastOcrLines, screenW, screenH)
+            if (anchor != null) {
+                device.tap(anchor.first, anchor.second)
+                trace += "step1:pinned_header_anchor(${anchor.first},${anchor.second})"
+                return null
+            }
         }
 
         return tapCalibratedFallback(

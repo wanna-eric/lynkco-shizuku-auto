@@ -109,7 +109,8 @@ class AppContainer(context: Context) {
             runArchiveStore = runArchiveStore,
             notificationDispatcher = notificationDispatcher,
             onStageProgress = onStageProgress,
-            executionMutex = workflowMutex
+            executionMutex = workflowMutex,
+            ocrEngine = ocrEngine
         )
     }
 }

@@ -2,6 +2,8 @@ package io.github.lkyauto.lynkco.engine
 
 import io.github.lkyauto.lynkco.notify.NotificationDispatcher
 import io.github.lkyauto.lynkco.notify.NotifyPriority
+import io.github.lkyauto.lynkco.ocr.OcrEngine
+import io.github.lkyauto.lynkco.ocr.OcrLine
 import io.github.lkyauto.lynkco.rules.MatchedNode
 import io.github.lkyauto.lynkco.rules.RulesDocument
 import io.github.lkyauto.lynkco.rules.RulesRepository
@@ -44,7 +46,8 @@ class DailyWorkflowEngine(
     private val nowIso: () -> String = { OffsetDateTime.now().toString() },
     private val delayFn: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) },
     private val onStageProgress: (String) -> Unit = {},
-    private val executionMutex: Mutex = Mutex()
+    private val executionMutex: Mutex = Mutex(),
+    private val ocrEngine: OcrEngine? = null
 ) {
     suspend fun run(options: WorkflowRunOptions = WorkflowRunOptions()): RunRecord {
         if (!executionMutex.tryLock()) {
@@ -216,10 +219,12 @@ class DailyWorkflowEngine(
                     log = ::log
                 )
                 if (!shareOutcome.ok) {
+                    shareOutcome.engineTrace.forEach { log("微信执行轨迹: $it") }
                     shareStatus = "failed"
                     shareDetail = shareOutcome.detail
                     throw IllegalStateException("微信分享失败: ${shareOutcome.detail}")
                 }
+                shareOutcome.engineTrace.forEach { log("微信执行轨迹: $it") }
                 shareStatus = "shared"
                 shareDetail = shareOutcome.detail
             }
@@ -404,6 +409,20 @@ class DailyWorkflowEngine(
                 clearedMidway = true
                 onPopupDismissed(interceptor.intercept(runDir, "DAILY_SIGN", rootsSign, log))
             }
+
+            // Fallback to offline OCR if Chromium WebView failed to expand its accessibility virtual tree
+            if (ocrEngine != null && poll >= 2 && poll % 3 == 2) {
+                val ocrResult = trySignViaOfflineOcr(onPopupDismissed, log)
+                when (ocrResult) {
+                    SignOcrAction.DISMISSED_GUIDE -> continue
+                    SignOcrAction.ALREADY_SIGNED -> return SignResultInternal("already_signed", "今日已签到（WebView OCR 复检）", coPoints, energy)
+                    SignOcrAction.TAPPED_SIGN -> {
+                        didTapSign = true
+                        break
+                    }
+                    SignOcrAction.NONE -> Unit
+                }
+            }
             delayFn(500L)
         }
 
@@ -411,7 +430,7 @@ class DailyWorkflowEngine(
             throw IllegalStateException("签到页超时未出现「立即签到」或「已签到」状态")
         }
 
-        // Confirm signed marker
+        // Confirm signed marker (XML first, offline OCR fallback for collapsed Chromium WebView)
         val deadlinePolls = (stepTimeoutSec.coerceAtLeast(3) * 2)
         for (i in 0 until deadlinePolls) {
             val roots = device.dumpRoots()
@@ -423,9 +442,73 @@ class DailyWorkflowEngine(
                 log("签到成功确认通过")
                 return SignResultInternal("signed", "今日签到成功", coPoints, energy)
             }
+            if (ocrEngine != null && i >= 2 && i % 3 == 2) {
+                if (confirmAlreadySignedViaOcr()) {
+                    log("签到成功确认通过（WebView OCR 兜底）")
+                    return SignResultInternal("signed", "今日签到成功（OCR 确认）", coPoints, energy)
+                }
+            }
             delayFn(500L)
         }
         throw IllegalStateException("点击签到后超时未出现「已签到」确认标记")
+    }
+
+    private enum class SignOcrAction { NONE, DISMISSED_GUIDE, ALREADY_SIGNED, TAPPED_SIGN }
+
+    private suspend fun trySignViaOfflineOcr(
+        onPopupDismissed: (Int) -> Unit,
+        log: (String) -> Unit
+    ): SignOcrAction {
+        val engine = ocrEngine ?: return SignOcrAction.NONE
+        val png = device.captureScreenPng() ?: return SignOcrAction.NONE
+        val lines = runCatching { engine.recognizePng(png) }.getOrDefault(emptyList())
+        if (lines.isEmpty()) return SignOcrAction.NONE
+        val (_, screenH) = device.windowSize()
+
+        val guideBtn = lines.firstOrNull { it.text.trim() == "我知道了" }
+        if (guideBtn != null) {
+            log("WebView OCR 检测到签到页「我知道了」引导遮罩，点击关闭")
+            device.tap(guideBtn.bounds.centerX, guideBtn.bounds.centerY)
+            onPopupDismissed(1)
+            delayFn(1_000L)
+            return SignOcrAction.DISMISSED_GUIDE
+        }
+
+        val signNowBtn = lines.firstOrNull { line ->
+            val t = line.text.replace(Regex("\\s+"), "")
+            t == "立即签到" && line.bounds.centerY >= (screenH * 0.35).toInt()
+        }
+        if (signNowBtn != null) {
+            log("WebView 无障碍树未展开，已通过离线 OCR 点击「立即签到」(${signNowBtn.bounds.centerX}, ${signNowBtn.bounds.centerY})")
+            device.tap(signNowBtn.bounds.centerX, signNowBtn.bounds.centerY)
+            delayFn(2_500L)
+            return SignOcrAction.TAPPED_SIGN
+        }
+
+        val alreadyBtn = lines.firstOrNull { line ->
+            val t = line.text.replace(Regex("\\s+"), "")
+            t == "已签到" && line.bounds.centerY >= (screenH * 0.65).toInt()
+        }
+        if (alreadyBtn != null) {
+            delayFn(1_200L)
+            if (confirmAlreadySignedViaOcr()) {
+                log("WebView 无障碍树未展开，已通过离线 OCR 复检确认今日已签到")
+                return SignOcrAction.ALREADY_SIGNED
+            }
+        }
+        return SignOcrAction.NONE
+    }
+
+    private suspend fun confirmAlreadySignedViaOcr(): Boolean {
+        val engine = ocrEngine ?: return false
+        val png = device.captureScreenPng() ?: return false
+        val lines = runCatching { engine.recognizePng(png) }.getOrDefault(emptyList())
+        val (_, screenH) = device.windowSize()
+        val hasSignNow = lines.any { it.text.replace(Regex("\\s+"), "") == "立即签到" }
+        val hasAlready = lines.any {
+            it.text.replace(Regex("\\s+"), "") == "已签到" && it.bounds.centerY >= (screenH * 0.65).toInt()
+        }
+        return hasAlready && !hasSignNow
     }
 
     private suspend fun executePostShare(

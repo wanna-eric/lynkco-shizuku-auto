@@ -1,5 +1,7 @@
 package io.github.lkyauto.lynkco.ocr
 
+import java.text.Normalizer
+
 object WeChatOcrLocator {
 
     fun findTargetChat(lines: List<OcrLine>, targetName: String, screenH: Int): OcrLine? {
@@ -82,6 +84,40 @@ object WeChatOcrLocator {
         return brandMatches.maxByOrNull { it.bounds.centerY }
     }
 
+    /**
+     * Zero-calibration relative anchor for Step 1 ONLY when the user explicitly opted into
+     * "target chat is pinned at #1" (e.g. symbol/emoji chat names like ":(" that OCR misses).
+     * Anchors directly beneath the "最近聊天" (or "最近转发") section header so it adapts
+     * cleanly across screen resolutions, aspect ratios, and font scales.
+     */
+    fun findFirstRecentChatSlotAnchor(lines: List<OcrLine>, screenW: Int, screenH: Int): Pair<Int, Int>? {
+        val recentChatHeader = lines.firstOrNull { line ->
+            val t = normalize(line.text)
+            (t == "最近聊天" || t.startsWith("最近聊天")) &&
+                line.bounds.centerY in (screenH * 0.16).toInt()..(screenH * 0.78).toInt()
+        }
+        if (recentChatHeader != null) {
+            val offsetY = maxOf((screenH * 0.045).toInt(), (recentChatHeader.bounds.height * 2.2).toInt())
+            val tapX = (screenW * 0.30).toInt().coerceIn(40, (screenW - 40).coerceAtLeast(40))
+            val tapY = (recentChatHeader.bounds.bottom + offsetY).coerceIn(1, (screenH * 0.90).toInt())
+            return tapX to tapY
+        }
+
+        val recentForwardHeader = lines.firstOrNull { line ->
+            val t = normalize(line.text)
+            (t == "最近转发" || t.startsWith("最近转发")) &&
+                line.bounds.centerY in (screenH * 0.12).toInt()..(screenH * 0.55).toInt()
+        }
+        if (recentForwardHeader != null) {
+            val offsetY = maxOf((screenH * 0.055).toInt(), (recentForwardHeader.bounds.height * 2.5).toInt())
+            val tapX = (screenW * 0.11).toInt().coerceIn(40, (screenW - 40).coerceAtLeast(40))
+            val tapY = (recentForwardHeader.bounds.bottom + offsetY).coerceIn(1, (screenH * 0.85).toInt())
+            return tapX to tapY
+        }
+
+        return null
+    }
+
     private fun hasCommonSubstring(a: String, b: String, minLen: Int): Boolean {
         if (a.length < minLen || b.length < minLen) return false
         for (i in 0..(a.length - minLen)) {
@@ -91,6 +127,8 @@ object WeChatOcrLocator {
         return false
     }
 
-    private fun normalize(raw: String): String =
-        raw.replace(Regex("""[\s\u200B\u00A0]+"""), "").trim()
+    private fun normalize(raw: String): String {
+        val nfkc = Normalizer.normalize(raw, Normalizer.Form.NFKC)
+        return nfkc.replace(Regex("""[\s\u200B\u00A0]+"""), "").trim()
+    }
 }
