@@ -1,0 +1,165 @@
+{
+  "id": "io.github.lkyauto.lynkco.ios",
+  "name": "领克自动签到（iOS）",
+  "author": "@zimiaonei",
+  "repo": "https://github.com/zimiaonei/lynkco-shizuku-auto",
+  "apps": [
+    {
+      "id": "lynkco_ios_auto",
+      "name": "领克每日签到与分享",
+      "author": "@zimiaonei",
+      "repo": "https://github.com/zimiaonei/lynkco-shizuku-auto",
+      "keys": [
+        "lynkco_app_secrets",
+        "lynkco_native_app_key",
+        "lynkco_native_app_secret",
+        "lynkco_native_app_code",
+        "lynkco_login_app_code",
+        "lynkco_refresh_token",
+        "lynkco_device_id",
+        "lynkco_token",
+        "lynkco_do_share",
+        "lynkco_skip_if_done",
+        "lynkco_notify_on_skip",
+        "lynkco_enable_local_notify",
+        "lynkco_energy_delay",
+        "lynkco_bark_key",
+        "lynkco_bark_group",
+        "lynkco_bark_ttl",
+        "lynkco_bark_method",
+        "lynkco_feishu_webhook",
+        "lynkco_dingtalk_webhook",
+        "lynkco_wecom_webhook",
+        "lynkco_auto_state_v1"
+      ],
+      "descs_html": [
+        "<b>快速上手：</b>",
+        "1. 填入应用签名密钥（推荐直接粘贴 <code>LYNKCO_APP_SECRETS</code> JSON）；",
+        "2. 填入 <code>refreshToken</code> + <code>deviceId</code>（或在代理工具开启一次 MITM 后重登领克 App 自动捕获）；",
+        "3. 不装 BoxJS 也可直接用 Safari 访问 <code>http://lynkco.auto/</code> 管理配置与手动试跑。"
+      ],
+      "settings": [
+        {
+          "id": "lynkco_app_secrets",
+          "name": "整合签名密钥 JSON（推荐）",
+          "val": "",
+          "type": "textarea",
+          "placeholder": "{\"nativeAppKey\":\"\",\"nativeAppSecret\":\"\",\"nativeAppCode\":\"\",\"loginAppCode\":\"\"}",
+          "desc": "与桌面/Python 版的 LYNKCO_APP_SECRETS 格式一致；单独填写下方字段时会覆盖 JSON 同名项。"
+        },
+        {
+          "id": "lynkco_native_app_key",
+          "name": "Native AppKey（可选覆盖）",
+          "val": "",
+          "type": "text",
+          "desc": "9 位数字应用标识，MITM 捕获或单独填写。"
+        },
+        {
+          "id": "lynkco_native_app_secret",
+          "name": "Native AppSecret（可选覆盖）",
+          "val": "",
+          "type": "text",
+          "desc": "32 位阿里云网关 HMAC 签名密钥。"
+        },
+        {
+          "id": "lynkco_native_app_code",
+          "name": "Native AppCode（可选覆盖）",
+          "val": "",
+          "type": "text",
+          "desc": "refreshToken 优先续期通道所需 AppCode。"
+        },
+        {
+          "id": "lynkco_refresh_token",
+          "name": "RefreshToken（30 天自动续期）",
+          "val": "",
+          "type": "textarea",
+          "placeholder": "bearer...",
+          "desc": "开启 MITM 重登领克 App 可自动填入；后续自动续期的新值存放在运行态，不会被旧值覆盖。"
+        },
+        {
+          "id": "lynkco_device_id",
+          "name": "DeviceId",
+          "val": "",
+          "type": "text",
+          "desc": "与 RefreshToken 配套的设备标识（gl_dev_id / deviceId）。"
+        },
+        {
+          "id": "lynkco_do_share",
+          "name": "执行每日帖子分享",
+          "val": true,
+          "type": "boolean",
+          "desc": "关闭后仅执行每日签到。"
+        },
+        {
+          "id": "lynkco_skip_if_done",
+          "name": "当日幂等防重跳过",
+          "val": true,
+          "type": "boolean",
+          "desc": "北京时间当日已完成时自动跳过，避免重复请求。"
+        },
+        {
+          "id": "lynkco_enable_local_notify",
+          "name": "iOS 系统本地通知",
+          "val": true,
+          "type": "boolean",
+          "desc": "运行完成后推送本地系统横幅。"
+        },
+        {
+          "id": "lynkco_bark_key",
+          "name": "Bark Key（可选）",
+          "val": "",
+          "type": "text",
+          "desc": "Bark App 推送 Key，留空跳过。"
+        },
+        {
+          "id": "lynkco_bark_group",
+          "name": "Bark 分组",
+          "val": "example",
+          "type": "text",
+          "desc": "默认 example。"
+        },
+        {
+          "id": "lynkco_bark_method",
+          "name": "Bark 请求方式",
+          "val": "get",
+          "type": "radios",
+          "items": [
+            {
+              "key": "get",
+              "label": "GET（默认）"
+            },
+            {
+              "key": "post",
+              "label": "POST JSON"
+            }
+          ],
+          "desc": "默认 GET 兼容全部 Bark 服务端。"
+        },
+        {
+          "id": "lynkco_feishu_webhook",
+          "name": "飞书 Webhook（可选）",
+          "val": "",
+          "type": "text"
+        },
+        {
+          "id": "lynkco_dingtalk_webhook",
+          "name": "钉钉 Webhook（可选）",
+          "val": "",
+          "type": "text"
+        },
+        {
+          "id": "lynkco_wecom_webhook",
+          "name": "企业微信 Webhook（可选）",
+          "val": "",
+          "type": "text"
+        }
+      ],
+      "scripts": [
+        {
+          "name": "立即执行每日签到与分享",
+          "script": "https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/dist/lynkco-proxy-task.js"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,42 @@
+name: "领克自动签到"
+desc: "领克 App 每日自动签到、帖子分享与多渠道推送；浏览器访问 http://lynkco.auto/ 打开内置配置面板"
+category: "自动化"
+author: "zimiaonei"
+
+hosts:
+  lynkco.auto: 127.0.0.1
+
+http:
+  mitm:
+    - "*.lynkco.com.cn"
+    - "*.lynkco.com"
+  script:
+    - match: "^http:\\/\\/lynkco\\.auto(\\/|$)"
+      name: "lynkco-proxy-task"
+      type: request
+      require-body: true
+      timeout: 60
+    - match: "^https:\\/\\/app-services\\.lynkco\\.com\\.cn\\/auth\\/"
+      name: "lynkco-proxy-capture"
+      type: response
+      require-body: true
+      timeout: 15
+    - match: "^https:\\/\\/app-api-gw-toc\\.lynkco\\.com\\/(up|app)\\/"
+      name: "lynkco-proxy-capture"
+      type: request
+      require-body: false
+      timeout: 15
+
+cron:
+  script:
+    - name: "lynkco-proxy-task"
+      cron: "30 7 * * *"
+      timeout: 60
+
+script-providers:
+  lynkco-proxy-task:
+    url: "https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/dist/lynkco-proxy-task.js"
+    interval: 86400
+  lynkco-proxy-capture:
+    url: "https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/dist/lynkco-proxy-capture.js"
+    interval: 86400

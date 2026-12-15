@@ -3,17 +3,36 @@
 > [!CAUTION]
 > **使用前请务必阅读文末[免责声明](#免责声明disclaimer)。** 本项目仅用于个人学习、技术研究与自用设备自动化体验，与领克（Lynk & Co）官方无任何关联，使用产生的任何风险与后果均由使用者自行承担。
 
-领克 App 每日签到与帖子分享自动化工具集，提供 **Android 独立 Shizuku APK（主推）** 以及 **Python / ADB / Termux 脚本链路**，满足无 Root 手机端独立定时运行与桌面/Termux 自动化需求。
+领克 App 每日签到与帖子分享自动化工具集，提供 **Android 独立 Shizuku APK（正式版）**、**iOS 零编译跨宿主套件（Beta 公测版，免 Mac / 免开发者账号 / 永不掉签）** 以及 **Python / ADB / Termux 脚本链路**，全面覆盖双端无 Root 定时自动运行需求。
 
 ---
 
-## 立即下载（Android APK）
+## 立即下载
+
+### Android 正式版（Latest）
 
 前往 [**Releases**](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/latest) 页面下载最新版安装包：
 
 - **最新版本**：[`v1.0.4`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v1.0.4)
 - **安装包**：[`lynkco-shizuku-auto-v1.0.4-arm64.apk`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v1.0.4/lynkco-shizuku-auto-v1.0.4-arm64.apk)（Android 10+ / `arm64-v8a`）
 - **应用包名**：`io.github.lkyauto.lynkco`（安装后桌面显示名称：`领克自动签到`）
+
+### iOS 公开测试版（Beta / Pre-release）
+
+> [!NOTE]
+> iOS 版本目前处于 **Beta 公测阶段（Pre-release）**，已在实机验证全流程；如遇兼容或使用问题，欢迎通过 GitHub Issue 反馈。
+
+- **当前 Beta 版本**：[`ios-v1.0.0-beta.1`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/ios-v1.0.0-beta.1)（Pre-release）
+- **Scriptable 独立脚本（免费主推 · 不占 VPN）**：[`lynkco-scriptable.js`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/ios-v1.0.0-beta.1/lynkco-scriptable.js)（[GitHub Raw 直链](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/dist/lynkco-scriptable.js)）
+- **完整套件打包（含全部脚本、代理模块与说明）**：[`lynkco-ios-v1.0.0-beta.1.zip`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/ios-v1.0.0-beta.1/lynkco-ios-v1.0.0-beta.1.zip)
+- **代理客户端一键订阅模块（Raw 直链）**：
+  - **Shadowrocket（小火箭）**：[`lynkco-auto-shadowrocket.sgmodule`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto-shadowrocket.sgmodule)
+  - **Loon**：[`lynkco-auto.plugin`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto.plugin)
+  - **Surge**：[`lynkco-auto.sgmodule`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto.sgmodule)
+  - **Stash**：[`lynkco-auto.stoverride`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto.stoverride)
+  - **Quantumult X**：[`lynkco-auto.qx.conf`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto.qx.conf)
+  - **BoxJS 订阅**：[`lynkco.boxjs.json`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco.boxjs.json)
+- **详细图文使用指南**：[`ios/README.md`](ios/README.md)
 
 ---
 
@@ -31,7 +50,13 @@
 - **多品牌安全解锁与熔断护栏**：支持 `中止（ABORT）` / `滑动（SWIPE）` / `PIN 码` 三种解锁模式，可配置上滑或回车呼出输密页及输完是否自动确认；内置**单次尝试硬限与跨日熔断机制**，防止密码错误连续重试导致锁机；由自动解锁触发的任务完成后自动息屏锁屏。
 - **本地加密、运行历史与多渠道通知**：敏感配置（PIN、推送密钥、Webhook）由 Android Keystore 加密存储；任务完成后自动返回「我的」页下拉刷新并过滤 `ViewPager` 离屏缓存，确保通知中的 Co 积分与能量体为最新入账数值；支持运行记录回看与一键导出脱敏诊断 ZIP 包；支持本地系统通知及 **Bark（GET/POST）/ 飞书 / 钉钉 / 企业微信** 推送与连通性测试。
 
-### 2. Python / Termux 自动化链路（`src/` & `scripts/`）
+### 2. iOS 零编译自动签到套件（`ios/`，Beta · 免 Mac / 免开发者账号 / 永不掉签）
+- **零外部依赖纯 JS 协议引擎**：原生实现 MD5 / SHA-256 / HMAC-SHA256 与阿里云 API 网关签名（经跨语言自动化测试与 Python `src/lynkco/common.py` 逐字节一致），无需 Xcode、无需 99 美元开发者账号，彻底规避免费 Apple ID 7 天掉签。
+- **零成本免费主推 — Scriptable 图形界面 + 桌面小组件 + 快捷指令**：使用 App Store 免费应用 Scriptable（不占 VPN 槽位），内置原生 `UITable` 仪表盘、iOS 系统 `Keychain` 密钥加密存储、**官方安装包切片一键提取签名密钥（仅约 130 KB，免抓包）**、**内置 `WebView` 极验滑块 + 短信免抓包登录**、暗色主题桌面小组件，以及苹果自带「快捷指令」锁屏每日自动运行。
+- **全代理生态一键订阅 + 内置本地 Web 控制台（`http://lynkco.auto/`）**：完整提供 **Shadowrocket（小火箭专用模块 + 快捷指令触发）**、**Loon 插件（`.plugin`）**、**Surge 模块（`.sgmodule`）**、**Stash 覆写（`.stoverride`）**、**Quantumult X 配置** 及 **BoxJS 订阅**；不装 BoxJS 也可直接访问内置 `http://lynkco.auto/` 图形化配置、手动试跑、清除今日完成锁或导出迁移 JSON 一键无损迁移至 Scriptable，并支持开启一次 MITM 无感捕获 30 天 `refreshToken`。
+- **完整文档与 Windows 真机调试工具**：详见 [`ios/README.md`](ios/README.md)（含局域网一键下发脚本服务 `ios/tools/serve_local.mjs` 与基于 `pymobiledevice3` 的真机调试助手 `ios/tools/iphone_debug.ps1`）。
+
+### 3. Python / Termux 自动化链路（`src/` & `scripts/`）
 - **UI 控件树自动化（`src/ui_auto/`）**：基于 ADB + `uiautomator2` + `lxml` 实现 PC 端或手机本地 Termux 脱机运行，支持 `--dry-run` 红框预演、`--check-device` 只读巡检、`--skip-if-done` 当日防重与 mDNS 无线调试端口自动发现。
 - **协议 API 自动化（`src/lynkco/`）**：支持本地交互登录、Token 自动续期（`workspace/state.json` 原子持久化防回退）、每日签到、文章分享与多渠道通知推送，支持 `--dry-run` 零外网预演与 `--status-only` 只读查验。
 - **定时部署脚本（`scripts/`）**：提供 Windows 计划任务注册/卸载脚本与 Termux 一键打包部署脚本（均支持 `-Preview` 预演）。
@@ -50,7 +75,21 @@
    - 默认支持离线 OCR 零标定运行；若特定机型需要坐标兜底，可在「标定」页按 6 步图文引导完成点选并实时预览 OCR 识别结果。
 3. **试跑验证**：在主页点击立即执行进行首次完整测试；若同日需再次测试，可在设置页点击「清除今日完成锁」后重新触发。
 
-### 方式二：Python / Termux 脚本运行
+### 方式二：iOS 零编译自动签到（Beta · Scriptable / 小火箭 / Loon / Surge / Stash / 圈X）
+
+完整图文教程、各客户端导入直链与常见问题请直接查看 **[`ios/README.md`](ios/README.md)**：
+
+1. **方案 A：Scriptable 免费主推（零代理、不占 VPN、免抓包）**
+   - 在 App Store 免费安装 **Scriptable**；
+   - 下载或复制 [`ios-v1.0.0-beta.1`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/ios-v1.0.0-beta.1) 中的 [`lynkco-scriptable.js`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/dist/lynkco-scriptable.js)，在 Scriptable 新建脚本并命名为 **`领克自动签到`**；
+   - 运行脚本进入图形界面 → 点 **「⚡ 一键获取签名密钥（官方包切片 · 免抓包）」** → 点 **「📱 短信 + 极验滑块登录（免抓包）」**（或从剪贴板导入已有配置）→ 点击「立即执行每日任务」验证；
+   - 在 iPhone 自带 **「快捷指令 → 自动化 → 特定时间」** 中选择「立即运行」并添加 **Scriptable → Run Script**（脚本选 `领克自动签到`、Parameter 填 `auto`、关闭 Run In App），即可每日锁屏后台静默执行；可选添加桌面小组件查看状态。
+2. **方案 B：Shadowrocket（小火箭）用户**
+   - 在小火箭「模块」中导入 [`lynkco-auto-shadowrocket.sgmodule`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto-shadowrocket.sgmodule) → Safari 打开 `http://lynkco.auto/` 配置与试跑（或开一次 HTTPS 解密重登领克 App 自动捕获 30 天 `refreshToken`）→ 用「快捷指令」每日访问 `http://lynkco.auto/run`。
+3. **方案 C：Loon / Surge / Stash / Quantumult X 用户**
+   - 导入上方「立即下载 → iOS 公开测试版」中对应客户端的远程模块链接（自带原生 `cron` 每日后台触发、`http://lynkco.auto/` 内置面板与可选 BoxJS 订阅）。
+
+### 方式三：Python / Termux 脚本运行
 
 1. 准备 Python 虚拟环境并安装依赖：
    ```bash
@@ -80,6 +119,7 @@
 
 ## 版本更新日志
 
+- **[`ios-v1.0.0-beta.1`（iOS Beta）](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/ios-v1.0.0-beta.1)**：首个 iOS 零编译公开测试版（Pre-release），提供纯 JS 零外部依赖协议引擎、Scriptable 图形界面 + 桌面小组件 + 快捷指令定时 + 官方包切片一键提取签名密钥（约 130 KB 免抓包）+ 内置极验滑块短信登录，以及 Shadowrocket / Loon / Surge / Stash / Quantumult X 全生态模块与内置 Web 控制台（`http://lynkco.auto/`）。
 - **[`v1.0.4`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v1.0.4)**：Android 与 Python UI 自动化双端新增任务结算自动切回「我的」页下拉刷新，过滤 `ViewPager` 离屏缓存节点，准确上报延迟入账的 Co 积分与能量体。
 - **[`v1.0.3`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v1.0.3)**：新增冷启动等待 Shizuku Binder 就绪、可选常驻前台保活服务（Keep-Alive FGS）与覆盖升级自动重排定时（`MY_PACKAGE_REPLACED`）。
 - **[`v1.0.2`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v1.0.2)**：适配领克 App v4.3.3 白色新版界面底部分享图标与文字分享弹窗。
@@ -103,6 +143,16 @@ cd android
 ./gradlew assembleRelease
 ```
 
+### iOS 产物构建与离线测试（无需 Mac）
+```bash
+# 重新生成零依赖单文件产物（ios/dist/）与各代理模块（ios/modules/）
+node ios/scripts/build.mjs
+node ios/scripts/build.mjs --check
+
+# 运行全量 iOS 离线单测（含 Python-JS 签名一致性、APK 切片解压与隔离 VM 执行校验）
+node --test ios/tests/crypto_and_signature.test.mjs ios/tests/state_and_redact.test.mjs ios/tests/client_and_runner.test.mjs ios/tests/hosts_and_capture.test.mjs ios/tests/keyvault.test.mjs ios/tests/dist_and_modules.test.mjs
+```
+
 ### Python 离线测试
 ```bash
 python -m compileall -q src tests
@@ -116,6 +166,7 @@ python -m unittest discover -s tests -p "test_*.py" -v
 ```text
 .
 ├── android/            # Android 独立 Shizuku APK（Kotlin + Jetpack Compose + ML Kit OCR）
+├── ios/                # iOS 零编译跨宿主套件（Beta，Scriptable / 小火箭 / Loon / Surge / Stash / 圈X）
 ├── docs/               # 设计文档与实现计划
 ├── scripts/            # Windows 计划任务与 Termux 脱机部署脚本
 ├── src/
@@ -131,7 +182,7 @@ python -m unittest discover -s tests -p "test_*.py" -v
 
 ## 免责声明（Disclaimer）
 
-1. **学习研究用途**：本项目（包含源码、脚本、规则文件及编译产物 APK）仅限用于个人学习、Android 自动化技术研究与自用设备的日常效率测试，**严禁**用于任何商业用途、代签牟利、批量控号、恶意请求或任何违反所在地法律法规及平台服务条款的行为。
+1. **学习研究用途**：本项目（包含源码、脚本、规则文件、Android 编译产物 APK 及 iOS 脚本/模块）仅限用于个人学习、移动端自动化技术研究与自用设备的日常效率测试，**严禁**用于任何商业用途、代签牟利、批量控号、恶意请求或任何违反所在地法律法规及平台服务条款的行为。
 2. **无官方关联**：本项目为社区个人开源项目，与 **领克（Lynk & Co）**、**吉利汽车**、**腾讯 / 微信**、**Shizuku** 及任何相关方均无从属、合作、授权或官方背书关系。项目文档或代码中提及的品牌与软件名称仅用于说明适配目标，其商标及著作权归各自权利人所有。
 3. **风险自担**：
    - 使用自动化脚本或第三方客户端操作存在一定不确定性，可能导致账号触发平台风控、限制活动资格、积分/权益异常或接口失效；

@@ -1,0 +1,19 @@
+#!name=领克自动签到（小火箭专用）
+#!desc=适配 Shadowrocket：内置本地控制台 http://lynkco.auto/ 与快捷指令定时入口 http://lynkco.auto/run，并支持开启一次 HTTPS 解密自动捕获 RefreshToken
+#!system=ios
+
+[Host]
+lynkco.auto = 127.0.0.1
+
+[Script]
+# 1. 内置可视化控制台（Safari 打开 http://lynkco.auto/）与快捷指令定时触发入口（http://lynkco.auto/run）
+领克控制台与快捷指令触发 = type=http-request, pattern=^http:\/\/lynkco\.auto(\/|$), requires-body=1, timeout=60, script-path=https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/dist/lynkco-proxy-task.js
+
+# 2. 开启 HTTPS 解密后退出并重登一次领克 App，自动捕获 30 天 RefreshToken（兼容短信/一键/续期等全部 /auth/ 接口，捕完可关解密）
+领克捕获RefreshToken = type=http-response, pattern=^https:\/\/app-services\.lynkco\.com\.cn\/auth\/, requires-body=1, timeout=15, script-path=https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/dist/lynkco-proxy-capture.js
+
+# 3. 捕获业务请求头中的 DeviceId 与 X-Ca-Key
+领克捕获设备标识 = type=http-request, pattern=^https:\/\/app-api-gw-toc\.lynkco\.com\/(up|app)\/, requires-body=0, timeout=15, script-path=https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/dist/lynkco-proxy-capture.js
+
+[MITM]
+hostname = %APPEND% *.lynkco.com.cn, *.lynkco.com

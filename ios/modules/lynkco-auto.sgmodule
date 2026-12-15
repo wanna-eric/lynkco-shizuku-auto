@@ -1,0 +1,16 @@
+#!name=领克自动签到
+#!desc=领克 App 每日自动签到、帖子分享与多渠道推送；内置本地控制台 http://lynkco.auto/（无需 BoxJS 亦可配置）
+#!system=ios
+#!category=自动化
+
+[Host]
+lynkco.auto = 127.0.0.1
+
+[Script]
+领克每日自动签到 = type=cron, cronexp="30 7 * * *", wake-system=1, timeout=60, script-path=https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/dist/lynkco-proxy-task.js
+领克本地控制台 = type=http-request, pattern=^http:\/\/lynkco\.auto(\/|$), requires-body=1, timeout=60, script-path=https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/dist/lynkco-proxy-task.js
+领克捕获RefreshToken = type=http-response, pattern=^https:\/\/app-services\.lynkco\.com\.cn\/auth\/, requires-body=1, timeout=15, script-path=https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/dist/lynkco-proxy-capture.js
+领克捕获设备标识 = type=http-request, pattern=^https:\/\/app-api-gw-toc\.lynkco\.com\/(up|app)\/, requires-body=0, timeout=15, script-path=https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/dist/lynkco-proxy-capture.js
+
+[MITM]
+hostname = %APPEND% *.lynkco.com.cn, *.lynkco.com

@@ -1,0 +1,1040 @@
+/**
+ * Scriptable（iOS App Store 免费正版宿主）全功能入口：
+ * - 零付费、免 Mac、免开发者账号、永不掉签；
+ * - 敏感凭据与密钥加密存储于 iOS 系统 Keychain，非敏感脱敏摘要缓存于本地/iCloud 文件供桌面小组件秒开；
+ * - 4 种运行形态自动识别：
+ *   1. 快捷指令 / Siri 自动化模式（静默定时签到 + 分享 + 系统/Bark/Webhook 推送 + 返回结构化结果）；
+ *   2. iOS 桌面小组件模式（小号/中号暗色主题 Widget 展示今日签到、能量体与连签天数）；
+ *   3. 交互式原生 iOS 图形界面（UITable 仪表盘 + 配置向导 + 一键粘贴 JSON + 内置 WebView 极验滑块短信登录 + 脱敏诊断导出）；
+ *   4. Node 离线测试支持（通过注入 Scriptable API 替身验证全部逻辑）。
+ */
+
+import {
+  LynkCoClient,
+  applyCapturedOrLoginCredentials,
+  buildGeetestMobileHtml,
+} from "../core/client.js";
+import { base64ToBytes, randomDeviceId16 } from "../core/crypto.js";
+import { fetchAppSecretsFromOfficialApk } from "../core/keyvault.js";
+import { createRedactor } from "../core/redact.js";
+import { runDailyWorkflow, runDryRun, runStatusOnly } from "../core/runner.js";
+import {
+  clearTodayDone,
+  createEmptyState,
+  getChinaDateKey,
+  isTodayDone,
+  normalizeState,
+  resolveSecrets,
+} from "../core/state.js";
+
+export const KEYCHAIN_CONFIG_KEY = "lynkco_ios_scriptable_config_v1";
+export const KEYCHAIN_STATE_KEY = "lynkco_ios_scriptable_state_v1";
+export const SUMMARY_FILE_NAME = "lynkco_ios_widget_summary.json";
+
+export function defaultScriptableConfig() {
+  return {
+    refreshToken: "",
+    deviceId: "",
+    token: "",
+    appSecrets: "",
+    nativeAppKey: "",
+    nativeAppSecret: "",
+    nativeAppCode: "",
+    loginAppCode: "",
+    doShare: true,
+    skipIfDone: true,
+    notifyOnSkip: false,
+    enableLocalNotify: true,
+    energyDelaySec: 5,
+    timeoutMs: 30000,
+    retries: 2,
+    isUsingVpn: false,
+    isSetProxy: false,
+    barkKey: "",
+    barkGroup: "example",
+    barkTtl: "600",
+    barkMethod: "get",
+    barkIcon: "",
+    feishuWebhook: "",
+    dingtalkWebhook: "",
+    wecomWebhook: "",
+  };
+}
+
+/**
+ * 解析来自「快捷指令」的入参（支持纯字符串命令或 JSON 对象）。
+ */
+export function parseShortcutParam(raw) {
+  if (raw === null || raw === undefined || raw === "") {
+    return { mode: "auto", force: false };
+  }
+  if (typeof raw === "object") {
+    return {
+      mode: String(raw.mode || "auto").toLowerCase(),
+      force: Boolean(raw.force),
+      doShare: raw.doShare,
+      doNotify: raw.doNotify,
+    };
+  }
+  const text = String(raw).trim();
+  if (text.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(text);
+      return parseShortcutParam(parsed);
+    } catch {
+      // 回退为字符串模式名
+    }
+  }
+  const lower = text.toLowerCase();
+  if (lower === "force") {
+    return { mode: "auto", force: true };
+  }
+  return { mode: lower || "auto", force: false };
+}
+
+export function createScriptableStorage(g = globalThis) {
+  const kc = g.Keychain;
+  const fm =
+    typeof g.FileManager !== "undefined"
+      ? (() => {
+          try {
+            return g.FileManager.iCloud();
+          } catch {
+            return g.FileManager.local();
+          }
+        })()
+      : null;
+
+  function kcRead(key) {
+    if (!kc || typeof kc.contains !== "function") return "";
+    if (!kc.contains(key)) return "";
+    return String(kc.get(key) || "");
+  }
+
+  function kcWrite(key, value) {
+    if (!kc || typeof kc.set !== "function") return;
+    kc.set(key, String(value));
+  }
+
+  function kcRemove(key) {
+    if (!kc) return;
+    const exists = typeof kc.contains === "function" ? kc.contains(key) : true;
+    if (!exists) return;
+    if (typeof kc.remove === "function") {
+      kc.remove(key);
+    } else if (typeof kc.set === "function") {
+      kc.set(key, "");
+    }
+  }
+
+  function loadConfig() {
+    const base = defaultScriptableConfig();
+    const raw = kcRead(KEYCHAIN_CONFIG_KEY);
+    if (!raw) return base;
+    try {
+      const parsed = JSON.parse(raw);
+      return { ...base, ...(parsed && typeof parsed === "object" ? parsed : {}) };
+    } catch {
+      return base;
+    }
+  }
+
+  function saveConfig(cfg) {
+    kcWrite(KEYCHAIN_CONFIG_KEY, JSON.stringify({ ...defaultScriptableConfig(), ...cfg }));
+  }
+
+  function loadState() {
+    const raw = kcRead(KEYCHAIN_STATE_KEY);
+    if (!raw) return normalizeState(null);
+    try {
+      return normalizeState(JSON.parse(raw));
+    } catch {
+      return normalizeState(null);
+    }
+  }
+
+  function saveWidgetSnapshot(state) {
+    if (!fm) return;
+    try {
+      const dir = fm.documentsDirectory();
+      const path = fm.joinPath(dir, SUMMARY_FILE_NAME);
+      const safeSnapshot = {
+        updatedAt: new Date().toISOString(),
+        dailyDone: state.dailyDone,
+        lastRun: state.lastRun,
+        hasRefreshToken: Boolean(state.user && state.user.refreshToken),
+        refreshExpireAt: state.user ? state.user.refreshExpireAt : null,
+      };
+      fm.writeString(path, JSON.stringify(safeSnapshot, null, 2));
+    } catch {
+      // 文件快照非关键路径，失败不影响 Keychain 主状态
+    }
+  }
+
+  function saveState(state) {
+    const normalized = normalizeState(state);
+    kcWrite(KEYCHAIN_STATE_KEY, JSON.stringify(normalized));
+    saveWidgetSnapshot(normalized);
+  }
+
+  function clearAllSecrets() {
+    kcRemove(KEYCHAIN_CONFIG_KEY);
+    kcRemove(KEYCHAIN_STATE_KEY);
+    saveWidgetSnapshot(createEmptyState());
+  }
+
+  return { loadConfig, saveConfig, loadState, saveState, clearAllSecrets };
+}
+
+export function createScriptableSleep(g = globalThis) {
+  return (ms) => {
+    const delay = Math.max(0, Number(ms) || 0);
+    if (delay <= 0) {
+      return Promise.resolve();
+    }
+    if (g.Timer && typeof g.Timer.schedule === "function") {
+      return new Promise((resolve) => {
+        g.Timer.schedule(delay, false, () => resolve());
+      });
+    }
+    if (typeof g.setTimeout === "function") {
+      return new Promise((resolve) => g.setTimeout(resolve, delay));
+    }
+    return Promise.resolve();
+  };
+}
+
+/**
+ * 合并来自剪贴板/迁移导出的 JSON 配置：
+ * - 自动兼容 `appSecrets` 为对象或字符串；
+ * - 忽略空字符串，防止覆盖 Keychain 中已有的有效密文；
+ * - 返回合并后的新配置与已更新项的人类可读清单（绝不回显明文）。
+ */
+export function mergeImportedScriptableConfig(currentConfig, rawImported) {
+  if (!rawImported || typeof rawImported !== "object" || Array.isArray(rawImported)) {
+    throw new Error("导入内容必须是 JSON 对象");
+  }
+  const next = { ...defaultScriptableConfig(), ...currentConfig };
+  const updatedLabels = [];
+  const labelMap = {
+    appSecrets: "签名密钥 JSON",
+    nativeAppKey: "nativeAppKey",
+    nativeAppSecret: "nativeAppSecret",
+    nativeAppCode: "nativeAppCode",
+    loginAppCode: "loginAppCode",
+    refreshToken: "RefreshToken",
+    deviceId: "DeviceId",
+    token: "静态 Token",
+    barkKey: "Bark Key",
+    barkGroup: "Bark 分组",
+    barkTtl: "Bark TTL",
+    barkMethod: "Bark 方式",
+    barkIcon: "Bark 图标",
+    feishuWebhook: "飞书 Webhook",
+    dingtalkWebhook: "钉钉 Webhook",
+    wecomWebhook: "企微 Webhook",
+    doShare: "每日分享开关",
+    skipIfDone: "当日防重锁",
+    notifyOnSkip: "跳过通知开关",
+    enableLocalNotify: "iOS 本地通知",
+    energyDelaySec: "积分复查延迟",
+    timeoutMs: "超时设置",
+    retries: "重试次数",
+    isUsingVpn: "VPN 标记",
+    isSetProxy: "代理标记",
+  };
+  const allowedKeys = Object.keys(defaultScriptableConfig());
+  const boolKeys = new Set([
+    "doShare",
+    "skipIfDone",
+    "notifyOnSkip",
+    "enableLocalNotify",
+    "isUsingVpn",
+    "isSetProxy",
+  ]);
+  const numKeys = new Set(["energyDelaySec", "timeoutMs", "retries"]);
+
+  for (const key of allowedKeys) {
+    if (!Object.prototype.hasOwnProperty.call(rawImported, key)) continue;
+    let val = rawImported[key];
+    if (val === undefined || val === null) continue;
+    if (key === "appSecrets" && typeof val === "object" && !Array.isArray(val)) {
+      val = JSON.stringify(val);
+    }
+    if (boolKeys.has(key)) {
+      next[key] = Boolean(val);
+      updatedLabels.push(labelMap[key] || key);
+    } else if (numKeys.has(key)) {
+      const n = Number(val);
+      if (Number.isFinite(n) && n >= 0) {
+        next[key] = n;
+        updatedLabels.push(labelMap[key] || key);
+      }
+    } else {
+      const str = String(val).trim();
+      if (!str) continue;
+      next[key] = str;
+      updatedLabels.push(labelMap[key] || key);
+    }
+  }
+  return { config: next, updatedLabels };
+}
+
+export function createScriptableHttp(g = globalThis) {
+  return async function httpRequest({ method = "GET", url, headers = {}, body = null, timeoutMs = 30000 }) {
+    const req = new g.Request(url);
+    req.method = String(method || "GET").toUpperCase();
+    req.headers = headers || {};
+    req.timeoutInterval = Math.max(5, Math.ceil(timeoutMs / 1000));
+    if (body !== null && body !== undefined && req.method !== "GET" && req.method !== "HEAD") {
+      req.body = body;
+    }
+    const text = await req.loadString();
+    const status = Number((req.response && req.response.statusCode) || 200);
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = null;
+    }
+    return {
+      status,
+      headers: (req.response && req.response.headers) || {},
+      text,
+      json,
+    };
+  };
+}
+
+/**
+ * Scriptable 原生二进制 HTTP Range 切片传输器（优先使用 `Data.toBase64String()` 快速跨越 Swift/JSC 桥接）。
+ */
+export function createScriptableBinaryRangeFetcher(g = globalThis) {
+  return async function fetchRange(url, start, end) {
+    const req = new g.Request(url);
+    req.method = "GET";
+    req.headers = { Range: `bytes=${start}-${end}` };
+    req.timeoutInterval = 25;
+    const data = await req.load();
+    const status = Number((req.response && req.response.statusCode) || 200);
+    const headers = (req.response && req.response.headers) || {};
+    let bytes;
+    if (data && typeof data.toBase64String === "function") {
+      bytes = base64ToBytes(data.toBase64String());
+    } else if (data && typeof data.getBytes === "function") {
+      bytes = Uint8Array.from(data.getBytes());
+    } else if (data instanceof Uint8Array) {
+      bytes = data;
+    } else {
+      throw new Error("Scriptable Request.load() 未返回可读的二进制 Data");
+    }
+    return { status, headers, bytes };
+  };
+}
+
+export async function sendScriptableLocalNotification(g, title, body) {
+  if (typeof g.Notification === "undefined") {
+    return;
+  }
+  const n = new g.Notification();
+  n.title = String(title);
+  n.body = String(body);
+  n.sound = "default";
+  await n.schedule();
+}
+
+/**
+ * 构建 Scriptable 桌面小组件（支持小号 / 中号尺寸）。
+ */
+export function buildHomeWidget(g, { config, state, now = new Date() }) {
+  const widget = new g.ListWidget();
+  const grad = new g.LinearGradient();
+  grad.colors = [new g.Color("#0f172a"), new g.Color("#1e293b")];
+  grad.locations = [0, 1];
+  widget.backgroundGradient = grad;
+  widget.setPadding(14, 14, 14, 14);
+
+  const doneToday = isTodayDone(state, now);
+  const dryRun = runDryRun({ config, state });
+
+  const header = widget.addText("领克自动签到");
+  header.font = g.Font.boldSystemFont(14);
+  header.textColor = new g.Color("#38bdf8");
+  widget.addSpacer(6);
+
+  let statusText = "⏳ 今日待执行";
+  let statusColor = "#fbbf24";
+  if (!dryRun.readyForLiveRun) {
+    statusText = "⚠️ 待补配置";
+    statusColor = "#f87171";
+  } else if (doneToday) {
+    statusText = "✅ 今日已完成";
+    statusColor = "#4ade80";
+  }
+  const st = widget.addText(statusText);
+  st.font = g.Font.semiboldSystemFont(16);
+  st.textColor = new g.Color(statusColor);
+  widget.addSpacer(6);
+
+  const pt = (state.dailyDone && state.dailyDone.pointAfter) || "--";
+  const days =
+    state.dailyDone && state.dailyDone.continueDays !== null && state.dailyDone.continueDays !== undefined
+      ? `${state.dailyDone.continueDays} 天`
+      : "--";
+  const metric = widget.addText(`能量体 ${pt} · 连签 ${days}`);
+  metric.font = g.Font.mediumSystemFont(12);
+  metric.textColor = new g.Color("#e2e8f0");
+  widget.addSpacer(4);
+
+  const footerText =
+    state.lastRun && state.lastRun.time
+      ? `最近运行: ${String(state.lastRun.date || getChinaDateKey(now))}`
+      : `业务日: ${getChinaDateKey(now)}`;
+  const footer = widget.addText(footerText);
+  footer.font = g.Font.systemFont(10);
+  footer.textColor = new g.Color("#94a3b8");
+
+  return widget;
+}
+
+async function showAlert(g, title, message, actions = ["好"], cancelAction = null) {
+  const alert = new g.Alert();
+  alert.title = String(title);
+  alert.message = String(message);
+  for (const act of actions) {
+    alert.addAction(act);
+  }
+  if (cancelAction) {
+    alert.addCancelAction(cancelAction);
+  }
+  return alert.presentAlert();
+}
+
+async function promptText(g, title, message, placeholder = "", current = "", secure = false) {
+  const alert = new g.Alert();
+  alert.title = title;
+  alert.message = message;
+  if (secure) {
+    alert.addSecureTextField(placeholder, current);
+  } else {
+    alert.addTextField(placeholder, current);
+  }
+  alert.addAction("保存");
+  alert.addCancelAction("取消");
+  const idx = await alert.presentAlert();
+  if (idx < 0) return null;
+  return alert.textFieldValue(0).trim();
+}
+
+/**
+ * 在 iPhone 本机 Scriptable 内置 WebView 中完成极验滑块 + 短信验证码登录（零抓包、零电脑）。
+ */
+async function runInteractiveSmsLogin(g, { storage, httpRequest, sleep, redactor }) {
+  const config = storage.loadConfig();
+  const secrets = resolveSecrets(config);
+  if (!secrets.nativeAppKey || !secrets.nativeAppSecret) {
+    await showAlert(
+      g,
+      "缺少签名密钥",
+      "短信+滑块登录仅需配置 nativeAppKey 与 nativeAppSecret（在「配置向导 → 1. 从剪贴板一键导入配置」或「2. 粘贴签名密钥 JSON」填入即可，无需抓包）。"
+    );
+    return;
+  }
+
+  const mobile = await promptText(g, "短信验证码登录", "请输入领克账号手机号（11位）", "138xxxxxxxx");
+  if (!mobile) return;
+
+  const deviceId = config.deviceId || randomDeviceId16();
+  const client = new LynkCoClient({
+    httpRequest,
+    secrets,
+    deviceId,
+    redactor,
+    sleep,
+    timeoutMs: config.timeoutMs,
+    retries: config.retries,
+  });
+
+  try {
+    const secCfg = await client.getSecurityConfig(deviceId);
+    const data = (secCfg && secCfg.data) || {};
+    if (!data.captchaId) {
+      throw new Error("未从服务端获取到极验 captchaId");
+    }
+
+    const html = buildGeetestMobileHtml({
+      apiServer: data.apiServer || "https://captcha4.geely.com",
+      captchaId: data.captchaId,
+      scene: "mobileLoginSendsms",
+    });
+
+    const webView = new g.WebView();
+    let geetestResult = null;
+    webView.shouldAllowRequest = (request) => {
+      const reqUrl = String((request && request.url) || "");
+      if (reqUrl.startsWith("lynkco-geetest://done")) {
+        const idx = reqUrl.indexOf("data=");
+        if (idx >= 0) {
+          try {
+            geetestResult = JSON.parse(decodeURIComponent(reqUrl.slice(idx + 5)));
+          } catch {
+            geetestResult = null;
+          }
+        }
+        return false;
+      }
+      return true;
+    };
+    await webView.loadHTML(html, data.apiServer || "https://captcha4.geely.com");
+    await webView.present(false);
+
+    if ((!geetestResult || !geetestResult.lotNumber) && typeof webView.evaluateJavaScript === "function") {
+      try {
+        const evalRes = await webView.evaluateJavaScript("window.__GEETEST_RESULT__");
+        if (evalRes && evalRes.lotNumber) {
+          geetestResult = evalRes;
+        }
+      } catch {
+        // 忽略关闭后 WebView 上下文不可读的情况
+      }
+    }
+
+    if (!geetestResult || !geetestResult.lotNumber) {
+      await showAlert(g, "滑块未完成", "未检测到滑块通过结果，请在滑块页面提示「滑块验证已通过」后再关闭窗口。");
+      return;
+    }
+
+    const validateRes = await client.validateGeetest(deviceId, geetestResult);
+    const certifyId = validateRes && validateRes.data && validateRes.data.certifyId;
+    if (!certifyId) {
+      throw new Error("极验校验未返回 certifyId");
+    }
+
+    await client.sendLoginSms(deviceId, mobile, certifyId);
+    const smsCode = await promptText(g, "输入短信验证码", "短信已发送，请输入收到的验证码", "6位验证码");
+    if (!smsCode) return;
+
+    const loginRes = await client.loginByMobileCode(deviceId, mobile, smsCode);
+    const nextState = applyCapturedOrLoginCredentials(storage.loadState(), loginRes, {
+      source: "scriptable_login",
+      configRefreshToken: config.refreshToken,
+    });
+    storage.saveState(nextState);
+    if (!config.deviceId) {
+      storage.saveConfig({ ...config, deviceId });
+    }
+
+    await showAlert(
+      g,
+      "登录成功",
+      "已获取最新 30 天 RefreshToken 与 DeviceId 并加密存入 iOS 系统钥匙串（Keychain），现在可以点击「立即执行每日任务」试跑！"
+    );
+  } catch (err) {
+    await showAlert(g, "登录失败", redactor.redactText(String(err.message || err)));
+  }
+}
+
+async function importConfigFromClipboard(g, storage) {
+  const cfg = storage.loadConfig();
+  const clip = g.Pasteboard ? String(g.Pasteboard.paste() || "").trim() : "";
+  if (!clip) {
+    await showAlert(g, "剪贴板为空", "请先复制小火箭导出的迁移 JSON，或复制签名密钥 JSON 后再点导入。");
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(clip);
+    const { config: nextConfig, updatedLabels } = mergeImportedScriptableConfig(cfg, parsed);
+    if (updatedLabels.length === 0) {
+      await showAlert(g, "未识别到可导入字段", "剪贴板 JSON 中没有可识别的配置字段，请确认复制完整。");
+      return false;
+    }
+    storage.saveConfig(nextConfig);
+    await showAlert(
+      g,
+      "导入成功（已加密存入钥匙串）",
+      `已更新 ${updatedLabels.length} 项：${updatedLabels.join("、")}\n\n现在可以返回主页点击「只读查验线上状态」或「立即执行每日任务」验证！`
+    );
+    return true;
+  } catch (err) {
+    await showAlert(g, "导入失败", `剪贴板内容不是有效 JSON 对象: ${err.message}`);
+    return false;
+  }
+}
+
+async function confirmAndClearAllSecrets(g, storage) {
+  const alert = new g.Alert();
+  alert.title = "删除已保存的所有密钥";
+  alert.message =
+    "将从 iOS 系统钥匙串（Keychain）彻底删除所有已保存的签名密钥（LYNKCO_APP_SECRETS）、RefreshToken / Token、DeviceId、Bark Key 与 Webhook，并清空运行态缓存。此操作不可撤销，确定继续？";
+  if (typeof alert.addDestructiveAction === "function") {
+    alert.addDestructiveAction("确认删除全部密钥");
+  } else {
+    alert.addAction("确认删除全部密钥");
+  }
+  alert.addCancelAction("取消");
+  const idx = await alert.presentAlert();
+  if (idx !== 0) return false;
+  storage.clearAllSecrets();
+  await showAlert(g, "已删除全部密钥", "已从 iOS 系统钥匙串彻底清除所有密钥、凭据与推送配置。");
+  return true;
+}
+
+async function runOneTapFetchAppSecrets(g, { storage, httpRequest, fetchRange, sleep, redactor }) {
+  try {
+    const res = await fetchAppSecretsFromOfficialApk({
+      fetchJson: async (url) => {
+        const resp = await httpRequest({ method: "GET", url, timeoutMs: 12000 });
+        return resp.json;
+      },
+      fetchRange,
+      redactor,
+      sleep,
+      retries: 2,
+    });
+    const cfg = storage.loadConfig();
+    const secretsJson = JSON.stringify({
+      nativeAppKey: res.nativeAppKey,
+      nativeAppSecret: res.nativeAppSecret,
+    });
+    storage.saveConfig({
+      ...cfg,
+      appSecrets: secretsJson,
+      nativeAppKey: res.nativeAppKey,
+      nativeAppSecret: res.nativeAppSecret,
+    });
+    const dlKb = Math.max(1, Math.round((res.downloadedBytes || 0) / 1024));
+    await showAlert(
+      g,
+      "签名密钥已自动获取",
+      `已从领克官方 v${res.apkVersion} 安装包切片（仅拉取约 ${dlKb} KB）提取并加密存入 iOS 系统钥匙串。\n\n` +
+        `• nativeAppKey: ${res.nativeAppKey}\n` +
+        `• nativeAppSecret: 已加密隐藏保存\n\n` +
+        `接下来点击「📱 短信 + 极验滑块登录（免抓包）」即可完成全部配置！`
+    );
+    return true;
+  } catch (err) {
+    await showAlert(g, "自动获取密钥失败", redactor.redactText(String(err.message || err)));
+    return false;
+  }
+}
+
+async function runSetupWizard(g, { storage, httpRequest, fetchRange, sleep, redactor }) {
+  const cfg = storage.loadConfig();
+  const choice = await showAlert(
+    g,
+    "配置向导（加密存 iOS 钥匙串）",
+    "推荐先点第 1 项一键获取签名密钥，或粘贴小火箭导出的迁移 JSON。",
+    [
+      "1. ⚡ 一键获取签名密钥（官方包切片 · 免抓包）",
+      "2. 📋 从剪贴板一键导入配置（小火箭迁移 / 密钥 JSON）",
+      "3. 🔑 手动粘贴 LYNKCO_APP_SECRETS JSON",
+      "4. 🎫 手动填入 RefreshToken + DeviceId",
+      "5. 🔔 配置 Bark 通知推送",
+      "6. 💬 配置飞书/钉钉/企微 Webhook",
+      "7. 🎛️ 切换任务开关（分享 / 防重锁 / 本地通知）",
+      "8. 🗑️ 删除已保存的所有密钥",
+    ],
+    "返回"
+  );
+  if (choice < 0) return;
+
+  if (choice === 0) {
+    await runOneTapFetchAppSecrets(g, { storage, httpRequest, fetchRange, sleep, redactor });
+  } else if (choice === 1) {
+    await importConfigFromClipboard(g, storage);
+  } else if (choice === 2) {
+    const val = await promptText(
+      g,
+      "签名密钥 JSON",
+      '粘贴 {"nativeAppKey":"...","nativeAppSecret":"..."}（仅需这 2 个核心字段）',
+      "{...}",
+      "",
+      false
+    );
+    if (val) {
+      try {
+        const parsed = JSON.parse(val);
+        const { config: nextConfig } = mergeImportedScriptableConfig(cfg, { appSecrets: parsed });
+        storage.saveConfig(nextConfig);
+        await showAlert(g, "已保存", "签名密钥 JSON 已加密写入 Keychain。");
+      } catch {
+        await showAlert(g, "格式错误", "输入不是合法 JSON，请检查括号与引号。");
+      }
+    }
+  } else if (choice === 3) {
+    const rt = await promptText(g, "RefreshToken", "输入抓包得到的 refreshToken（格式 bearer...）", "bearer...", "", true);
+    if (rt === null) return;
+    const dev = await promptText(g, "DeviceId", "输入对应的 deviceId / gl_dev_id", "deviceId", cfg.deviceId || "");
+    if (dev === null) return;
+    storage.saveConfig({
+      ...cfg,
+      refreshToken: rt || cfg.refreshToken,
+      deviceId: dev || cfg.deviceId,
+    });
+    await showAlert(g, "已保存", "账号凭据已更新。");
+  } else if (choice === 4) {
+    const key = await promptText(g, "Bark Key", "输入 Bark 推送 Key（留空保持不变）", "Bark Key", "", true);
+    if (key === null) return;
+    const grp = await promptText(g, "Bark 分组名", "默认 example", "example", cfg.barkGroup || "example");
+    if (grp === null) return;
+    const methodIdx = await showAlert(g, "Bark 请求方式", "推荐默认 GET", ["GET（默认）", "POST JSON"], "取消");
+    if (methodIdx < 0) return;
+    storage.saveConfig({
+      ...cfg,
+      barkKey: key || cfg.barkKey,
+      barkGroup: grp || "example",
+      barkMethod: methodIdx === 1 ? "post" : "get",
+    });
+    await showAlert(g, "已保存", "Bark 通知配置已更新。");
+  } else if (choice === 5) {
+    const ch = await showAlert(g, "选择 Webhook 渠道", "任选其一配置", ["飞书", "钉钉", "企业微信"], "取消");
+    if (ch < 0) return;
+    const fields = ["feishuWebhook", "dingtalkWebhook", "wecomWebhook"];
+    const names = ["飞书 Webhook", "钉钉 Webhook", "企业微信 Webhook"];
+    const url = await promptText(g, names[ch], "粘贴完整 https:// Webhook 地址", "https://...", "", true);
+    if (url !== null) {
+      storage.saveConfig({ ...cfg, [fields[ch]]: url });
+      await showAlert(g, "已保存", `${names[ch]} 已更新。`);
+    }
+  } else if (choice === 6) {
+    const t = await showAlert(
+      g,
+      "切换任务开关",
+      `当前：分享=${cfg.doShare ? "开" : "关"} | 防重锁=${cfg.skipIfDone ? "开" : "关"} | 本地通知=${
+        cfg.enableLocalNotify ? "开" : "关"
+      }`,
+      [
+        `切换每日分享（当前${cfg.doShare ? "开" : "关"}）`,
+        `切换当日防重锁（当前${cfg.skipIfDone ? "开" : "关"}）`,
+        `切换 iOS 本地通知（当前${cfg.enableLocalNotify ? "开" : "关"}）`,
+      ],
+      "返回"
+    );
+    if (t === 0) storage.saveConfig({ ...cfg, doShare: !cfg.doShare });
+    if (t === 1) storage.saveConfig({ ...cfg, skipIfDone: !cfg.skipIfDone });
+    if (t === 2) storage.saveConfig({ ...cfg, enableLocalNotify: !cfg.enableLocalNotify });
+  } else if (choice === 7) {
+    await confirmAndClearAllSecrets(g, storage);
+  }
+}
+
+async function presentDashboard(g, { storage, httpRequest, fetchRange, sleep, redactor }) {
+  let keepOpen = true;
+  while (keepOpen) {
+    const config = storage.loadConfig();
+    const state = storage.loadState();
+    const dryRun = runDryRun({ config, state });
+    const doneToday = isTodayDone(state);
+
+    const table = new g.UITable();
+    table.showSeparators = true;
+
+    const addHeader = (title, subtitle) => {
+      const row = new g.UITableRow();
+      row.isHeader = true;
+      row.height = 60;
+      const cell = row.addText(title, subtitle);
+      cell.titleFont = g.Font.boldSystemFont(17);
+      cell.subtitleColor = new g.Color("#64748b");
+      table.addRow(row);
+    };
+
+    const addItem = (title, subtitle, onSelect) => {
+      const row = new g.UITableRow();
+      row.height = 54;
+      row.dismissOnSelect = Boolean(onSelect);
+      const cell = row.addText(title, subtitle || "");
+      cell.titleFont = g.Font.mediumSystemFont(15);
+      cell.subtitleFont = g.Font.systemFont(12);
+      cell.subtitleColor = new g.Color("#64748b");
+      if (onSelect) {
+        row.onSelect = onSelect;
+      }
+      table.addRow(row);
+    };
+
+    const pt = (state.dailyDone && state.dailyDone.pointAfter) || "--";
+    const days =
+      state.dailyDone && state.dailyDone.continueDays !== null && state.dailyDone.continueDays !== undefined
+        ? `${state.dailyDone.continueDays} 天`
+        : "--";
+
+    addHeader(
+      "领克自动签到 · iOS",
+      `${doneToday ? "✅ 今日已完成" : "⏳ 今日待签到"} ｜ 能量体 ${pt} ｜ 连签 ${days}`
+    );
+
+    addItem(
+      `配置状态：${dryRun.readyForLiveRun ? "✅ 已就绪" : "⚠️ 尚缺必填项"}`,
+      dryRun.readyForLiveRun
+        ? `凭据=${dryRun.credentials.hasRefreshToken ? "RefreshToken" : "静态Token"} · 分享=${config.doShare ? "开" : "关"}`
+        : dryRun.missingRequired.join("；"),
+      null
+    );
+
+    let pendingAction = null;
+    const secrets = resolveSecrets(config);
+    if (!secrets.nativeAppKey || !secrets.nativeAppSecret) {
+      addItem("⚡ 一键获取签名密钥（官方包切片 · 免抓包）", "仅拉取约 130 KB 切片，解析后直接加密存入钥匙串", () => {
+        pendingAction = "fetch-secrets";
+      });
+    }
+    if (!dryRun.readyForLiveRun) {
+      addItem("📥 从剪贴板一键导入配置", "支持小火箭导出的迁移 JSON 或签名密钥 JSON", () => {
+        pendingAction = "clipboard-import";
+      });
+    }
+    addItem("▶️ 立即执行每日任务", "命中今日已完成锁时自动跳过", () => {
+      pendingAction = "run";
+    });
+    addItem("🔁 强制立即重跑", "忽略今日完成锁，适合调试验证", () => {
+      pendingAction = "force";
+    });
+    addItem("🔍 只读查验线上状态", "仅查积分与签到状态，绝不写操作", () => {
+      pendingAction = "status";
+    });
+    addItem("🧪 离线 Dry-run 自检", "零网络校验密钥、状态机与签名头", () => {
+      pendingAction = "dryrun";
+    });
+    addItem("📱 短信 + 极验滑块登录（免抓包）", "在手机内直接完成验证并写入钥匙串", () => {
+      pendingAction = "login";
+    });
+    addItem("⚙️ 配置向导（密钥 / 凭据 / 推送）", "全部敏感项加密存 iOS 系统 Keychain", () => {
+      pendingAction = "setup";
+    });
+    addItem("🔓 清除今日完成锁", "重置今日防重标记", () => {
+      pendingAction = "clear-lock";
+    });
+    addItem("🗑️ 删除已保存的所有密钥", "彻底清空钥匙串中的签名密钥、Token 与推送密钥", () => {
+      pendingAction = "clear-secrets";
+    });
+    addItem("📋 复制脱敏诊断报告", "已自动剔除全部密钥/Token，可安全发 Issue 排错", () => {
+      pendingAction = "diag";
+    });
+    addItem("📖 每日定时设置说明", "如何用 iPhone「快捷指令」每天自动运行", () => {
+      pendingAction = "guide";
+    });
+
+    await table.present(false);
+    if (!pendingAction) {
+      keepOpen = false;
+      break;
+    }
+
+    const localNotify = (t, b) => sendScriptableLocalNotification(g, t, b);
+    if (pendingAction === "fetch-secrets") {
+      await runOneTapFetchAppSecrets(g, { storage, httpRequest, fetchRange, sleep, redactor });
+    } else if (pendingAction === "clipboard-import") {
+      await importConfigFromClipboard(g, storage);
+    } else if (pendingAction === "run" || pendingAction === "force") {
+      const outcome = await runDailyWorkflow({
+        config,
+        state,
+        saveState: (s) => storage.saveState(s),
+        httpRequest,
+        localNotify,
+        sleep,
+        options: { force: pendingAction === "force" },
+      });
+      await showAlert(
+        g,
+        outcome.ok ? "执行完成" : "执行异常",
+        outcome.markdownBody || outcome.summary || outcome.error || "请查看日志"
+      );
+    } else if (pendingAction === "status") {
+      try {
+        const st = await runStatusOnly({
+          config,
+          state,
+          saveState: (s) => storage.saveState(s),
+          httpRequest,
+          sleep,
+        });
+        await showAlert(
+          g,
+          "线上只读状态",
+          `今日签到：${st.alreadySigned ? "已签到" : "未签到"}\n能量体：${
+            (st.energy && st.energy.data && st.energy.data.point) ?? "?"
+          }\n连续签到：${(st.continueInfo && st.continueInfo.data && st.continueInfo.data.continueDays) ?? "?"} 天`
+        );
+      } catch (err) {
+        await showAlert(g, "查验失败", redactor.redactText(String(err.message || err)));
+      }
+    } else if (pendingAction === "dryrun") {
+      await showAlert(g, "离线 Dry-run（零网络）", JSON.stringify(dryRun, null, 2));
+    } else if (pendingAction === "login") {
+      await runInteractiveSmsLogin(g, { storage, httpRequest, sleep, redactor });
+    } else if (pendingAction === "setup") {
+      await runSetupWizard(g, { storage, httpRequest, fetchRange, sleep, redactor });
+    } else if (pendingAction === "clear-lock") {
+      storage.saveState(clearTodayDone(state));
+      await showAlert(g, "已清除", "今日完成锁已重置。");
+    } else if (pendingAction === "clear-secrets") {
+      await confirmAndClearAllSecrets(g, storage);
+    } else if (pendingAction === "diag") {
+      const diag = redactor.maskSensitive({
+        generatedAt: new Date().toISOString(),
+        dryRun,
+        dailyDone: state.dailyDone,
+        history: (state.history || []).slice(0, 10),
+      });
+      const text = JSON.stringify(diag, null, 2);
+      if (g.Pasteboard && typeof g.Pasteboard.copyString === "function") {
+        g.Pasteboard.copyString(text);
+      }
+      await showAlert(g, "已复制脱敏诊断报告", "已安全剔除所有 Token、密钥与 Webhook，可直接粘贴排错。");
+    } else if (pendingAction === "guide") {
+      await showAlert(
+        g,
+        "快捷指令每日定时步骤",
+        "1. 打开 iPhone 自带「快捷指令」App → 底部「自动化」→「+」→「特定时间」（如每天 07:30），勾选「立即运行」；\n" +
+          "2. 添加操作：搜索「Scriptable」→ 选择「Run Script」；\n" +
+          "3. 脚本选本脚本，点开箭头将「Parameter」填为 auto，并关闭「Run In App」；\n" +
+          "4. 完成！每天锁屏状态下即可静默签到并推送通知。"
+      );
+    }
+  }
+}
+
+/**
+ * Scriptable 主入口。
+ */
+export async function runScriptableMain(g = globalThis) {
+  const storage = createScriptableStorage(g);
+  const httpRequest = createScriptableHttp(g);
+  const fetchRange = createScriptableBinaryRangeFetcher(g);
+  const sleep = createScriptableSleep(g);
+  const redactor = createRedactor();
+  const cfgObj = g.config || {};
+  const argsObj = g.args || {};
+
+  // 1. 桌面小组件模式
+  if (cfgObj.runsInWidget) {
+    const widget = buildHomeWidget(g, {
+      config: storage.loadConfig(),
+      state: storage.loadState(),
+    });
+    if (g.Script && typeof g.Script.setWidget === "function") {
+      g.Script.setWidget(widget);
+    }
+    if (g.Script && typeof g.Script.complete === "function") {
+      g.Script.complete();
+    }
+    return { mode: "widget", widget };
+  }
+
+  // 2. 快捷指令 / Siri 自动化无头模式
+  const hasShortcutTrigger =
+    Boolean(cfgObj.runsWithSiri) ||
+    (cfgObj.runsInApp === false && !cfgObj.runsInWidget) ||
+    (argsObj.shortcutParameter !== undefined && argsObj.shortcutParameter !== null && argsObj.shortcutParameter !== "");
+
+  if (hasShortcutTrigger) {
+    const param = parseShortcutParam(argsObj.shortcutParameter);
+    const config = storage.loadConfig();
+    const state = storage.loadState();
+    const localNotify = (t, b) => sendScriptableLocalNotification(g, t, b);
+    let output;
+
+    if (param.mode === "dryrun") {
+      output = runDryRun({ config, state });
+    } else if (param.mode === "clear-lock") {
+      storage.saveState(clearTodayDone(state));
+      output = { ok: true, mode: "clear-lock", message: "今日完成锁已清除" };
+    } else if (param.mode === "reset-state") {
+      storage.saveState(createEmptyState());
+      output = { ok: true, mode: "reset-state", message: "运行态已重置" };
+    } else if (param.mode === "clear-secrets") {
+      storage.clearAllSecrets();
+      output = { ok: true, mode: "clear-secrets", message: "已删除钥匙串中保存的所有密钥与凭据" };
+    } else if (param.mode === "fetch-secrets") {
+      try {
+        const res = await fetchAppSecretsFromOfficialApk({
+          fetchJson: async (url) => {
+            const resp = await httpRequest({ method: "GET", url, timeoutMs: 12000 });
+            return resp.json;
+          },
+          fetchRange,
+          redactor,
+          sleep,
+          retries: 2,
+        });
+        const secretsJson = JSON.stringify({
+          nativeAppKey: res.nativeAppKey,
+          nativeAppSecret: res.nativeAppSecret,
+        });
+        storage.saveConfig({
+          ...config,
+          appSecrets: secretsJson,
+          nativeAppKey: res.nativeAppKey,
+          nativeAppSecret: res.nativeAppSecret,
+        });
+        output = {
+          ok: true,
+          mode: "fetch-secrets",
+          apkVersion: res.apkVersion,
+          nativeAppKey: res.nativeAppKey,
+          downloadedBytes: res.downloadedBytes,
+        };
+      } catch (err) {
+        output = { ok: false, mode: "fetch-secrets", error: redactor.redactText(String(err.message || err)) };
+      }
+    } else if (param.mode === "status") {
+      try {
+        const res = await runStatusOnly({
+          config,
+          state,
+          saveState: (s) => storage.saveState(s),
+          httpRequest,
+          sleep,
+        });
+        output = {
+          ok: true,
+          mode: "status",
+          alreadySigned: res.alreadySigned,
+          point: (res.energy && res.energy.data && res.energy.data.point) ?? null,
+          continueDays:
+            (res.continueInfo && res.continueInfo.data && res.continueInfo.data.continueDays) ?? null,
+        };
+      } catch (err) {
+        output = { ok: false, mode: "status", error: redactor.redactText(String(err.message || err)) };
+      }
+    } else {
+      const outcome = await runDailyWorkflow({
+        config,
+        state,
+        saveState: (s) => storage.saveState(s),
+        httpRequest,
+        localNotify,
+        sleep,
+        options: {
+          force: param.force,
+          doShare: param.doShare,
+          doNotify: param.doNotify,
+        },
+      });
+      output = {
+        ok: outcome.ok,
+        skipped: outcome.skipped,
+        date: outcome.date,
+        summary: outcome.shortSummary || outcome.summary || outcome.error || "",
+      };
+    }
+
+    const safeOutput = redactor.maskSensitive(output);
+    if (g.Script && typeof g.Script.setShortcutOutput === "function") {
+      g.Script.setShortcutOutput(safeOutput);
+    }
+    if (g.Script && typeof g.Script.complete === "function") {
+      g.Script.complete();
+    }
+    return safeOutput;
+  }
+
+  // 3. 应用内交互图形界面模式
+  await presentDashboard(g, { storage, httpRequest, fetchRange, sleep, redactor });
+  if (g.Script && typeof g.Script.complete === "function") {
+    g.Script.complete();
+  }
+  return { mode: "app" };
+}
