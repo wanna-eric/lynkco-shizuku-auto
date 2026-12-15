@@ -11,8 +11,8 @@
 
 前往 [**Releases**](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/latest) 页面下载最新版安装包：
 
-- **最新版本**：[`v1.0.3`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v1.0.3)
-- **安装包**：[`lynkco-shizuku-auto-v1.0.3-arm64.apk`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v1.0.3/lynkco-shizuku-auto-v1.0.3-arm64.apk)（Android 10+ / `arm64-v8a`）
+- **最新版本**：[`v1.0.4`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v1.0.4)
+- **安装包**：[`lynkco-shizuku-auto-v1.0.4-arm64.apk`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v1.0.4/lynkco-shizuku-auto-v1.0.4-arm64.apk)（Android 10+ / `arm64-v8a`）
 - **应用包名**：`io.github.lkyauto.lynkco`（安装后桌面显示名称：`领克自动签到`）
 
 ---
@@ -29,7 +29,7 @@
   - 监听开机（`BOOT_COMPLETED`）、时间/时区变更及 **覆盖升级安装（`MY_PACKAGE_REPLACED`）** 事件，自动重排每日定时；
   - 设置页提供内联 **「立即应用定时」** 与 **「清除今日完成锁」** 快捷按钮，调试与重跑无需反复切换。
 - **多品牌安全解锁与熔断护栏**：支持 `中止（ABORT）` / `滑动（SWIPE）` / `PIN 码` 三种解锁模式，可配置上滑或回车呼出输密页及输完是否自动确认；内置**单次尝试硬限与跨日熔断机制**，防止密码错误连续重试导致锁机；由自动解锁触发的任务完成后自动息屏锁屏。
-- **本地加密、运行历史与多渠道通知**：敏感配置（PIN、推送密钥、Webhook）由 Android Keystore 加密存储；支持运行记录回看与一键导出脱敏诊断 ZIP 包；支持本地系统通知及 **Bark（GET/POST）/ 飞书 / 钉钉 / 企业微信** 推送与连通性测试。
+- **本地加密、运行历史与多渠道通知**：敏感配置（PIN、推送密钥、Webhook）由 Android Keystore 加密存储；任务完成后自动返回「我的」页下拉刷新并过滤 `ViewPager` 离屏缓存，确保通知中的 Co 积分与能量体为最新入账数值；支持运行记录回看与一键导出脱敏诊断 ZIP 包；支持本地系统通知及 **Bark（GET/POST）/ 飞书 / 钉钉 / 企业微信** 推送与连通性测试。
 
 ### 2. Python / Termux 自动化链路（`src/` & `scripts/`）
 - **UI 控件树自动化（`src/ui_auto/`）**：基于 ADB + `uiautomator2` + `lxml` 实现 PC 端或手机本地 Termux 脱机运行，支持 `--dry-run` 红框预演、`--check-device` 只读巡检、`--skip-if-done` 当日防重与 mDNS 无线调试端口自动发现。
@@ -80,6 +80,7 @@
 
 ## 版本更新日志
 
+- **[`v1.0.4`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v1.0.4)**：Android 与 Python UI 自动化双端新增任务结算自动切回「我的」页下拉刷新，过滤 `ViewPager` 离屏缓存节点，准确上报延迟入账的 Co 积分与能量体。
 - **[`v1.0.3`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v1.0.3)**：新增冷启动等待 Shizuku Binder 就绪、可选常驻前台保活服务（Keep-Alive FGS）与覆盖升级自动重排定时（`MY_PACKAGE_REPLACED`）。
 - **[`v1.0.2`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v1.0.2)**：适配领克 App v4.3.3 白色新版界面底部分享图标与文字分享弹窗。
 - **[`v1.0.1`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v1.0.1)**：设置页新增内联「立即应用定时」与「清除今日完成锁」按钮，过滤 `com.android.systemui` 帖子标题干扰。
