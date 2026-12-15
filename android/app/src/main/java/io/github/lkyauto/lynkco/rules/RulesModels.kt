@@ -36,6 +36,7 @@ data class UiNode(
     val packageName: String = "",
     val clickable: Boolean = false,
     val enabled: Boolean = true,
+    val visibleToUser: Boolean = true,
     val bounds: NodeBounds = NodeBounds(0, 0, 0, 0),
     val children: List<UiNode> = emptyList()
 )

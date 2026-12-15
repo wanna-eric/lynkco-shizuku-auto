@@ -1603,6 +1603,223 @@ class TestOpenShareRecoveryAndGuards(unittest.TestCase):
             ctrl_locked.swipe_ratio(0.5, 0.78, 0.5, 0.24, duration_ms=350, reason="locked")
         self.assertFalse(any(c.startswith("input swipe ") for c in cmds_locked))
 
+    def test_settlement_metrics_navigates_to_my_and_pulls_to_refresh_delayed_rewards(self) -> None:
+        state = {"screen": "home", "signed": False, "my_pulls": 0}
+        pull_swipes: list[str] = []
+
+        def render_xml(compressed: bool = False) -> str:
+            scr = state["screen"]
+            if scr == "home":
+                return (
+                    "<?xml version='1.0' encoding='UTF-8'?>"
+                    '<hierarchy><node package="com.lynkco.customer" bounds="[0,0][1344,2992]">'
+                    '<node resource-id="com.lynkco.customer:id/ly_tab_explore" bounds="[0,2751][269,2920]" clickable="true" />'
+                    '<node resource-id="com.lynkco.customer:id/ly_tab_my" bounds="[1075,2751][1344,2920]" clickable="true" />'
+                    '<node resource-id="com.lynkco.customer:id/ll_parent" bounds="[69,1068][1275,2400]" clickable="true">'
+                    '<node resource-id="com.lynkco.customer:id/tv_title" text="测试文章" bounds="[69,1200][1200,1300]" />'
+                    "</node></node></hierarchy>"
+                )
+            if scr == "my":
+                pulls = state["my_pulls"]
+                if pulls == 0:
+                    co_val, en_val = "501", "1502"
+                elif pulls == 1:
+                    co_val, en_val = "506", "1502"
+                else:
+                    co_val, en_val = "511", "1512"
+                return (
+                    "<?xml version='1.0' encoding='UTF-8'?>"
+                    '<hierarchy><node package="com.lynkco.customer" bounds="[0,0][1344,2992]">'
+                    '<node resource-id="com.lynkco.customer:id/mine_root_ly" bounds="[0,0][1344,2920]" clickable="false" />'
+                    '<node resource-id="com.lynkco.customer:id/signIn" text="签到" bounds="[1049,453][1275,543]" clickable="true" />'
+                    f'<node resource-id="com.lynkco.customer:id/points_score" text="{co_val}" bounds="[148,1047][252,1119]" clickable="true" />'
+                    f'<node resource-id="com.lynkco.customer:id/energy_body_value" text="{en_val}" bounds="[445,1047][585,1119]" clickable="true" />'
+                    '<node resource-id="com.lynkco.customer:id/ly_tab_explore" bounds="[0,2751][269,2920]" clickable="true" />'
+                    '<node resource-id="com.lynkco.customer:id/ly_tab_my" bounds="[1075,2751][1344,2920]" clickable="true" />'
+                    "</node></hierarchy>"
+                )
+            if scr == "sign":
+                sign_txt = "已签到" if state["signed"] else "立即签到"
+                return (
+                    "<?xml version='1.0' encoding='UTF-8'?>"
+                    '<hierarchy><node package="com.lynkco.customer" bounds="[0,0][1344,2992]">'
+                    '<node resource-id="sign_task" text="" bounds="[0,1425][1344,2814]" clickable="false" />'
+                    f'<node text="{sign_txt}" bounds="[69,2709][1269,2853]" clickable="false" />'
+                    "</node></hierarchy>"
+                )
+            if scr == "post":
+                return (
+                    "<?xml version='1.0' encoding='UTF-8'?>"
+                    '<hierarchy><node package="com.lynkco.customer" bounds="[0,0][1344,2992]">'
+                    '<node resource-id="articleContent" bounds="[0,200][1344,2600]" clickable="false" />'
+                    '<node content-desc="\ue61b" bounds="[1077,2734][1142,2799]" clickable="false" />'
+                    "</node></hierarchy>"
+                )
+            if scr == "share_sheet":
+                return (
+                    "<?xml version='1.0' encoding='UTF-8'?>"
+                    '<hierarchy><node package="com.lynkco.customer" bounds="[0,0][1344,2992]">'
+                    '<node content-desc="分享到" bounds="[100,2000][300,2060]" clickable="false" />'
+                    '<node content-desc="微信好友" bounds="[441,2315][613,2387]" clickable="false" />'
+                    "</node></hierarchy>"
+                )
+            return (
+                "<?xml version='1.0' encoding='UTF-8'?>"
+                '<hierarchy><node package="com.tencent.mm" bounds="[0,0][1344,2992]" /></hierarchy>'
+            )
+
+        raw = _make_mock_raw_device(current_app={"package": "com.lynkco.customer", "activity": ".Main"})
+        raw.window_size.return_value = (1344, 2992)
+        raw.dump_hierarchy.side_effect = render_xml
+
+        def fake_click(x: int, y: int) -> None:
+            scr = state["screen"]
+            if scr in ("home", "my") and x >= 1000 and y >= 2700:
+                state["screen"] = "my"
+            elif scr in ("home", "my") and x <= 300 and y >= 2700:
+                state["screen"] = "home"
+            elif scr == "my" and y <= 600:
+                state["screen"] = "sign"
+            elif scr == "sign" and y >= 2600:
+                state["signed"] = True
+            elif scr == "home" and 1000 <= y <= 2500:
+                state["screen"] = "post"
+            elif scr == "post" and x >= 1000 and y >= 2700:
+                state["screen"] = "share_sheet"
+            elif scr == "share_sheet":
+                state["screen"] = "wechat"
+
+        def fake_press(key: str) -> None:
+            if key == "back":
+                if state["screen"] == "sign":
+                    state["screen"] = "my"
+                elif state["screen"] in ("post", "share_sheet"):
+                    state["screen"] = "home"
+
+        def fake_app_start(pkg: str, stop: bool = False) -> None:
+            if pkg == "com.lynkco.customer" and state["screen"] == "wechat":
+                state["screen"] = "post"
+
+        orig_shell = raw.shell.side_effect
+
+        def fake_shell(cmd: str) -> str:
+            if cmd.startswith("input swipe ") and state["screen"] == "my":
+                parts = cmd.split()
+                if len(parts) >= 6 and int(parts[5]) > int(parts[3]):
+                    pull_swipes.append(cmd)
+                    state["my_pulls"] += 1
+                return ""
+            return orig_shell(cmd)
+
+        raw.click.side_effect = fake_click
+        raw.press.side_effect = fake_press
+        raw.app_start.side_effect = fake_app_start
+        raw.shell.side_effect = fake_shell
+
+        rules_doc = config.load_rules(config.DEFAULT_RULES_FILE)
+        ctrl = device.DeviceController("TESTSERIAL0001", raw)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = config.UIAutoConfig(
+                serial="TESTSERIAL0001",
+                app_package="com.lynkco.customer",
+                rules_file=config.DEFAULT_RULES_FILE,
+                step_timeout=0.5,
+                max_popup_dismiss=2,
+                max_fallback_retries=1,
+                dumps_dir=tmp_path / "ui_dumps",
+                runs_dir=tmp_path / "ui_runs",
+            )
+            wf = workflow.UIWorkflowRunner(
+                ctrl, cfg, rules_doc, poll_interval=0.0, sleep_fn=lambda _: None
+            )
+            res = wf.run(do_share=True, do_notify=False)
+
+        self.assertEqual(res["status"], "success")
+        self.assertEqual(res["metrics_after"], {"co_points": "511", "energy": "1512"})
+        self.assertGreaterEqual(len(pull_swipes), 2)
+        for cmd in pull_swipes:
+            parts = cmd.split()
+            self.assertGreaterEqual(int(parts[3]), int(2992 * 0.20))
+            self.assertGreater(int(parts[5]), int(parts[3]))
+        report = workflow.build_ui_markdown_report(res)
+        self.assertIn("511", report)
+        self.assertIn("1512", report)
+
+    def test_settlement_metrics_taps_my_tab_even_when_explore_caches_offscreen_mine(self) -> None:
+        state = {"screen": "explore_with_cached_mine", "my_pulls": 0}
+        swiped_screens: list[str] = []
+
+        def render_xml(compressed: bool = False) -> str:
+            if state["screen"] == "explore_with_cached_mine":
+                return (
+                    "<?xml version='1.0' encoding='UTF-8'?>"
+                    '<hierarchy><node package="com.lynkco.customer" bounds="[0,0][1344,2992]">'
+                    '<node resource-id="com.lynkco.customer:id/mine_root_ly" bounds="[1344,0][2688,2751]" clickable="false" />'
+                    '<node resource-id="com.lynkco.customer:id/points_score" text="501" bounds="[1492,1047][1596,1119]" clickable="true" />'
+                    '<node resource-id="com.lynkco.customer:id/energy_body_value" text="1502" bounds="[1789,1047][1929,1119]" clickable="true" />'
+                    '<node resource-id="com.lynkco.customer:id/ly_tab_explore" bounds="[0,2751][269,2920]" clickable="true" />'
+                    '<node resource-id="com.lynkco.customer:id/ly_tab_my" bounds="[1075,2751][1344,2920]" clickable="true" />'
+                    "</node></hierarchy>"
+                )
+            co_val, en_val = ("501", "1502") if state["my_pulls"] == 0 else ("511", "1512")
+            return (
+                "<?xml version='1.0' encoding='UTF-8'?>"
+                '<hierarchy><node package="com.lynkco.customer" bounds="[0,0][1344,2992]">'
+                '<node resource-id="com.lynkco.customer:id/mine_root_ly" bounds="[0,0][1344,2751]" clickable="false" />'
+                f'<node resource-id="com.lynkco.customer:id/points_score" text="{co_val}" bounds="[148,1047][252,1119]" clickable="true" />'
+                f'<node resource-id="com.lynkco.customer:id/energy_body_value" text="{en_val}" bounds="[445,1047][585,1119]" clickable="true" />'
+                '<node resource-id="com.lynkco.customer:id/ly_tab_explore" bounds="[0,2751][269,2920]" clickable="true" />'
+                '<node resource-id="com.lynkco.customer:id/ly_tab_my" bounds="[1075,2751][1344,2920]" clickable="true" />'
+                "</node></hierarchy>"
+            )
+
+        raw = _make_mock_raw_device(current_app={"package": "com.lynkco.customer", "activity": ".Main"})
+        raw.window_size.return_value = (1344, 2992)
+        raw.dump_hierarchy.side_effect = render_xml
+
+        def fake_click(x: int, y: int) -> None:
+            if x >= 1000 and y >= 2700:
+                state["screen"] = "my"
+
+        orig_shell = raw.shell.side_effect
+
+        def fake_shell(cmd: str) -> str:
+            if cmd.startswith("input swipe "):
+                swiped_screens.append(state["screen"])
+                if state["screen"] == "my":
+                    state["my_pulls"] += 1
+                return ""
+            return orig_shell(cmd)
+
+        raw.click.side_effect = fake_click
+        raw.shell.side_effect = fake_shell
+
+        rules_doc = config.load_rules(config.DEFAULT_RULES_FILE)
+        ctrl = device.DeviceController("TESTSERIAL0001", raw)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = config.UIAutoConfig(
+                serial="TESTSERIAL0001",
+                app_package="com.lynkco.customer",
+                rules_file=config.DEFAULT_RULES_FILE,
+                step_timeout=0.5,
+                max_popup_dismiss=2,
+                max_fallback_retries=1,
+                dumps_dir=tmp_path / "ui_dumps",
+                runs_dir=tmp_path / "ui_runs",
+            )
+            wf = workflow.UIWorkflowRunner(
+                ctrl, cfg, rules_doc, poll_interval=0.0, sleep_fn=lambda _: None
+            )
+            metrics = wf._refresh_settlement_metrics(
+                baseline={"co_points": "501", "energy": "1502"},
+                expect_reward=True,
+            )
+
+        self.assertEqual(swiped_screens, ["my", "my"])
+        self.assertEqual(metrics, {"co_points": "511", "energy": "1512"})
+
 
 if __name__ == "__main__":
     unittest.main()

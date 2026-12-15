@@ -697,4 +697,304 @@ class DailyWorkflowEngineTest {
         assertEquals(1, notices.size)
         assertEquals(NotifyPriority.HIGH_ALERT, notices.first().second)
     }
+
+    @Test
+    fun settlementMetricsNavigatesBackToMyAndPullsToRefreshUntilDelayedRewardsArrive() = runTest {
+        val shell = FakeShell(shizukuAlive = true)
+        val a11y = FakeA11y()
+        val myPullSwipes = mutableListOf<List<Int>>()
+        var myPullCount = 0
+        val device = object : ScriptedWorkflowDevice(shell, a11y) {
+            init {
+                screenState = "home"
+            }
+
+            override suspend fun startApp(packageName: String) {
+                if (packageName == "com.lynkco.customer" && screenState == "wechat") {
+                    // Real Lynk & Co resumes back onto the post detail page after WeChat share
+                    screenState = "post_shareable"
+                }
+            }
+
+            override suspend fun pressBack() {
+                when (screenState) {
+                    "post_shareable" -> screenState = "explore"
+                    else -> super.pressBack()
+                }
+            }
+
+            override suspend fun tap(x: Int, y: Int) {
+                if (screenState == "explore" && x > 700 && y > 2100) {
+                    taps += x to y
+                    screenState = "my"
+                    return
+                }
+                super.tap(x, y)
+            }
+
+            override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int) {
+                if (screenState == "my" && y2 > y1) {
+                    myPullSwipes += listOf(x1, y1, x2, y2, durationMs)
+                    myPullCount++
+                } else {
+                    super.swipe(x1, y1, x2, y2, durationMs)
+                }
+            }
+
+            override suspend fun dumpRoots(): List<UiNode> = when (screenState) {
+                "explore" -> listOf(
+                    UiNode(
+                        packageName = "com.lynkco.customer",
+                        children = listOf(
+                            UiNode(resourceId = "com.lynkco.customer:id/ly_tab_explore", packageName = "com.lynkco.customer", clickable = true, bounds = NodeBounds(100, 2200, 300, 2360)),
+                            UiNode(resourceId = "com.lynkco.customer:id/ly_tab_my", packageName = "com.lynkco.customer", clickable = true, bounds = NodeBounds(800, 2200, 1000, 2360)),
+                            UiNode(
+                                resourceId = "com.lynkco.customer:id/ll_parent",
+                                packageName = "com.lynkco.customer",
+                                clickable = true,
+                                bounds = NodeBounds(40, 400, 1040, 1200),
+                                children = listOf(
+                                    UiNode(text = "领克08冬季续航实测分享", className = "android.widget.TextView", bounds = NodeBounds(60, 500, 960, 600))
+                                )
+                            )
+                        )
+                    )
+                )
+                "my" -> {
+                    // Simulate delayed crediting: stale before refresh, only Co points on pulls 1-2, energy arrives on pull 3
+                    val (coText, energyText) = when {
+                        myPullCount == 0 -> "501" to "1502"
+                        myPullCount <= 2 -> "506" to "1502"
+                        else -> "511" to "1512"
+                    }
+                    listOf(
+                        UiNode(
+                            packageName = "com.lynkco.customer",
+                            children = listOf(
+                                UiNode(resourceId = "com.lynkco.customer:id/mine_root_ly", packageName = "com.lynkco.customer"),
+                                UiNode(resourceId = "com.lynkco.customer:id/signIn", packageName = "com.lynkco.customer", clickable = true, bounds = NodeBounds(760, 220, 980, 320)),
+                                UiNode(resourceId = "com.lynkco.customer:id/points_score", text = coText, packageName = "com.lynkco.customer", bounds = NodeBounds(60, 420, 200, 480)),
+                                UiNode(resourceId = "com.lynkco.customer:id/energy_body_value", text = energyText, packageName = "com.lynkco.customer", bounds = NodeBounds(300, 420, 460, 480))
+                            )
+                        )
+                    )
+                }
+                else -> super.dumpRoots()
+            }
+        }
+
+        val capturedBodies = mutableListOf<String>()
+        val ourComp = "io.github.lkyauto.lynkco/io.github.lkyauto.lynkco.a11y.LynkCoAccessibilityService"
+        shell.onServicesChanged = { s -> a11y.isConnected = s.contains(ourComp) }
+        val cfgStore = EncryptedConfigStore(File(tempFolder.root, "cfg_settle.json"), passCipher).apply {
+            save(AppConfig(shareMode = ShareMode.SMART_OCR_FIRST))
+        }
+        val ocrFrames = ArrayDeque(
+            listOf(
+                listOf(OcrLine("文件传输助手", NodeBounds(100, 500, 420, 560))),
+                listOf(OcrLine("发送", NodeBounds(740, 1800, 920, 1880))),
+                listOf(OcrLine("留在微信", NodeBounds(600, 1450, 840, 1520))),
+                listOf(OcrLine("领克08冬季续航实测分享", NodeBounds(200, 1500, 880, 1620)))
+            )
+        )
+        val ocr = object : OcrEngine {
+            override suspend fun recognizePng(pngBytes: ByteArray): List<OcrLine> =
+                if (ocrFrames.size > 1) ocrFrames.removeFirst() else ocrFrames.first()
+        }
+        val engine = DailyWorkflowEngine(
+            device = device,
+            a11yGuard = AccessibilityGuard(shell, a11y, cfgStore, ourComp, delayFn = {}),
+            unlockController = UnlockController(device, cfgStore, delayFn = {}),
+            rulesRepository = RulesRepository({ defaultRulesJson() }, File(tempFolder.root, "rules_settle.json")),
+            weChatShareExecutor = WeChatShareExecutor(device, ocr, CalibrationStore(File(tempFolder.root, "cal_settle.json")), delayFn = {}),
+            configStore = cfgStore,
+            dailyDoneStore = DailyDoneStore(File(tempFolder.root, "done_settle.json")),
+            runArchiveStore = RunArchiveStore(File(tempFolder.root, "runs_settle")),
+            notificationDispatcher = NotificationDispatcher(object : LocalNotificationSink {
+                override fun post(title: String, body: String, priority: NotifyPriority) {
+                    capturedBodies += body
+                }
+            }),
+            delayFn = {}
+        )
+
+        val rec = engine.run(WorkflowRunOptions(sendNotifications = true))
+        assertEquals("Expected success, error=${rec.error}", "success", rec.status)
+        assertEquals("511", rec.coPoints)
+        assertEquals("1512", rec.energy)
+        assertTrue("Expected at least 2 pull-to-refresh swipes on My page, got ${myPullSwipes.size}", myPullSwipes.size >= 2)
+        // Guard against pulling Android notification shade from status bar
+        assertTrue("Pull-to-refresh must start below status bar (y1 >= 480)", myPullSwipes.all { it[1] >= 480 && it[3] > it[1] })
+        assertTrue("Notification body must report settled points/energy: $capturedBodies", capturedBodies.any { it.contains("Co 积分：511") && it.contains("能量体：1512") })
+    }
+
+    @Test
+    fun settlementMetricsConvergesEarlyOnceUpdatedValuesStabilize() = runTest {
+        val shell = FakeShell(shizukuAlive = true)
+        val a11y = FakeA11y()
+        var myPullCount = 0
+        val device = object : ScriptedWorkflowDevice(shell, a11y) {
+            init {
+                screenState = "home"
+            }
+
+            override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int) {
+                if (screenState == "my" && y2 > y1) {
+                    myPullCount++
+                } else {
+                    super.swipe(x1, y1, x2, y2, durationMs)
+                }
+            }
+
+            override suspend fun dumpRoots(): List<UiNode> = when (screenState) {
+                "my" -> {
+                    val (coText, energyText) = if (myPullCount == 0) "501" to "1502" else "511" to "1512"
+                    listOf(
+                        UiNode(
+                            packageName = "com.lynkco.customer",
+                            children = listOf(
+                                UiNode(resourceId = "com.lynkco.customer:id/mine_root_ly", packageName = "com.lynkco.customer"),
+                                UiNode(resourceId = "com.lynkco.customer:id/signIn", packageName = "com.lynkco.customer", clickable = true, bounds = NodeBounds(760, 220, 980, 320)),
+                                UiNode(resourceId = "com.lynkco.customer:id/points_score", text = coText, packageName = "com.lynkco.customer", bounds = NodeBounds(60, 420, 200, 480)),
+                                UiNode(resourceId = "com.lynkco.customer:id/energy_body_value", text = energyText, packageName = "com.lynkco.customer", bounds = NodeBounds(300, 420, 460, 480))
+                            )
+                        )
+                    )
+                }
+                else -> super.dumpRoots()
+            }
+        }
+        val notices = mutableListOf<Pair<String, NotifyPriority>>()
+        val (engine, _, _) = buildEngine(shell, a11y, device, AppConfig(shareMode = ShareMode.SIGN_ONLY), notices)
+
+        val rec = engine.run(WorkflowRunOptions(sendNotifications = false))
+        assertEquals("success", rec.status)
+        assertEquals("511", rec.coPoints)
+        assertEquals("1512", rec.energy)
+        assertEquals("Should stop after 2 pulls once updated metrics stabilize", 2, myPullCount)
+    }
+
+    @Test
+    fun settlementMetricsFailureIsNonFatalAndKeepsBaseline() = runTest {
+        val shell = FakeShell(shizukuAlive = true)
+        val a11y = FakeA11y()
+        val device = object : ScriptedWorkflowDevice(shell, a11y) {
+            init {
+                screenState = "home"
+            }
+
+            override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int) {
+                if (screenState == "my") {
+                    throw IllegalStateException("模拟下拉刷新注入异常")
+                }
+                super.swipe(x1, y1, x2, y2, durationMs)
+            }
+
+            override suspend fun dumpRoots(): List<UiNode> = when (screenState) {
+                "my" -> listOf(
+                    UiNode(
+                        packageName = "com.lynkco.customer",
+                        children = listOf(
+                            UiNode(resourceId = "com.lynkco.customer:id/mine_root_ly", packageName = "com.lynkco.customer"),
+                            UiNode(resourceId = "com.lynkco.customer:id/signIn", packageName = "com.lynkco.customer", clickable = true, bounds = NodeBounds(760, 220, 980, 320)),
+                            UiNode(resourceId = "com.lynkco.customer:id/points_score", text = "501", packageName = "com.lynkco.customer", bounds = NodeBounds(60, 420, 200, 480)),
+                            UiNode(resourceId = "com.lynkco.customer:id/energy_body_value", text = "1502", packageName = "com.lynkco.customer", bounds = NodeBounds(300, 420, 460, 480))
+                        )
+                    )
+                )
+                else -> super.dumpRoots()
+            }
+        }
+        val notices = mutableListOf<Pair<String, NotifyPriority>>()
+        val (engine, _, _) = buildEngine(shell, a11y, device, AppConfig(shareMode = ShareMode.SIGN_ONLY), notices)
+
+        val rec = engine.run(WorkflowRunOptions(sendNotifications = false))
+        assertEquals("Settlement metrics refresh failure must not fail completed task", "success", rec.status)
+        assertEquals("signed", rec.signStatus)
+        assertEquals("501", rec.coPoints)
+        assertEquals("1502", rec.energy)
+    }
+
+    @Test
+    fun settlementMetricsTapsMyTabEvenWhenExploreViewPagerCachesOffscreenMineFragment() = runTest {
+        val shell = FakeShell(shizukuAlive = true)
+        val a11y = FakeA11y()
+        val swipedScreens = mutableListOf<String>()
+        var myPullCount = 0
+        val device = object : ScriptedWorkflowDevice(shell, a11y) {
+            init {
+                screenState = "home"
+            }
+
+            override suspend fun startApp(packageName: String) {
+                if (packageName == "com.lynkco.customer" && screenState == "wechat") {
+                    // Mirrors real LynkCoTabMainActivity launcher resume: lands on Explore tab with cached offscreen MineFragment
+                    screenState = "explore_with_cached_mine"
+                }
+            }
+
+            override suspend fun tap(x: Int, y: Int) {
+                if (screenState == "explore_with_cached_mine" && x > 700 && y > 2100) {
+                    taps += x to y
+                    screenState = "my"
+                    return
+                }
+                super.tap(x, y)
+            }
+
+            override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int) {
+                if (y2 > y1) {
+                    swipedScreens += screenState
+                    if (screenState == "my") {
+                        myPullCount++
+                    }
+                } else {
+                    super.swipe(x1, y1, x2, y2, durationMs)
+                }
+            }
+
+            override suspend fun dumpRoots(): List<UiNode> = when (screenState) {
+                "explore_with_cached_mine" -> listOf(
+                    UiNode(
+                        packageName = "com.lynkco.customer",
+                        children = listOf(
+                            // Offscreen cached MineFragment inside ViewPager (pushed right of screenW=1080)
+                            UiNode(resourceId = "com.lynkco.customer:id/mine_root_ly", packageName = "com.lynkco.customer", bounds = NodeBounds(1080, 0, 2160, 2200)),
+                            UiNode(resourceId = "com.lynkco.customer:id/signIn", packageName = "com.lynkco.customer", clickable = true, bounds = NodeBounds(1840, 220, 2060, 320)),
+                            UiNode(resourceId = "com.lynkco.customer:id/points_score", text = "501", packageName = "com.lynkco.customer", bounds = NodeBounds(1140, 420, 1280, 480)),
+                            UiNode(resourceId = "com.lynkco.customer:id/energy_body_value", text = "1502", packageName = "com.lynkco.customer", bounds = NodeBounds(1380, 420, 1540, 480)),
+                            // Visible Explore feed + bottom tab bar
+                            UiNode(resourceId = "com.lynkco.customer:id/ly_tab_explore", packageName = "com.lynkco.customer", clickable = true, bounds = NodeBounds(100, 2200, 300, 2360)),
+                            UiNode(resourceId = "com.lynkco.customer:id/ly_tab_my", packageName = "com.lynkco.customer", clickable = true, bounds = NodeBounds(800, 2200, 1000, 2360))
+                        )
+                    )
+                )
+                "my" -> {
+                    val (coText, energyText) = if (myPullCount == 0) "501" to "1502" else "511" to "1512"
+                    listOf(
+                        UiNode(
+                            packageName = "com.lynkco.customer",
+                            children = listOf(
+                                UiNode(resourceId = "com.lynkco.customer:id/mine_root_ly", packageName = "com.lynkco.customer", bounds = NodeBounds(0, 0, 1080, 2200)),
+                                UiNode(resourceId = "com.lynkco.customer:id/signIn", packageName = "com.lynkco.customer", clickable = true, bounds = NodeBounds(760, 220, 980, 320)),
+                                UiNode(resourceId = "com.lynkco.customer:id/points_score", text = coText, packageName = "com.lynkco.customer", bounds = NodeBounds(60, 420, 200, 480)),
+                                UiNode(resourceId = "com.lynkco.customer:id/energy_body_value", text = energyText, packageName = "com.lynkco.customer", bounds = NodeBounds(300, 420, 460, 480)),
+                                UiNode(resourceId = "com.lynkco.customer:id/ly_tab_explore", packageName = "com.lynkco.customer", clickable = true, bounds = NodeBounds(100, 2200, 300, 2360)),
+                                UiNode(resourceId = "com.lynkco.customer:id/ly_tab_my", packageName = "com.lynkco.customer", clickable = true, bounds = NodeBounds(800, 2200, 1000, 2360))
+                            )
+                        )
+                    )
+                }
+                else -> super.dumpRoots()
+            }
+        }
+        val notices = mutableListOf<Pair<String, NotifyPriority>>()
+        val (engine, _, _) = buildEngine(shell, a11y, device, AppConfig(shareMode = ShareMode.SMART_OCR_FIRST), notices)
+
+        val rec = engine.run(WorkflowRunOptions(sendNotifications = false))
+        assertEquals("Expected success, error=${rec.error}", "success", rec.status)
+        assertEquals("Must NEVER pull-to-refresh on explore tab, swipedScreens=$swipedScreens", listOf("my", "my"), swipedScreens)
+        assertEquals("511", rec.coPoints)
+        assertEquals("1512", rec.energy)
+    }
 }

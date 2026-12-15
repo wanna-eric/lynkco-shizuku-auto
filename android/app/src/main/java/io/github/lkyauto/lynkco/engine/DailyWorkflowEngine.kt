@@ -49,7 +49,11 @@ class DailyWorkflowEngine(
     private val executionMutex: Mutex = Mutex(),
     private val ocrEngine: OcrEngine? = null,
     private val shizukuReadyTimeoutMs: Long = 5_000L,
-    private val shizukuPollIntervalMs: Long = 250L
+    private val shizukuPollIntervalMs: Long = 250L,
+    private val metricsInitialSettleDelayMs: Long = 3_000L,
+    private val metricsRefreshWaitMs: Long = 2_500L,
+    private val metricsRetryIntervalMs: Long = 2_500L,
+    private val metricsMaxRefreshAttempts: Int = 3
 ) {
     suspend fun run(options: WorkflowRunOptions = WorkflowRunOptions()): RunRecord {
         if (!executionMutex.tryLock()) {
@@ -229,6 +233,25 @@ class DailyWorkflowEngine(
                 shareOutcome.engineTrace.forEach { log("微信执行轨迹: $it") }
                 shareStatus = "shared"
                 shareDetail = shareOutcome.detail
+            }
+
+            // 9. Settlement metrics refresh: return to '我的' tab and pull-to-refresh for delayed points/energy
+            val expectReward = signStatus == "signed" || shareStatus == "shared"
+            runCatching {
+                val (refreshedCo, refreshedEnergy) = refreshSettlementMetrics(
+                    rulesDoc = rulesDoc,
+                    interceptor = interceptor,
+                    runDir = runDir,
+                    baselineCoPoints = coPoints,
+                    baselineEnergy = energy,
+                    expectReward = expectReward,
+                    onPopupDismissed = { popupsDismissed += it },
+                    log = ::log
+                )
+                if (refreshedCo.isNotBlank()) coPoints = refreshedCo
+                if (refreshedEnergy.isNotBlank()) energy = refreshedEnergy
+            }.onFailure { err ->
+                log("结算刷新积分/能量体异常（不影响已完成的签到与分享，保留基线数值）: ${err.message}")
             }
 
             status = "success"
@@ -715,20 +738,201 @@ class DailyWorkflowEngine(
         return null
     }
 
-    private fun extractMetrics(roots: List<UiNode>): Pair<String, String> {
+    private suspend fun refreshSettlementMetrics(
+        rulesDoc: RulesDocument,
+        interceptor: PopupInterceptor,
+        runDir: File,
+        baselineCoPoints: String,
+        baselineEnergy: String,
+        expectReward: Boolean,
+        onPopupDismissed: (Int) -> Unit,
+        log: (String) -> Unit
+    ): Pair<String, String> {
+        val myPageMarkers = rulesDoc.pages["my"].orEmpty()
+        val homePageMarkers = rulesDoc.pages["home"].orEmpty()
+        val tabMyRule = rulesDoc.steps["open_sign"]?.firstOrNull()
+            ?: homePageMarkers.firstOrNull { it.resourceId.contains("ly_tab_my") }
+            ?: SelectorRule(
+                name = "tap_tab_my",
+                resourceId = "com.lynkco.customer:id/ly_tab_my",
+                clickableOnly = true
+            )
+
+        val (screenW, screenH) = device.windowSize()
+
+        fun isNodeOnScreen(node: UiNode): Boolean {
+            if (!node.visibleToUser) return false
+            val b = node.bounds
+            if (b.width <= 0 || b.height <= 0) return true
+            return b.centerX in 0 until screenW && b.centerY in 0 until screenH
+        }
+
+        fun isOnMyPage(roots: List<UiNode>): Boolean {
+            if (myPageMarkers.any { marker ->
+                    SelectorEngine.findMatchingNodes(roots, marker).any { isNodeOnScreen(it.node) }
+                }
+            ) {
+                return true
+            }
+            val (co, en) = extractMetrics(roots, screenW, screenH)
+            return co.isNotBlank() || en.isNotBlank()
+        }
+
+        fun findVisibleTabMy(roots: List<UiNode>): MatchedNode? =
+            SelectorEngine.findMatchingNodes(roots, tabMyRule).firstOrNull { isNodeOnScreen(it.node) }
+
+        if (rulesDoc.appPackage.isNotBlank() && device.getForegroundPackage() != rulesDoc.appPackage) {
+            device.startApp(rulesDoc.appPackage)
+            delayFn(1_200L)
+        }
+
+        var roots = device.dumpRoots()
+        var onMyPage = false
+
+        // Always tap '我的' tab first when the main tab bar is visible:
+        // LynkCoTabMainActivity uses ViewPager which keeps offscreen MineFragment cached even while Explore tab is active.
+        for (backAttempt in 0..3) {
+            val tabHit = findVisibleTabMy(roots)
+            if (tabHit != null) {
+                device.tap(tabHit.node.bounds.centerX, tabHit.node.bounds.centerY)
+                log("结算刷新：点击「我的」Tab")
+                delayFn(1_200L)
+                roots = device.dumpRoots()
+                onMyPage = isOnMyPage(roots)
+                if (!onMyPage) {
+                    onPopupDismissed(interceptor.intercept(runDir, "SETTLE_METRICS", roots, log))
+                    findVisibleTabMy(device.dumpRoots())?.let { retryTab ->
+                        device.tap(retryTab.node.bounds.centerX, retryTab.node.bounds.centerY)
+                        delayFn(1_200L)
+                        roots = device.dumpRoots()
+                        onMyPage = isOnMyPage(roots)
+                    }
+                }
+                break
+            }
+            if (isOnMyPage(roots)) {
+                onMyPage = true
+                break
+            }
+            if (homePageMarkers.any { marker ->
+                    SelectorEngine.findMatchingNodes(roots, marker).any { isNodeOnScreen(it.node) }
+                }
+            ) {
+                break
+            }
+            if (backAttempt < 3) {
+                onPopupDismissed(interceptor.intercept(runDir, "SETTLE_METRICS", roots, log))
+                device.pressBack()
+                delayFn(700L)
+                roots = device.dumpRoots()
+            }
+        }
+
+        if (!onMyPage && rulesDoc.appPackage.isNotBlank()) {
+            device.startApp(rulesDoc.appPackage)
+            delayFn(1_500L)
+            onPopupDismissed(interceptor.intercept(runDir, "SETTLE_METRICS", log = log))
+            roots = device.dumpRoots()
+            val tabHit = findVisibleTabMy(roots)
+            if (tabHit != null) {
+                device.tap(tabHit.node.bounds.centerX, tabHit.node.bounds.centerY)
+                log("结算刷新：回到首页后点击「我的」Tab")
+                delayFn(1_200L)
+                roots = device.dumpRoots()
+                onMyPage = isOnMyPage(roots)
+            } else {
+                onMyPage = isOnMyPage(roots)
+            }
+        }
+
+        if (!onMyPage) {
+            log("结算刷新：未能进入「我的」页，保留基线数值")
+            return baselineCoPoints to baselineEnergy
+        }
+
+        var latestCo = baselineCoPoints
+        var latestEnergy = baselineEnergy
+        extractMetrics(roots, screenW, screenH).let { (co, en) ->
+            if (co.isNotBlank()) latestCo = co
+            if (en.isNotBlank()) latestEnergy = en
+        }
+
+        val swipeX = screenW / 2
+        val swipeStartY = (screenH * 0.30).toInt()
+        val swipeEndY = (screenH * 0.78).toInt()
+
+        val maxPulls = if (expectReward) metricsMaxRefreshAttempts.coerceAtLeast(1) else 1
+        if (expectReward && metricsInitialSettleDelayMs > 0L) {
+            delayFn(metricsInitialSettleDelayMs)
+        }
+
+        var prevCo = ""
+        var prevEnergy = ""
+        var hasPreviousPull = false
+
+        for (pull in 1..maxPulls) {
+            if (pull > 1 && metricsRetryIntervalMs > 0L) {
+                delayFn(metricsRetryIntervalMs)
+            }
+            log("结算刷新：在「我的」页执行第 $pull/$maxPulls 次下拉刷新")
+            device.swipe(swipeX, swipeStartY, swipeX, swipeEndY, 450)
+            if (metricsRefreshWaitMs > 0L) {
+                delayFn(metricsRefreshWaitMs)
+            }
+            val refreshedRoots = device.dumpRoots()
+            extractMetrics(refreshedRoots, screenW, screenH).let { (co, en) ->
+                if (co.isNotBlank()) latestCo = co
+                if (en.isNotBlank()) latestEnergy = en
+            }
+            log("结算刷新第 $pull 次读取：Co积分=${latestCo.ifBlank { "-" }}, 能量体=${latestEnergy.ifBlank { "-" }}")
+
+            if (expectReward) {
+                val coChanged = baselineCoPoints.isNotBlank() && latestCo.isNotBlank() && latestCo != baselineCoPoints
+                val enChanged = baselineEnergy.isNotBlank() && latestEnergy.isNotBlank() && latestEnergy != baselineEnergy
+                val sameAsPrev = hasPreviousPull && latestCo == prevCo && latestEnergy == prevEnergy
+                val allTrackedChanged = (baselineCoPoints.isBlank() || coChanged) &&
+                    (baselineEnergy.isBlank() || enChanged) &&
+                    (coChanged || enChanged)
+                val noBaselineStabilized = baselineCoPoints.isBlank() && baselineEnergy.isBlank() &&
+                    (latestCo.isNotBlank() || latestEnergy.isNotBlank())
+                if (sameAsPrev && (allTrackedChanged || noBaselineStabilized)) {
+                    log("结算刷新：积分与能量体均已更新并连续两次稳定，提前结束刷新")
+                    break
+                }
+            }
+            prevCo = latestCo
+            prevEnergy = latestEnergy
+            hasPreviousPull = true
+        }
+        return latestCo to latestEnergy
+    }
+
+    private fun extractMetrics(
+        roots: List<UiNode>,
+        screenW: Int = 0,
+        screenH: Int = 0
+    ): Pair<String, String> {
         var co = ""
         var energy = ""
         val queue = ArrayDeque(roots)
         while (queue.isNotEmpty()) {
             val n = queue.removeFirst()
+            n.children.forEach { queue.addLast(it) }
+            if (!n.visibleToUser) continue
+            if (screenW > 0 && screenH > 0 && n.bounds.width > 0 && n.bounds.height > 0) {
+                if (n.bounds.centerX !in 0 until screenW || n.bounds.centerY !in 0 until screenH) {
+                    continue
+                }
+            }
             val txt = n.text.trim()
             val resId = n.resourceId.trim()
             if (txt.isNotEmpty()) {
-                if (co.isEmpty() && resId == "com.lynkco.customer:id/points_score" && txt.all { it.isDigit() }) {
-                    co = txt
+                val numeric = txt.replace(",", "")
+                if (co.isEmpty() && resId == "com.lynkco.customer:id/points_score" && numeric.isNotEmpty() && numeric.all { it.isDigit() }) {
+                    co = numeric
                 }
-                if (energy.isEmpty() && resId == "com.lynkco.customer:id/energy_body_value" && txt.all { it.isDigit() }) {
-                    energy = txt
+                if (energy.isEmpty() && resId == "com.lynkco.customer:id/energy_body_value" && numeric.isNotEmpty() && numeric.all { it.isDigit() }) {
+                    energy = numeric
                 }
                 if (co.isEmpty()) {
                     CO_POINTS_REGEX.find(txt)?.groupValues?.getOrNull(1)?.let { co = it }
@@ -737,7 +941,6 @@ class DailyWorkflowEngine(
                     ENERGY_REGEX.find(txt)?.groupValues?.getOrNull(1)?.let { energy = it }
                 }
             }
-            n.children.forEach { queue.addLast(it) }
         }
         return co to energy
     }

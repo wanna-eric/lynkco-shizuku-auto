@@ -50,6 +50,7 @@ object NodeTreeSnapshotter {
             packageName = info.packageName?.toString().orEmpty(),
             clickable = info.isClickable,
             enabled = info.isEnabled,
+            visibleToUser = runCatching { info.isVisibleToUser }.getOrDefault(true),
             bounds = NodeBounds(rect.left, rect.top, rect.right, rect.bottom),
             children = children
         )

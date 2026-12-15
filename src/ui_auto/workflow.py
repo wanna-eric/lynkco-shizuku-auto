@@ -111,6 +111,12 @@ def build_ui_markdown_report(result: dict[str, Any]) -> str:
     if share_info:
         lines.append(f"分享：{share_info.get('status', 'unknown')}（{share_info.get('detail', '')}）")
 
+    metrics = result.get("metrics_after") or {}
+    if metrics.get("co_points"):
+        lines.append(f"Co 积分：{metrics['co_points']}")
+    if metrics.get("energy"):
+        lines.append(f"能量体：{metrics['energy']}")
+
     if result.get("popups_dismissed"):
         lines.append(f"清障弹窗：{result['popups_dismissed']} 次")
 
@@ -390,22 +396,193 @@ class UIWorkflowRunner:
             if self.poll_interval > 0:
                 self.sleep(self.poll_interval)
 
-    def _read_mine_metrics(self) -> dict[str, str]:
-        """在「我的」页面只读提取 Co 积分与能量体数值（未匹配时返回空 dict）。"""
-        xml_text = self.device.dump_hierarchy(compressed=False)
+    def _extract_mine_metrics_from_xml(
+        self,
+        xml_text: str,
+        *,
+        screen_size: tuple[int, int] | None = None,
+    ) -> dict[str, str]:
+        """从给定 XML 控件树只读提取可见屏幕内的 Co 积分与能量体数值（过滤 ViewPager 离屏缓存页）。"""
+
+        def _is_on_screen(node: MatchedNode) -> bool:
+            if not screen_size:
+                return True
+            sw, _ = screen_size
+            if sw <= 0:
+                return True
+            x1, _, x2, _ = node.bounds
+            if x2 <= x1:
+                return True
+            cx, _ = node.center
+            return 0 <= cx < sw
+
         metrics: dict[str, str] = {}
-        points_hit = match_rule_in_xml(
+        points_hits = find_matching_nodes_in_xml(
             xml_text, SelectorRule(name="points", resource_id="com.lynkco.customer:id/points_score")
         )
-        energy_hit = match_rule_in_xml(
+        energy_hits = find_matching_nodes_in_xml(
             xml_text,
             SelectorRule(name="energy", resource_id="com.lynkco.customer:id/energy_body_value"),
         )
+        points_hit = next((h for h in points_hits if _is_on_screen(h) and h.text), None)
+        energy_hit = next((h for h in energy_hits if _is_on_screen(h) and h.text), None)
         if points_hit and points_hit.text:
-            metrics["co_points"] = points_hit.text
+            metrics["co_points"] = points_hit.text.strip().replace(",", "")
         if energy_hit and energy_hit.text:
-            metrics["energy"] = energy_hit.text
+            metrics["energy"] = energy_hit.text.strip().replace(",", "")
         return metrics
+
+    def _read_mine_metrics(self) -> dict[str, str]:
+        """在当前页面只读提取 Co 积分与能量体数值（未匹配时返回空 dict）。"""
+        xml_text = self.device.dump_hierarchy(compressed=False)
+        return self._extract_mine_metrics_from_xml(xml_text)
+
+    def _refresh_settlement_metrics(
+        self,
+        *,
+        baseline: dict[str, str] | None = None,
+        expect_reward: bool = True,
+        initial_settle_sec: float = 3.0,
+        refresh_wait_sec: float = 2.5,
+        retry_interval_sec: float = 2.5,
+        max_refresh_attempts: int = 3,
+    ) -> dict[str, str]:
+        """
+        结算阶段返回「我的」页并执行下拉刷新，等待领克 App 延迟到账的 Co 积分与能量体更新后读取最终数值。
+        仅作非致命结算采集：任意异常均记录日志并回退基线，不影响已完成的签到与分享结果。
+        """
+        base = dict(baseline or {})
+        pages_map = self.rules_doc.get("pages") or {}
+        steps_map = self.rules_doc.get("steps") or {}
+        my_markers = [
+            r
+            for r in parse_rule_list((pages_map.get("my") or {}).get("markers"), prefix="page_my")
+            if not r.is_empty()
+        ]
+        home_markers = [
+            r
+            for r in parse_rule_list((pages_map.get("home") or {}).get("markers"), prefix="page_home")
+            if not r.is_empty()
+        ]
+        open_sign_rules = [
+            r for r in parse_rule_list(steps_map.get("open_sign"), prefix="open_sign") if not r.is_empty()
+        ]
+        tab_my_rule = next(
+            (r for r in open_sign_rules if "ly_tab_my" in r.resource_id),
+            next((r for r in home_markers if "ly_tab_my" in r.resource_id), None),
+        )
+
+        # 未配置「我的」页规则的最小自定义场景，直接只读当前页
+        if not my_markers and tab_my_rule is None:
+            cur = self._read_mine_metrics()
+            return {**base, **cur}
+
+        try:
+            screen_size: tuple[int, int] | None = self.device.window_size()
+        except Exception:
+            screen_size = None
+
+        def _is_on_screen(node: MatchedNode) -> bool:
+            if not screen_size:
+                return True
+            sw, _ = screen_size
+            if sw <= 0:
+                return True
+            x1, _, x2, _ = node.bounds
+            if x2 <= x1:
+                return True
+            cx, _ = node.center
+            return 0 <= cx < sw
+
+        def _is_on_my_page(xml_str: str) -> bool:
+            for marker in my_markers:
+                if any(_is_on_screen(h) for h in find_matching_nodes_in_xml(xml_str, marker)):
+                    return True
+            return bool(self._extract_mine_metrics_from_xml(xml_str, screen_size=screen_size))
+
+        xml_text = self.device.dump_hierarchy(compressed=False)
+        on_my_page = False
+
+        # 主 Tab 栏可见时优先显式点击「我的」Tab，避免 ViewPager 离屏缓存导致在探索页误判已在「我的」页
+        for back_attempt in range(4):
+            if tab_my_rule is not None:
+                tab_hits = find_matching_nodes_in_xml(xml_text, tab_my_rule)
+                tab_hit = next((h for h in tab_hits if _is_on_screen(h)), None)
+                if tab_hit is not None:
+                    self.device.tap_node(tab_hit)
+                    self.sleep(1.2)
+                    xml_text = self.device.dump_hierarchy(compressed=False)
+                    on_my_page = _is_on_my_page(xml_text)
+                    break
+            if _is_on_my_page(xml_text):
+                on_my_page = True
+                break
+            if any(
+                any(_is_on_screen(h) for h in find_matching_nodes_in_xml(xml_text, hm))
+                for hm in home_markers
+            ):
+                # 已在主 Tab 栏但未见「我的」Tab 时，不盲目 press_back 退回桌面
+                break
+            if back_attempt < 3:
+                self._dismiss_popups(stage="settle_metrics", xml_text=xml_text)
+                self.device.press_back(reason="结算刷新：退出当前子页返回主 Tab 栏")
+                self.sleep(0.8)
+                xml_text = self.device.dump_hierarchy(compressed=False)
+
+        if not on_my_page:
+            cur = self._extract_mine_metrics_from_xml(xml_text, screen_size=screen_size)
+            return {**base, **cur}
+
+        latest = {**base, **self._extract_mine_metrics_from_xml(xml_text, screen_size=screen_size)}
+        max_pulls = max(1, max_refresh_attempts) if expect_reward else 1
+        if expect_reward and initial_settle_sec > 0:
+            self.sleep(initial_settle_sec)
+
+        prev_metrics: dict[str, str] | None = None
+        for pull in range(1, max_pulls + 1):
+            if pull > 1 and retry_interval_sec > 0:
+                self.sleep(retry_interval_sec)
+            logger.info("结算刷新：在「我的」页执行第 {}/{} 次下拉刷新", pull, max_pulls)
+            self.device.swipe_ratio(
+                0.5,
+                0.30,
+                0.5,
+                0.78,
+                duration_ms=450,
+                reason=f"结算下拉刷新积分与能量体 ({pull}/{max_pulls})",
+            )
+            if refresh_wait_sec > 0:
+                self.sleep(refresh_wait_sec)
+            refreshed_xml = self.device.dump_hierarchy(compressed=False)
+            cur = self._extract_mine_metrics_from_xml(refreshed_xml, screen_size=screen_size)
+            latest.update(cur)
+            logger.info(
+                "结算刷新第 {} 次读取：Co积分={} 能量体={}",
+                pull,
+                latest.get("co_points", "-"),
+                latest.get("energy", "-"),
+            )
+
+            if expect_reward:
+                base_co = base.get("co_points", "")
+                base_en = base.get("energy", "")
+                cur_co = latest.get("co_points", "")
+                cur_en = latest.get("energy", "")
+                co_changed = bool(base_co and cur_co and cur_co != base_co)
+                en_changed = bool(base_en and cur_en and cur_en != base_en)
+                same_as_prev = prev_metrics is not None and latest == prev_metrics
+                all_tracked_changed = (
+                    (not base_co or co_changed)
+                    and (not base_en or en_changed)
+                    and (co_changed or en_changed)
+                )
+                no_base_stabilized = not base_co and not base_en and bool(cur_co or cur_en)
+                if same_as_prev and (all_tracked_changed or no_base_stabilized):
+                    logger.info("结算刷新：积分与能量体均已更新并连续两次稳定，提前结束刷新")
+                    break
+            prev_metrics = dict(latest)
+
+        return latest
 
     def _execute_step_sequence(
         self,
@@ -569,13 +746,19 @@ class UIWorkflowRunner:
         ]
 
         open_actions: list[dict[str, Any]] = []
+        baseline_metrics: dict[str, str] = {}
         already_on_sign = False
         if sign_page_markers:
             _, on_sign_hit = self._wait_for_any_rule(sign_page_markers, timeout=0.0)
             already_on_sign = on_sign_hit is not None
 
         if not already_on_sign:
-            open_actions = self._execute_step_sequence("open_sign")
+            captured_open_sign_xml: list[str] = []
+            open_actions = self._execute_step_sequence(
+                "open_sign", _capture_last_xml=captured_open_sign_xml
+            )
+            for xml_snap in captured_open_sign_xml:
+                baseline_metrics.update(self._extract_mine_metrics_from_xml(xml_snap))
             self._dismiss_popups(stage="post_open_sign")
 
         idempotent_rules = already_rules or success_rules
@@ -606,6 +789,7 @@ class UIWorkflowRunner:
                         "status": "already_signed",
                         "detail": f"今日已签到（跳过，命中标记: {already_hits[0].rule_name}）",
                         "actions": open_actions,
+                        "metrics_before": baseline_metrics,
                     }
                 if do_sign_rules:
                     do_hits = match_rules_in_xml(xml_text, [do_sign_rules[0]])
@@ -619,6 +803,7 @@ class UIWorkflowRunner:
                                     "status": "already_signed",
                                     "detail": f"今日已签到（跳过，命中标记: {recheck_already[0].rule_name}）",
                                     "actions": open_actions,
+                                    "metrics_before": baseline_metrics,
                                 }
                             recheck_do = match_rules_in_xml(recheck_xml, [do_sign_rules[0]])
                             if recheck_do:
@@ -656,6 +841,7 @@ class UIWorkflowRunner:
             "status": "signed",
             "detail": f"签到完成（校验节点: {verified_by or '未配置校验标记'}）",
             "actions": open_actions + sign_actions,
+            "metrics_before": baseline_metrics,
         }
 
     def _return_to_explore_feed(
@@ -958,7 +1144,19 @@ class UIWorkflowRunner:
             else:
                 result["share"] = {"status": "skipped", "detail": "已通过 --no-share 跳过"}
 
-            result["metrics_after"] = self._read_mine_metrics()
+            baseline_metrics = dict((result.get("sign") or {}).get("metrics_before") or {})
+            expect_reward = (
+                (result.get("sign") or {}).get("status") == "signed"
+                or (result.get("share") or {}).get("status") == "shared"
+            )
+            try:
+                result["metrics_after"] = self._refresh_settlement_metrics(
+                    baseline=baseline_metrics,
+                    expect_reward=expect_reward,
+                )
+            except Exception as exc:
+                logger.warning("结算刷新积分/能量体异常（不影响主任务结果，保留基线）: {}", exc)
+                result["metrics_after"] = baseline_metrics
             result["status"] = "success"
         except DeviceUnlockFailedError as exc:
             result["status"] = "unlock_failed"
