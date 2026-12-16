@@ -29,7 +29,12 @@ class EncryptedConfigStore(
             barkKey = decryptField(stored.barkKey),
             feishuWebhook = decryptField(stored.feishuWebhook),
             dingtalkWebhook = decryptField(stored.dingtalkWebhook),
-            wecomWebhook = decryptField(stored.wecomWebhook)
+            wecomWebhook = decryptField(stored.wecomWebhook),
+            protocolNativeAppSecret = decryptField(stored.protocolNativeAppSecret),
+            protocolNativeAppCode = decryptField(stored.protocolNativeAppCode),
+            protocolLoginAppCode = decryptField(stored.protocolLoginAppCode),
+            protocolManualRefreshToken = decryptField(stored.protocolManualRefreshToken),
+            protocolManualToken = decryptField(stored.protocolManualToken)
         )
         registerSecrets(decrypted)
         return decrypted
@@ -43,7 +48,12 @@ class EncryptedConfigStore(
             barkKey = encryptField(config.barkKey),
             feishuWebhook = encryptField(config.feishuWebhook),
             dingtalkWebhook = encryptField(config.dingtalkWebhook),
-            wecomWebhook = encryptField(config.wecomWebhook)
+            wecomWebhook = encryptField(config.wecomWebhook),
+            protocolNativeAppSecret = encryptField(config.protocolNativeAppSecret),
+            protocolNativeAppCode = encryptField(config.protocolNativeAppCode),
+            protocolLoginAppCode = encryptField(config.protocolLoginAppCode),
+            protocolManualRefreshToken = encryptField(config.protocolManualRefreshToken),
+            protocolManualToken = encryptField(config.protocolManualToken)
         )
         val encoded = json.encodeToString(encrypted)
         atomicWriteText(file, encoded)
@@ -57,13 +67,19 @@ class EncryptedConfigStore(
     }
 
     private fun registerSecrets(config: AppConfig) {
-        SecretMasker.replaceAll(
+        SecretMasker.replaceScope(
+            SecretMasker.DEFAULT_SCOPE,
             listOf(
                 config.unlockPin,
                 config.barkKey,
                 config.feishuWebhook,
                 config.dingtalkWebhook,
-                config.wecomWebhook
+                config.wecomWebhook,
+                config.protocolNativeAppSecret,
+                config.protocolNativeAppCode,
+                config.protocolLoginAppCode,
+                config.protocolManualRefreshToken,
+                config.protocolManualToken
             )
         )
     }

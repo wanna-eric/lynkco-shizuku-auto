@@ -2,6 +2,14 @@ package io.github.lkyauto.lynkco.state
 
 import kotlinx.serialization.Serializable
 
+const val CURRENT_LEGAL_CONSENT_VERSION: Int = 1
+
+@Serializable
+enum class ExecutionMode {
+    SHIZUKU_UI,
+    PROTOCOL_API
+}
+
 @Serializable
 enum class UnlockMode {
     ABORT,
@@ -32,6 +40,9 @@ enum class BarkMethod {
 @Serializable
 data class AppConfig(
     val onboardingCompleted: Boolean = false,
+    val executionMode: ExecutionMode = ExecutionMode.SHIZUKU_UI,
+    val legalConsentVersion: Int = 0,
+    val legalConsentAcceptedAtIso: String = "",
     val scheduleEnabled: Boolean = true,
     val scheduleHour: Int = 6,
     val scheduleMinute: Int = 30,
@@ -61,5 +72,16 @@ data class AppConfig(
     val dingtalkWebhook: String = "",
     val wecomWebhook: String = "",
     val pendingA11yCleanup: Boolean = false,
-    val a11yWasEnabledBeforeRun: Boolean = false
+    val a11yWasEnabledBeforeRun: Boolean = false,
+    val protocolDoShare: Boolean = true,
+    val protocolEnergyDelaySec: Int = 5,
+    val protocolTimeoutSec: Int = 30,
+    val protocolRetries: Int = 2,
+    val protocolNativeAppKey: String = "",
+    val protocolNativeAppSecret: String = "",
+    val protocolNativeAppCode: String = "",
+    val protocolLoginAppCode: String = "",
+    val protocolManualRefreshToken: String = "",
+    val protocolManualDeviceId: String = "",
+    val protocolManualToken: String = ""
 )

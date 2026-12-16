@@ -13,6 +13,7 @@ data class RunRecord(
     val runId: String,
     val startedAtIso: String,
     val status: String,
+    val engineMode: String = ExecutionMode.SHIZUKU_UI.name,
     val stateHistory: List<String> = emptyList(),
     val signStatus: String = "",
     val signDetail: String = "",

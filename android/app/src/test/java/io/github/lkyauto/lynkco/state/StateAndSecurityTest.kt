@@ -1,5 +1,6 @@
 package io.github.lkyauto.lynkco.state
 
+import kotlinx.serialization.json.Json
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -9,7 +10,10 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.time.Clock
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneOffset
 import java.util.Base64
 import java.util.zip.ZipFile
 
@@ -171,5 +175,103 @@ class StateAndSecurityTest {
         assertTrue("Must not over-redact unrelated https:// URLs: $redacted", redacted.contains("https://example.com"))
         assertTrue("Current PIN must be redacted: $redacted", redacted.contains("pin=***"))
         assertTrue("Stale old secret should be cleared on refresh: $redacted", redacted.contains("old=oldPin9999"))
+    }
+
+    @Test
+    fun legacyV104ConfigAndRecordDeserializeWithBackwardCompatibleDefaults() {
+        val cfgFile = File(tempFolder.root, "legacy_v104_config.json")
+        cfgFile.writeText(
+            """
+            {
+              "onboardingCompleted": true,
+              "scheduleEnabled": true,
+              "scheduleHour": 7,
+              "scheduleMinute": 15,
+              "unlockMode": "PIN",
+              "shareMode": "SMART_OCR_FIRST",
+              "wechatTargetChat": "文件传输助手"
+            }
+            """.trimIndent(),
+            Charsets.UTF_8
+        )
+        val loaded = EncryptedConfigStore(cfgFile, fakeCipher).load()
+        assertEquals(ExecutionMode.SHIZUKU_UI, loaded.executionMode)
+        assertEquals(0, loaded.legalConsentVersion)
+        assertEquals("", loaded.legalConsentAcceptedAtIso)
+        assertTrue(loaded.protocolDoShare)
+        assertEquals(5, loaded.protocolEnergyDelaySec)
+        assertEquals(UnlockMode.PIN, loaded.unlockMode)
+        assertEquals(7, loaded.scheduleHour)
+        assertEquals(15, loaded.scheduleMinute)
+
+        val json = Json { ignoreUnknownKeys = true }
+        val legacyRecord = json.decodeFromString<RunRecord>(
+            """
+            {
+              "runId": "run_old_1",
+              "startedAtIso": "2026-12-15T06:30:00+08:00",
+              "status": "success",
+              "signStatus": "signed",
+              "shareStatus": "shared"
+            }
+            """.trimIndent()
+        )
+        assertEquals(ExecutionMode.SHIZUKU_UI.name, legacyRecord.engineMode)
+    }
+
+    @Test
+    fun protocolSecretsEncryptedOnDiskAndRoundTripCleanly() {
+        val cfgFile = File(tempFolder.root, "protocol_cfg.json")
+        val store = EncryptedConfigStore(cfgFile, fakeCipher)
+        val original = AppConfig(
+            executionMode = ExecutionMode.PROTOCOL_API,
+            legalConsentVersion = CURRENT_LEGAL_CONSENT_VERSION,
+            legalConsentAcceptedAtIso = "2026-12-16T21:00:00+08:00",
+            protocolNativeAppKey = "203900001",
+            protocolNativeAppSecret = "SyntheticAppSecret32Chars1234567",
+            protocolNativeAppCode = "SyntheticNativeAppCode999",
+            protocolLoginAppCode = "SyntheticLoginAppCode888",
+            protocolManualRefreshToken = "bearerRefreshTokSecret777",
+            protocolManualDeviceId = "dev1234567890abc",
+            protocolManualToken = "bearerStaticTokSecret666"
+        )
+        store.save(original)
+        val rawOnDisk = cfgFile.readText(Charsets.UTF_8)
+        assertFalse("appSecret leaked", rawOnDisk.contains("SyntheticAppSecret32Chars1234567"))
+        assertFalse("nativeAppCode leaked", rawOnDisk.contains("SyntheticNativeAppCode999"))
+        assertFalse("loginAppCode leaked", rawOnDisk.contains("SyntheticLoginAppCode888"))
+        assertFalse("refreshToken leaked", rawOnDisk.contains("bearerRefreshTokSecret777"))
+        assertFalse("staticToken leaked", rawOnDisk.contains("bearerStaticTokSecret666"))
+
+        val reloaded = store.load()
+        assertEquals(original, reloaded)
+    }
+
+    @Test
+    fun scopedSecretMaskerPreservesProtocolTokensAcrossConfigSaves() {
+        val cfgFile = File(tempFolder.root, "scoped_cfg.json")
+        val store = EncryptedConfigStore(cfgFile, fakeCipher)
+        SecretMasker.replaceScope("protocol_state", listOf("bearerRuntimeTok998877"))
+
+        store.save(AppConfig(unlockPin = "112233"))
+
+        val redacted = SecretMasker.redact(
+            "tok=bearerRuntimeTok998877 raw=RuntimeTok998877 pin=112233 auth=APPCODE TestCode123456 {\"captchaOutput\":\"capVal999\"}"
+        )
+        assertFalse("bearer runtime token leaked: $redacted", redacted.contains("RuntimeTok998877"))
+        assertFalse("PIN leaked: $redacted", redacted.contains("112233"))
+        assertFalse("APPCODE leaked: $redacted", redacted.contains("TestCode123456"))
+        assertFalse("captchaOutput leaked: $redacted", redacted.contains("capVal999"))
+        assertEquals("138****8000", SecretMasker.maskMobile("13800138000"))
+        assertEquals("***", SecretMasker.maskMobile("123"))
+    }
+
+    @Test
+    fun lynkCoClockUsesAsiaShanghaiBusinessDay() {
+        val utcEvening = Clock.fixed(Instant.parse("2026-12-16T16:30:00Z"), ZoneOffset.UTC)
+        assertEquals(LocalDate.of(2026, 12, 17), LynkCoClock.today(utcEvening))
+
+        val utcAfternoon = Clock.fixed(Instant.parse("2026-12-16T15:59:59Z"), ZoneOffset.UTC)
+        assertEquals(LocalDate.of(2026, 12, 16), LynkCoClock.today(utcAfternoon))
     }
 }
