@@ -1,125 +1,239 @@
 # Lynk & Co Shizuku Auto（领克自动签到）
 
 > [!CAUTION]
-> **使用前请务必阅读文末[免责声明](#免责声明disclaimer)。** 本项目仅用于个人学习、技术研究与自用设备自动化体验，与领克（Lynk & Co）官方无任何关联，使用产生的任何风险与后果均由使用者自行承担。
+> **使用前必读 · 重要风险预警**
+> 1. **单设备互斥登录风险**：领克官方同一手机号账号仅允许**单设备在线**。使用 **直连协议方案**（Android 直连协议模式 / 全部 iOS 方案）完成短信登录或 Token 续期后，会**顶掉**本机或其他设备上已登录的领克官方 App（影响远程控车、蓝牙钥匙、数字钥匙）；反之在官方 App 重新登录也会导致协议端失效。**主力控车安卓机请优先选择「Shizuku 控屏模式」（绝不互踢）**。
+> 2. **合规与责任边界**：本项目仅用于个人学习、移动端自动化技术研究与自用设备日常效率体验，与领克（Lynk & Co）及任何相关官方均无关联，严禁商用、代签牟利或闭源收费分发。**使用前请完整阅读文末[风险提示、免责声明、用户协议与开源声明](#风险提示免责声明用户协议与开源声明)**。
 
-领克 App 每日签到与帖子分享自动化工具集，提供 **Android 独立 Shizuku APK（正式版）**、**iOS 零编译跨宿主套件（Beta 公测版，免 Mac / 免开发者账号 / 永不掉签）** 以及 **Python / ADB / Termux 脚本链路**，全面覆盖双端无 Root 定时自动运行需求。
+领克 App 每日签到与帖子分享自动化开源工具集，全面覆盖 **Android 独立双模式正式签名 APK（`v1.1.0` · Shizuku 控屏 + 直连协议 + 多镜像在线 OTA）**、**iOS 零编译跨宿主全生态套件（Beta 公测 · 免 Mac / 免开发者账号 / 永不掉签）** 以及 **Python 与 Termux 自动化脚本链路**。
+
+> **快速导航**：[一分钟选型速查](#一分钟看懂我该选哪套方案) · [立即下载与校验](#立即下载与校验清单) · [Android 使用手册](#android-独立双模式-apk-使用指南) · [iOS 使用手册](#ios-零编译全生态套件使用指南) · [高频排错 FAQ](#高频问题快速排错) · [Python 与 Termux](#python-与-termux-脚本链路) · [更新日志](#版本更新日志) · [源码构建](#从源码构建与测试) · [风险与合规声明](#风险提示免责声明用户协议与开源声明)
 
 ---
 
-## 立即下载
+## 一分钟看懂：我该选哪套方案？
 
-### Android 正式版（Latest）
+先了解领克「单账号单设备互斥登录」规则，再按主力机 / 备用机对号入座：
 
-前往 [**Releases**](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/latest) 页面下载最新版安装包：
+| 运行平台与方案 | 适用人群 | 是否踢官方 App | 前置依赖 | 定时与后台方式 | 核心亮点 |
+| --- | --- | --- | --- | --- | --- |
+| **Android · Shizuku 控屏**（主力控车机推荐） | 日常用安卓主力机控车 / 蓝牙钥匙 | **绝不互踢** | [Shizuku](https://shizuku.rikka.app/)（免 Root）+ 微信（或仅签到） | 精确闹钟 + 常驻通知栏保活 + 安全解锁 | 复用本机官方 App、离线 OCR / 4 点标定、应用内在线 OTA |
+| **Android · 直连协议**（备用机推荐） | 安卓备用机 / 无需常驻官方 App | **会单设备互踢** | **无**（免 Shizuku / 免微信 / 免亮屏） | 精确闹钟后台秒级静默执行 | 免微信转发直拿分享分、一键提密钥 + 内置滑块登录、被顶告警防惊扰 |
+| **iOS · Scriptable 脚本**（iOS 免费主推） | 所有 iPhone 车主（无代理也能用） | **会单设备互踢** | 免费 Scriptable + 系统「快捷指令」 | 「快捷指令」锁屏静默自动执行 | 完全免费、永不掉签、不占 VPN、桌面小组件、8 路国内镜像自更 |
+| **iOS · 小火箭 / Loon / Surge / Stash / 圈X** | 已安装主流代理客户端的 iPhone | **会单设备互踢** | 对应代理客户端 | Loon/Surge/Stash/圈X 原生 Cron；小火箭配快捷指令 | 内置 `http://lynkco.auto/` 图形控制台 + 可选 MITM 捕获 + 无损迁移 |
 
-- **最新版本**：[`v1.0.4`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v1.0.4)
-- **安装包**：[`lynkco-shizuku-auto-v1.0.4-arm64.apk`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v1.0.4/lynkco-shizuku-auto-v1.0.4-arm64.apk)（Android 10+ / `arm64-v8a`）
-- **应用包名**：`io.github.lkyauto.lynkco`（安装后桌面显示名称：`领克自动签到`）
+### 隐私与零服务器安全架构
+
+1. **零第三方中转**：仅直连领克官方网关与您主动填写的通知推送渠道，无任何作者中转或遥测服务器。
+2. **硬件级本地加密**：Android 全部敏感凭据（签名密钥、Token、锁屏 PIN、推送密钥）经 `Android Keystore (AES-256-GCM)` 加密；iOS 经系统 `Keychain` 加密，防明文泄露。
+3. **防回退与熔断护栏**：`RefreshToken` 自动滚动轮换防旧值覆盖；Shizuku 自动 PIN 解锁内置**单次尝试硬限与跨日熔断**防锁机；直连协议检测到被官方 App 顶下线立即安全中止并告警，绝不擅自亮屏切回控屏。
+4. **全链路脱敏**：日志、系统通知、第三方推送与导出的诊断报告均自动剔除密钥、Token、PIN 与 Webhook。
+
+---
+
+## 立即下载与校验清单
+
+### Android 正式版（`v1.1.0` · Latest）
+
+- **国内免代理直连（腾讯 CNB Release，推荐）**：[`lynkco-shizuku-auto-v1.1.0-arm64.apk`](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v1.1.0/lynkco-shizuku-auto-v1.1.0-arm64.apk)
+- **全球官方源（GitHub Releases）**：[`lynkco-shizuku-auto-v1.1.0-arm64.apk`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v1.1.0/lynkco-shizuku-auto-v1.1.0-arm64.apk)（查看 [Release 说明页](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v1.1.0)）
+- **在线 OTA 更新清单**：[`android/update-manifest.json`](android/update-manifest.json)
+
+| 校验项 | 当前正式版数值 |
+| --- | --- |
+| 应用名称与包名 | 桌面显示：`领克自动签到` ｜ 包名：`io.github.lkyauto.lynkco` |
+| 版本与系统要求 | `v1.1.0`（`versionCode = 6`，双模式 + 合规门禁 + 多镜像 OTA）｜ Android 10（API 29）+ / `arm64-v8a` |
+| 文件体积 | `17,590,669` 字节（`16.78 MB`，R8 精简压缩） |
+| 永久签名证书主体 | `CN=LynkCo Auto, OU=Android, O=lkyauto, L=Hangzhou, ST=Zhejiang, C=CN` |
+| APK 文件 SHA-256 | `1536a7238bd4452b387ad7d52af6d2ac84528f6f80e6d682899562e49c48e337` |
+| 签名证书 SHA-256 | `9770133efb966225605ee1e4f6f17b8c6a1ca9cfac6b2a2f0bf444d71cc17da1` |
+
+> [!IMPORTANT]
+> **从旧版 `v1.0.0–v1.0.4`（Debug 签名，约 `77 MB`）升级必看**
+> `v1.1.0` 起正式启用永久 Release 证书签名并开启 R8 精简压缩（体积缩减至 `16.78 MB`）。由于 Android 禁止不同签名直接覆盖安装，首次从旧版切换至 `v1.1.0` 请先卸载旧版（如需保留定时/通知设置可先截屏记录）；本次切换完成后，此后所有 Release 版本均可直接在应用内「检查在线更新」一键无损 OTA 覆盖升级。
+>
+> 若设备启用了**隐私空间（Private Space）、工作资料或应用双开/多用户**，仅在主空间卸载后仍可能提示「软件包与现有软件包冲突」——请在系统应用详情中选择「为所有用户卸载」或执行 `adb uninstall io.github.lkyauto.lynkco` 彻底清理残留后再安装（ADB 安装建议加 `--user 0` 避免写入隐私空间）。
 
 ### iOS 公开测试版（Beta / Pre-release）
 
 > [!NOTE]
-> iOS 版本目前处于 **Beta 公测阶段（Pre-release）**，已在实机验证全流程；如遇兼容或使用问题，欢迎通过 GitHub Issue 反馈。
+> iOS 版本目前处于 **Beta 公测阶段**，已在实机验证全流程；详细图文步骤、各客户端说明与 Windows 调试助手请查看 **[`ios/README.md`](ios/README.md)**。
 
-- **当前 Beta 版本**：[`ios-v1.0.0-beta.1`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/ios-v1.0.0-beta.1)（Pre-release）
-- **Scriptable 独立脚本（免费主推 · 不占 VPN）**：[`lynkco-scriptable.js`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/ios-v1.0.0-beta.1/lynkco-scriptable.js)（[GitHub Raw 直链](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/dist/lynkco-scriptable.js)）
-- **完整套件打包（含全部脚本、代理模块与说明）**：[`lynkco-ios-v1.0.0-beta.1.zip`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/ios-v1.0.0-beta.1/lynkco-ios-v1.0.0-beta.1.zip)
-- **代理客户端一键订阅模块（Raw 直链）**：
+- **Scriptable 独立脚本（免费主推 · 不占 VPN · `master` 最新 8 路国内自更版）**：
+  - **腾讯 CNB 国内直连（推荐）**：[`lynkco-scriptable.js`](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/git/raw/master/ios/dist/lynkco-scriptable.js)
+  - **GitCode 国内直连**：[`lynkco-scriptable.js`](https://api.gitcode.com/api/v5/repos/zzziao/lynkco-shizuku-auto/raw/ios/dist/lynkco-scriptable.js?ref=master)
+  - **GitHub Raw 官方源**：[`lynkco-scriptable.js`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/dist/lynkco-scriptable.js)
+  - **`master` 脚本校验**（见 [`ios/dist/update-manifest.json`](ios/dist/update-manifest.json)）：`198,600` 字节（LF）｜ SHA-256：`248d4159f2eff2d28720be8dd4039dcda8edafda534d5b443a58142714c08cfe`
+- **Release 离线完整套件包（[`ios-v1.0.0-beta.1`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/ios-v1.0.0-beta.1)）**：[`lynkco-ios-v1.0.0-beta.1.zip`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/ios-v1.0.0-beta.1/lynkco-ios-v1.0.0-beta.1.zip)（SHA-256：`9c85653319da52b94ea83015c49559de43f0a3f37aadd05b4eec0d00a450ae77`）
+- **代理客户端一键订阅模块（GitHub Raw 直链）**：
   - **Shadowrocket（小火箭）**：[`lynkco-auto-shadowrocket.sgmodule`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto-shadowrocket.sgmodule)
   - **Loon**：[`lynkco-auto.plugin`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto.plugin)
   - **Surge**：[`lynkco-auto.sgmodule`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto.sgmodule)
   - **Stash**：[`lynkco-auto.stoverride`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto.stoverride)
   - **Quantumult X**：[`lynkco-auto.qx.conf`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto.qx.conf)
   - **BoxJS 订阅**：[`lynkco.boxjs.json`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco.boxjs.json)
-- **详细图文使用指南**：[`ios/README.md`](ios/README.md)
 
 ---
 
-## 核心特性
+## Android 独立双模式 APK 使用指南
 
-### 1. Android 独立 App（`android/`，推荐）
-- **免 Root Shizuku 驱动与冷启动护航**：基于 [Shizuku](https://shizuku.rikka.app/) UserService 执行受控 Shell / 点击 / 亮息屏操作；后台定时冷启动时自动等待 Shizuku Binder 就绪，避免进程刚拉起误报离线；受限国产 ROM 上支持按需临时启用辅助服务（AccessibilityService）兜底，任务结束后自动关闭。
-- **领克 App 控件树定位与 v4.3.3 新版适配**：优先使用控件树规则（`resource_id` / `description` / `text` / `xpath`）定位并内置弹窗免疫白名单，支持应用内热覆写规则；已适配 **领克 App v4.3.3 白色新版界面**（底部分享图标与文字分享面板），自动过滤 `com.android.systemui` 状态栏标题干扰，并在 WebView 签到页控件树折叠时自动回退至**离线 OCR + NFKC 文本匹配**。
-- **微信分享双引擎与 6 步可视化标定**：内置 `智能 OCR 优先` / `仅 OCR` / `仅标定坐标` / `仅签到不分享` 4 种模式，默认分享至「文件传输助手」（可自定义目标会话）；结合离线 ML Kit 中文 OCR、置顶会话零标定锚点与 **6 步引导式标定器（带逐页 OCR 预览）**，无需云端识图即可适配多机型与异形屏。
-- **精准定时、可选前台保活与内联控制**：
-  - 基于 `AlarmManager` 精确闹钟按日执行（默认 `06:30`，可自定义），支持瞬时故障延时重试（默认 30 分钟后重试 1 次）与当日防重锁；
-  - 支持 **可选常驻前台保活服务（Keep-Alive FGS）**，主页实时展示保活与下次触发状态，提升严格后台管控 ROM 的定时稳定性；
-  - 监听开机（`BOOT_COMPLETED`）、时间/时区变更及 **覆盖升级安装（`MY_PACKAGE_REPLACED`）** 事件，自动重排每日定时；
-  - 设置页提供内联 **「立即应用定时」** 与 **「清除今日完成锁」** 快捷按钮，调试与重跑无需反复切换。
-- **多品牌安全解锁与熔断护栏**：支持 `中止（ABORT）` / `滑动（SWIPE）` / `PIN 码` 三种解锁模式，可配置上滑或回车呼出输密页及输完是否自动确认；内置**单次尝试硬限与跨日熔断机制**，防止密码错误连续重试导致锁机；由自动解锁触发的任务完成后自动息屏锁屏。
-- **本地加密、运行历史与多渠道通知**：敏感配置（PIN、推送密钥、Webhook）由 Android Keystore 加密存储；任务完成后自动返回「我的」页下拉刷新并过滤 `ViewPager` 离屏缓存，确保通知中的 Co 积分与能量体为最新入账数值；支持运行记录回看与一键导出脱敏诊断 ZIP 包；支持本地系统通知及 **Bark（GET/POST）/ 飞书 / 钉钉 / 企业微信** 推送与连通性测试。
+### 1. 开箱 6 步自适应引导与双模式随时切换
 
-### 2. iOS 零编译自动签到套件（`ios/`，Beta · 免 Mac / 免开发者账号 / 永不掉签）
-- **零外部依赖纯 JS 协议引擎**：原生实现 MD5 / SHA-256 / HMAC-SHA256 与阿里云 API 网关签名（经跨语言自动化测试与 Python `src/lynkco/common.py` 逐字节一致），无需 Xcode、无需 99 美元开发者账号，彻底规避免费 Apple ID 7 天掉签。
-- **零成本免费主推 — Scriptable 图形界面 + 桌面小组件 + 快捷指令**：使用 App Store 免费应用 Scriptable（不占 VPN 槽位），内置原生 `UITable` 仪表盘、iOS 系统 `Keychain` 密钥加密存储、**官方安装包切片一键提取签名密钥（仅约 130 KB，免抓包）**、**内置 `WebView` 极验滑块 + 短信免抓包登录**、暗色主题桌面小组件，以及苹果自带「快捷指令」锁屏每日自动运行。
-- **全代理生态一键订阅 + 内置本地 Web 控制台（`http://lynkco.auto/`）**：完整提供 **Shadowrocket（小火箭专用模块 + 快捷指令触发）**、**Loon 插件（`.plugin`）**、**Surge 模块（`.sgmodule`）**、**Stash 覆写（`.stoverride`）**、**Quantumult X 配置** 及 **BoxJS 订阅**；不装 BoxJS 也可直接访问内置 `http://lynkco.auto/` 图形化配置、手动试跑、清除今日完成锁或导出迁移 JSON 一键无损迁移至 Scriptable，并支持开启一次 MITM 无感捕获 30 天 `refreshToken`。
-- **完整文档与 Windows 真机调试工具**：详见 [`ios/README.md`](ios/README.md)（含局域网一键下发脚本服务 `ios/tools/serve_local.mjs` 与基于 `pymobiledevice3` 的真机调试助手 `ios/tools/iphone_debug.ps1`）。
+首次启动「领克自动签到」将自动进入 **6 步自适应开箱引导**，选定方案后后续步骤与日常底部导航栏均按模式自动裁剪，避免无关项干扰：
 
-### 3. Python / Termux 自动化链路（`src/` & `scripts/`）
-- **UI 控件树自动化（`src/ui_auto/`）**：基于 ADB + `uiautomator2` + `lxml` 实现 PC 端或手机本地 Termux 脱机运行，支持 `--dry-run` 红框预演、`--check-device` 只读巡检、`--skip-if-done` 当日防重与 mDNS 无线调试端口自动发现。
-- **协议 API 自动化（`src/lynkco/`）**：支持本地交互登录、Token 自动续期（`workspace/state.json` 原子持久化防回退）、每日签到、文章分享与多渠道通知推送，支持 `--dry-run` 零外网预演与 `--status-only` 只读查验。
-- **定时部署脚本（`scripts/`）**：提供 Windows 计划任务注册/卸载脚本与 Termux 一键打包部署脚本（均支持 `-Preview` 预演）。
+1. **步骤 1 · 合规与免责前置确认（不可跳过）**：完整阅读「风险提示、免责声明、用户协议、开源声明」并勾选同意后才可继续；旧版本覆盖升级也会弹出版本升级合规确认（原有配置、定时与 4 点标定完整保留，拒绝将暂停后台定时并退出）。后续随时可在「设置 → 维护、合规与帮助」再次查阅。
+2. **步骤 2 · 双卡片运行方案选择**：主力控车机选 **Shizuku 控屏模式**（保留完整 4 个底部 Tab：`主页 / 记录 / 标定 / 设置`）；备用机或不需常驻官方 App 选 **直连协议模式**（自动精简为 3 个 Tab：`主页 / 记录 / 设置`，自动隐藏 Shizuku、PIN 与标定项）。
+3. **步骤 3~4 · 环境与凭据就绪**：Shizuku 路线完成 Shizuku 服务连接授权与保活权限；直连协议路线授予通知/闹钟/电池白名单并完成「一键提密钥 + 滑块短信登录（或剪贴板导入）」。
+4. **步骤 5~6 · 定时策略与首次试跑验收**：配置每日定时（默认 `06:30`）、解锁/分享策略与可选推送渠道，点击首次试跑核对日志与 Co 积分/能量体更新正常即可进入主页。
+
+> [!TIP]
+> **双模式随时无损切换**：进入主页后，随时可在主页顶部方案卡片或「设置 → 运行方案切换」一键切换模式。两套模式的配置项、Keystore 加密凭据、解锁 PIN 与微信 4 点标定**完全独立存储、互不清空**。
+
+### 2. 方案 A：Shizuku 控屏模式（主力控车机推荐 · 绝不互踢）
+
+1. **安装并无线调试激活 Shizuku（免 Root）**：
+   - 从 [shizuku.rikka.app](https://shizuku.rikka.app/) 或可信应用商店安装 Shizuku；
+   - 开启手机「开发者选项」→ 打开「USB 调试」与「无线调试」（小米/红米需额外开启「USB 调试（安全设置）」；OPPO/vivo/一加需开启「禁止权限监控」）；
+   - 在 Shizuku 中点击「通过无线调试启动 → 配对」输入 6 位配对码后点「启动」，回到「领克自动签到」授权并选「始终允许」。提示：Android 系统重启后 Shizuku 服务会停止，重启后在 Wi-Fi 下点一次「通过无线调试启动」即可恢复；后台冷启动定时任务已内置自动等待 Shizuku Binder 就绪，受限国产 ROM 支持按需临时启用辅助服务兜底并在任务后自动关闭。
+2. **领克 App v4.3.3 新版适配与微信 4 点标定**：
+   - 优先使用控件树规则（`resource_id` / `description` / `text` / `xpath`）定位并内置弹窗免疫白名单，支持「设置 → 规则 JSON 热更新」免重编快速适配改版；已适配 **领克 App v4.3.3 白色新版界面**，自动过滤 `com.android.systemui` 干扰，任务结束后自动返回「我的」页下拉刷新并过滤 `ViewPager` 离屏缓存，精准上报最新入账 Co 积分与能量体；WebView 签到页控件树折叠时自动回退离线 OCR + NFKC 匹配。
+   - 「设置 → 微信双引擎分享策略」提供 4 种模式：**`智能 OCR 优先`（推荐）** / `仅 OCR` / `仅标定坐标` / `仅签到不分享`，默认转发给 `文件传输助手`（可自定义目标会话名）。
+   - 多数机型可离线 OCR 零标定运行；若目标会话为纯符号/表情昵称或异形屏偏移，进入底部「标定」页，仅需标定微信内第 ②~⑤ 步共 4 个点（② 选择聊天目标会话 → ③「发送给」弹窗绿色发送 → ④「已发送」弹窗留在微信 → ⑤ 聊天窗口最底部领克卡片；第 ① 步点微信好友与第 ⑥ 步文章页停留 4 秒计分均自动完成），支持「通知栏引导截图」或「从相册导入」+ 实时 OCR 预览校验。
+   - **符号/短昵称防误发技巧**：请把目标聊天在微信中置顶到第 1 位，并在「标定」或「设置」开启 **「目标聊天已置顶 / 在第 1 位（允许回退点击第 1 位）」**，当中文 OCR 漏识纯符号时自动安全回退点击第 1 位，防止误发给其他好友。
+
+### 3. 方案 B：Android 直连协议模式（备用机推荐 · 免 Shizuku / 免微信 / 免亮屏）
+
+全程在后台直连领克阿里云 API 网关完成「自动续期 → 签到 → 拉取最新广场文章上报分享 → 延迟复查真实 Co 积分与能量体」，通常仅需 **3~8 秒**，无需 Shizuku、无需无障碍、无需微信转发、无需锁屏密码：
+
+1. **切换模式**：在主页顶部卡片或「设置 → 运行方案切换」切换至 **直连协议模式**（确认单设备互踢提示）。
+2. **一键提取应用签名密钥（免抓包）**：在「设置 → 协议签名密钥与账号凭据」点击 **「一键提密钥」**——优先零流量读取本机领克官方 App 中的 `libkeyvault.so`；若未安装或受系统限制，自动回退仅从官方 CDN 拉取约 `130 KB` HTTP Range 切片在本地离线解析并加密写入 Keystore。
+3. **完成账号登录（二选一）**：
+   - **应用内滑块 + 短信登录（免抓包推荐）**：点「滑块短信登录」→ 输入手机号 → 在内置 WebView 完成极验 v4 滑块 → 输入 6 位短信验证码自动获取 30 天 `RefreshToken`。
+   - **从剪贴板一键导入**：若已在 iOS（Scriptable / 小火箭）或 PC 端配好凭据，复制迁移 JSON 后点「剪贴板导入」（或粘贴至输入框解析加密保存），复用原设备标识与 Token。
+4. **验收与防惊扰保护**：返回主页先点 **「只读查状态」**（不签到、不写防重锁）确认积分显示正常，再点 **「立即执行」** 完成闭环；可在「设置 → 协议任务参数」开关每日文章分享与调整积分复查延迟秒数（默认 `5` 秒）。
+   - **被顶下线防惊扰保护**：若他机或本机重新登录领克官方 App 导致 `RefreshToken` 失效，后台任务会立即安全中止并推送高优先级告警（主页展示「重新登录 / 切回 Shizuku」快捷按钮），**绝不会擅自亮屏切回 Shizuku 惊扰用户**。
+   - **一键清空**：可在设置页点击「清除全部协议密钥与凭据」彻底擦除协议数据（不影响 Shizuku、PIN 与标定数据）。
+
+### 4. 安全锁屏解锁与单次熔断护栏（Shizuku 模式）
+
+| 解锁模式 | 适用场景与行为说明 | 安全护栏机制 |
+| --- | --- | --- |
+| **中止（`ABORT`，默认最安全）** | 定时触发时若检测到手机处于锁屏状态，立即安全跳过并推送提醒，绝不尝试输入密码。 | 适合不设锁屏密码或仅亮屏时手动触发的用户。 |
+| **滑动（`SWIPE`）** | 点亮屏幕后执行上滑手势解锁（适用于仅设滑动锁屏、无数字密码的备用机）。 | 若由自动解锁唤醒，任务完成后自动息屏锁屏。 |
+| **PIN 码（`PIN`）** | 数字锁屏密码经 Keystore 加密保存；可配置「上滑呼出密码框（取消则用确认键）」与「输完 PIN 后按回车确认」。 | **单次尝试硬限 + 跨日熔断**：一旦输错未能解锁立即熔断，绝不连续试错锁机！修改后先点「保存并 5 秒实测解锁」，确认无误再点「解除熔断」。 |
+
+### 5. 精准定时、主流手机品牌后台保活速查表与多渠道推送
+
+- **精准定时与常驻保活**：默认每日 `06:30`（修改后点 **「应用定时时间」** 即时生效；同日调试重跑点 **「清今日锁」**）；网络波动等瞬时异常 `30` 分钟后自动重试 1 次（鉴权失效/锁屏熔断不重试）；国产 ROM 强烈建议开启 **「常驻通知栏保活（Keep-Alive FGS）」**，并自动监听开机（`BOOT_COMPLETED`）、时间/时区变更与覆盖升级（`MY_PACKAGE_REPLACED`）重排闹钟。
+- **多渠道推送与诊断排错**：支持本地系统通知 + **Bark（GET/POST 与分组）/ 飞书 / 钉钉 / 企业微信** 连通性测试；底部「记录」页支持运行历史回看与一键导出全链路脱敏诊断 ZIP 包。
+
+| 手机品牌 / 系统 | 建议在系统设置中开启的保活项（给「领克自动签到」，Shizuku 模式也需给「Shizuku」） |
+| --- | --- |
+| **小米 / Redmi（澎湃）** | 应用信息 → 省电策略选「无限制」；开启「自启动」；在最近任务卡片下拉加锁。 |
+| **华为 / 荣耀** | 应用启动管理 → 关闭「自动管理」→ 手动全部打开「允许自启动 / 允许关联启动 / 允许后台活动」。 |
+| **OPPO / 一加 / 真我** | 耗电管理 → 开启「允许完全后台行为」与「允许应用自启动」；电池中关闭应用速冻。 |
+| **vivo / iQOO** | 电池 → 后台耗电管理选「允许后台高耗电」；i 管家 → 权限管理开启「自启动」。 |
+| **三星 / Pixel / 类原生** | 应用信息 → 电池选「不受限制」；确认「闹钟和提醒（精确闹钟）」权限为允许。 |
+
+### 6. 应用内多镜像在线 OTA 自动更新（国内免代理秒更）
+
+`v1.1.0` 正式签名版内置完整全量 APK 在线 OTA 模块：完成开箱引导后每 24 小时冷启动静默检查 1 次（发现新版在主页顶部弹出「发现新版本 → 立即更新 / 忽略此版」卡片），亦可随时在 **「设置 → 维护、合规与帮助 → 检查在线更新」** 手动触发：
+
+1. **6 路清单自动降级**：腾讯 CNB 国内直连 → jsDelivr 4 节点（智能 / Fastly / Cloudflare / Gcore）→ GitHub Raw。
+2. **多镜像流式下载**：优先走腾讯 CNB Release，失败自动回退 GitHub Release；实时进度条、支持秒取消，强制 HTTPS 并拦截 HTML 错误页。
+3. **三重安全强校验**：逐项校验文件字节数 + APK SHA-256 + 签名证书 SHA-256 与当前已安装签名一致。
+4. **系统安装器无缝升级**：首次授予「安装未知应用」权限后即可一键覆盖升级并完整保留全部配置与凭据。
 
 ---
 
-## 快速上手
+## iOS 零编译全生态套件使用指南
 
-### 方式一：Android 独立 APK（推荐）
+全部 iOS 方案基于零外部依赖纯 JS 协议引擎（与 Python `src/lynkco/common.py` 跨语言单测逐字节一致），免 Mac、免 99 美元开发者账号、永不掉签；正常每日运行期间服务端自动滚动续期 30 天 `RefreshToken`。完整图文教程请见 **[`ios/README.md`](ios/README.md)**。
 
-1. **前置要求**：Android 10（API 29）及以上 `arm64-v8a` 设备，已安装并激活 **Shizuku**（可通过无线调试启动，无需 Root）。
-2. **安装与首次引导**：安装 Release 中的 APK（已装旧版可直接覆盖升级，保留配置与标定并自动重排定时），打开「领克自动签到」按应用内引导完成：
-   - 授予 Shizuku 权限、通知权限与精确闹钟权限；
-   - 按手机厂商指引关闭电池优化 / 允许后台自启；在后台管控严格的机型上，可在「设置」中开启 **常驻前台保活服务**；
-   - 在「设置」中配置每日定时时间（可点「立即应用定时」即时生效）、解锁模式（如使用 PIN，请务必核对无误）、微信分享模式/目标会话及可选通知渠道；
-   - 默认支持离线 OCR 零标定运行；若特定机型需要坐标兜底，可在「标定」页按 6 步图文引导完成点选并实时预览 OCR 识别结果。
-3. **试跑验证**：在主页点击立即执行进行首次完整测试；若同日需再次测试，可在设置页点击「清除今日完成锁」后重新触发。
+### 方案 A：Scriptable 免费主推（零代理 · 不占 VPN · 免抓包）
 
-### 方式二：iOS 零编译自动签到（Beta · Scriptable / 小火箭 / Loon / Surge / Stash / 圈X）
+1. **导入脚本**：在 App Store 免费下载 **Scriptable** → 从上方腾讯 CNB / GitCode / GitHub 直链下载或复制 [`lynkco-scriptable.js`](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/git/raw/master/ios/dist/lynkco-scriptable.js)，新建脚本并命名为 **`领克自动签到`**。
+2. **4 步零抓包初始化**：运行脚本进入原生 `UITable` 仪表盘 → 点 **「⚡ 一键获取签名密钥（官方包切片 · 免抓包）」**（仅下载约 `130 KB` 切片本地纯 JS 解析并写入 iOS `Keychain`）→ 点 **「📱 短信 + 极验滑块登录（免抓包）」**（或从剪贴板导入迁移 JSON）→ 先点 **「🔍 只读查验线上状态」** 再点 **「▶️ 立即执行每日任务」** 验证；可选添加暗色桌面小组件展示积分与连签天数。
+3. **配置苹果「快捷指令」每日锁屏静默运行（务必检查 3 个关键设置）**：
+   - 打开系统「快捷指令 → 自动化 → `+` → 特定时间 → 每天」→ 选择 **「立即运行」** 并确保关闭 **「运行前确认」**；
+   - 新建空白自动化 → 添加 **`Scriptable → Run Script`** → 选中 `领克自动签到`；
+   - 点脚本名右侧蓝色圆箭头展开选项：将 **`Input Type` 从 `None` 改为 `Text`** 并填入 `auto`（另支持 `force` 强制重跑、`status` 只读查状态、`update` 静默检查更新），且**务必关闭「运行时显示」与「运行时打开（Run In App）」**，否则锁屏状态会被系统拦截等待解锁。
+4. **8 路跨 6 云在线一键更新**：在仪表盘点击 **「🔄 在线检查并更新脚本」**（或在快捷指令传 `update`），按 **腾讯 CNB → GitCode API Raw → jsDelivr 4 节点 → 腾讯云 EdgeOne → GitHub Raw** 自动故障切换，经 SHA-256 校验 + 语法编译校验 + 写前 `.bak` 备份覆写，100% 保留 Keychain 密钥。
 
-完整图文教程、各客户端导入直链与常见问题请直接查看 **[`ios/README.md`](ios/README.md)**：
+### 方案 B：Shadowrocket（小火箭）+ 内置控制台 + 快捷指令
 
-1. **方案 A：Scriptable 免费主推（零代理、不占 VPN、免抓包）**
-   - 在 App Store 免费安装 **Scriptable**；
-   - 下载或复制 [`ios-v1.0.0-beta.1`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/ios-v1.0.0-beta.1) 中的 [`lynkco-scriptable.js`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/dist/lynkco-scriptable.js)，在 Scriptable 新建脚本并命名为 **`领克自动签到`**；
-   - 运行脚本进入图形界面 → 点 **「⚡ 一键获取签名密钥（官方包切片 · 免抓包）」** → 点 **「📱 短信 + 极验滑块登录（免抓包）」**（或从剪贴板导入已有配置）→ 点击「立即执行每日任务」验证；
-   - 在 iPhone 自带 **「快捷指令 → 自动化 → 特定时间」** 中选择「立即运行」并添加 **Scriptable → Run Script**（脚本选 `领克自动签到`、Parameter 填 `auto`、关闭 Run In App），即可每日锁屏后台静默执行；可选添加桌面小组件查看状态。
-2. **方案 B：Shadowrocket（小火箭）用户**
-   - 在小火箭「模块」中导入 [`lynkco-auto-shadowrocket.sgmodule`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto-shadowrocket.sgmodule) → Safari 打开 `http://lynkco.auto/` 配置与试跑（或开一次 HTTPS 解密重登领克 App 自动捕获 30 天 `refreshToken`）→ 用「快捷指令」每日访问 `http://lynkco.auto/run`。
-3. **方案 C：Loon / Surge / Stash / Quantumult X 用户**
-   - 导入上方「立即下载 → iOS 公开测试版」中对应客户端的远程模块链接（自带原生 `cron` 每日后台触发、`http://lynkco.auto/` 内置面板与可选 BoxJS 订阅）。
+1. 在小火箭「配置 → 模块 → `+`」导入 [`lynkco-auto-shadowrocket.sgmodule`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto-shadowrocket.sgmodule) 并启用。
+2. （可选）开启一次 HTTPS 解密并信任 CA 证书，重登领克 App 收到「凭据捕获成功」通知后立即关闭 HTTPS 解密。
+3. 保持小火箭开启，用 Safari 访问纯 HTTP 地址 **`http://lynkco.auto/`**（不要写 `https://`）配置密钥与通知并试跑；在「快捷指令 → 自动化」每日执行「获取 URL 内容」访问 `http://lynkco.auto/run`。如需释放小火箭改用免费 Scriptable，可在控制台底部点 **「生成迁移 JSON → 一键复制」** 后在 Scriptable 一键导入。
 
-### 方式三：Python / Termux 脚本运行
+### 方案 C：Loon / Surge / Stash / Quantumult X（原生 Cron 全自动）
 
-1. 准备 Python 虚拟环境并安装依赖：
-   ```bash
-   python -m venv .venv
-   # Windows PowerShell: .\.venv\Scripts\Activate.ps1
-   # Linux / macOS:      source .venv/bin/activate
-   pip install -r requirements.txt
-   ```
-2. 复制配置模板为本地 `.env`（已被 `.gitignore` 忽略，**严禁提交到仓库**）并按注释填写所需字段：
-   ```bash
-   cp .env.example .env
-   ```
-3. 常用命令示例：
-   ```bash
-   # UI 自动化：只读检查设备连通性 / 零点击红框预演 / 执行每日任务
-   python -m src.ui_auto.runner --check-device
-   python -m src.ui_auto.runner --dry-run
-   python -m src.ui_auto.runner --skip-if-done
+以下客户端均自带原生每日后台 `cron`（默认 `07:30`）、内置 `http://lynkco.auto/` 图形控制台与可选 BoxJS 订阅（`lynkco.boxjs.json`）：
 
-   # 协议 API：零外网预演 / 只读查状态 / 执行每日任务
-   python -m src.lynkco.daily_tasks --dry-run
-   python -m src.lynkco.daily_tasks --status-only
-   python -m src.lynkco.daily_tasks
-   ```
+| 客户端 | 订阅模块文件 | 导入路径与特色说明 |
+| --- | --- | --- |
+| **Loon** | [`lynkco-auto.plugin`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto.plugin) | 配置 → 插件 → 添加插件；支持 `[Argument]` 直接在详情页可视化修改 Cron、分享开关与 Bark 参数。 |
+| **Surge** | [`lynkco-auto.sgmodule`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto.sgmodule) | 模块 → 安装新模块；自带 `wake-system=1` 每日定时，Safari 访问 `http://lynkco.auto/` 配置即可。 |
+| **Stash** | [`lynkco-auto.stoverride`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto.stoverride) | 覆写 → 安装覆写；内置 `script-providers` 自动更新脚本与每日 `cron`。 |
+| **Quantumult X** | [`lynkco-auto.qx.conf`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto.qx.conf) | 参考注释将 `[task_local]`、`[rewrite_local]`、`[mitm]` 片段复制到圈 X 配置文件即可。 |
+
+---
+
+## 高频问题快速排错
+
+- **Q1（Android 安装提示「应用未安装 / 软件包冲突」或 OTA 提示「签名轨迁移」）**
+  从旧版 `v1.0.0–v1.0.4`（Debug 签名）首次切至 `v1.1.0`（永久 Release 签名）必须先卸载旧版；若设备启用了**隐私空间 / 工作资料 / 多用户**，请在系统应用详情选「为所有用户卸载」或执行 `adb uninstall io.github.lkyauto.lynkco` 彻底清理后再安装（ADB 安装建议加 `--user 0`）。完成迁移后，后续所有正式版均可直接应用内一键 OTA 覆盖升级。
+- **Q2（Android 每天早上定时没自动触发或被杀后台）**
+  请核对三项：① 已授予「精确闹钟」与「通知」权限；② 在「设置 → 定时调度」开启「常驻通知栏保活」；③ 按上方品牌保活表将本应用（及 Shizuku）设为电池无限制 / 允许后台自启动，修改完时间后点一下「应用定时时间」。
+- **Q3（Android Shizuku 模式手机重启后离线，或微信分享找不到符号昵称）**
+  ① Android 系统机制决定了重启后需重新在 Shizuku 内点一次「通过无线调试启动」；② 若目标微信会话为纯符号/表情昵称，请将该聊天置顶到第 1 位，并在「标定」页打开「目标聊天已置顶 / 在第 1 位（允许回退点击第 1 位）」或补录 4 点标定。
+- **Q4（Android 直连协议模式收到「鉴权失效 / 被顶下线」告警）**
+  说明同账号在其他手机或本机重新登录了领克官方 App。若日常需用官方 App 蓝牙钥匙，直接在主页点「切回 Shizuku」；若继续使用协议模式，点「重新登录」完成一次滑块短信验证即可恢复。
+- **Q5（iOS Scriptable 快捷指令到点弹窗或报错「需要解锁 iPhone」）**
+  请检查「Run Script」动作的 3 项配置：① `Input Type` 必须改为 `Text` 并填入 `auto`；② 务必关闭「运行时显示」与「运行时打开（Run In App）」；③ 自动化触发页选择「立即运行」并关闭「运行前确认」。
+- **Q6（iOS Scriptable 点「在线检查并更新脚本」提示 TLS 或连接失败）**
+  最新版已升级为 8 路跨 6 云镜像（优先走腾讯 CNB 与 GitCode 国内直连）。如仍用早期旧版脚本导致直连 GitHub 超时，从上方 CNB 或 GitCode 直链全量覆盖更新一次脚本即可恢复国内免代理秒更。
+- **Q7（iOS 代理方案打不开 `http://lynkco.auto/` 或 MITM 抓不到 Token）**
+  ① 确认代理开关已开且模块已启用，Safari 地址栏必须是纯 `http://lynkco.auto/`（不能写 `https://`）；② 若领克 App 证书绑定导致无法 MITM，无需抓包，直接改用免费 Scriptable 内置「一键获取签名密钥 + 短信滑块登录」全闭环跑通。
+- **Q8（签到后提示的 Co 积分和领克 App 差一点，或收不到 Bark 推送）**
+  ① 领克服务端分享积分存在数秒入账延迟，双端均已内置延迟复查（默认 `5` 秒，可在设置调大至 `8~10` 秒）；② 使用 Bark 推送时优先保持默认 `GET` 方式，核对 Bark Key 无多余斜杠或空格并在设置页点「测试」验证连通。
+
+---
+
+## Python 与 Termux 脚本链路
+
+除独立 App 与 iOS 套件外，本仓库同时保留面向 PC / Android Termux 脱机环境的 Python 自动化链路：
+
+- **UI 控件树自动化（`src/ui_auto/`）**：基于 ADB + `uiautomator2` + `lxml`，支持 `--dry-run` 红框预演、`--check-device` 只读巡检、`--skip-if-done` 当日防重与 mDNS 无线调试端口自动发现。
+- **协议 API 自动化（`src/lynkco/`）**：支持本地交互登录、`workspace/state.json` 原子持久化防回退、每日签到、文章分享与多渠道通知，支持 `--dry-run` 零外网预演与 `--status-only` 只读查验。
+- **定时与部署脚本（`scripts/`）**：提供 Windows 计划任务注册/卸载与 Pixel/Termux 一键打包部署脚本（均支持 `-Preview` 预演）。
+
+```bash
+# 1. 创建虚拟环境并安装依赖
+python -m venv .venv
+# Windows PowerShell: .\.venv\Scripts\Activate.ps1
+# Linux / macOS:      source .venv/bin/activate
+pip install -r requirements.txt
+
+# 2. 复制本地环境变量模板（.env 已被 .gitignore 忽略，严禁提交到仓库）
+cp .env.example .env
+
+# 3. 常用命令示例
+python -m src.ui_auto.runner --check-device
+python -m src.ui_auto.runner --dry-run
+python -m src.ui_auto.runner --skip-if-done
+
+python -m src.lynkco.daily_tasks --dry-run
+python -m src.lynkco.daily_tasks --status-only
+python -m src.lynkco.daily_tasks
+```
 
 ---
 
 ## 版本更新日志
 
-- **[`ios-v1.0.0-beta.1`（iOS Beta）](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/ios-v1.0.0-beta.1)**：首个 iOS 零编译公开测试版（Pre-release），提供纯 JS 零外部依赖协议引擎、Scriptable 图形界面 + 桌面小组件 + 快捷指令定时 + 官方包切片一键提取签名密钥（约 130 KB 免抓包）+ 内置极验滑块短信登录，以及 Shadowrocket / Loon / Surge / Stash / Quantumult X 全生态模块与内置 Web 控制台（`http://lynkco.auto/`）。
+- **[`v1.1.0`（Android 正式版 · 双模式 + 合规引导 + 在线 OTA）](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v1.1.0)**：启用永久 Release 证书签名与 R8 精简压缩（体积由 `77 MB` 缩减至 `16.78 MB`）；新增「直连协议模式」与「Shizuku 控屏模式」双方案一键切换（两套配置独立保留）、本机 APK / 官方 CDN 切片提密钥与内置 WebView 极验 v4 滑块短信登录、强制合规开箱引导与升级门禁，以及应用内多镜像在线 OTA 更新（支持 CNB 国内直连降级、字节数 / SHA-256 / 签名证书三重校验）。
+- **[`ios-v1.0.0-beta.1`（iOS Beta 公测版）](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/ios-v1.0.0-beta.1)**：首个 iOS 零编译公开测试版（Pre-release），提供纯 JS 零外部依赖协议引擎、Scriptable 图形界面 + 桌面小组件 + 快捷指令定时 + 官方包切片一键提密钥 + 内置极验滑块短信登录，以及小火箭 / Loon / Surge / Stash / Quantumult X 全生态模块与内置 Web 控制台（`http://lynkco.auto/`）；后续 `master` 已升级至 8 路跨 6 云国内直连在线自更。
 - **[`v1.0.4`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v1.0.4)**：Android 与 Python UI 自动化双端新增任务结算自动切回「我的」页下拉刷新，过滤 `ViewPager` 离屏缓存节点，准确上报延迟入账的 Co 积分与能量体。
 - **[`v1.0.3`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v1.0.3)**：新增冷启动等待 Shizuku Binder 就绪、可选常驻前台保活服务（Keep-Alive FGS）与覆盖升级自动重排定时（`MY_PACKAGE_REPLACED`）。
 - **[`v1.0.2`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v1.0.2)**：适配领克 App v4.3.3 白色新版界面底部分享图标与文字分享弹窗。
@@ -130,10 +244,10 @@
 
 ## 从源码构建与测试
 
-### Android APK 构建与单元测试
+### Android APK 构建与离线单测
 ```bash
 cd android
-# 运行全部本地单元测试（离线）
+# 运行全部本地离线单元测试
 ./gradlew testDebugUnitTest
 
 # 构建 Debug APK（arm64-v8a）
@@ -159,34 +273,61 @@ python -m compileall -q src tests
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
----
-
-## 目录结构
+### 目录结构
 
 ```text
 .
-├── android/            # Android 独立 Shizuku APK（Kotlin + Jetpack Compose + ML Kit OCR）
-├── ios/                # iOS 零编译跨宿主套件（Beta，Scriptable / 小火箭 / Loon / Surge / Stash / 圈X）
-├── docs/               # 设计文档与实现计划
-├── scripts/            # Windows 计划任务与 Termux 脱机部署脚本
+├── .github/workflows/       # Android 多镜像 OTA 发布与 iOS 镜像同步/CDN 刷新工作流
+├── android/                 # Android 独立双模式 APK（Kotlin + Jetpack Compose + ML Kit OCR + OTA）
+│   └── update-manifest.json # Android 在线 OTA 版本与校验清单
+├── ios/                     # iOS 零编译跨宿主套件（Scriptable / 小火箭 / Loon / Surge / Stash / 圈X）
+│   ├── dist/                # 零依赖构建产物与 8 路更新清单（update-manifest.json）
+│   └── modules/             # 各代理客户端一键订阅模块与 BoxJS 订阅
+├── docs/                    # 设计文档与实现计划
+├── scripts/
+│   ├── android/             # OTA 清单生成与 CNB Release 发布脚本
+│   ├── termux/              # Termux 脱机部署与定时调度脚本
+│   └── *.ps1                # Windows 计划任务注册/卸载脚本
 ├── src/
-│   ├── lynkco/         # 协议 API 签到、分享与多渠道通知模块
-│   └── ui_auto/        # ADB + uiautomator2 纯控件树 UI 自动化模块
-├── tests/              # 全离线 Python 单元测试套件
-├── .env.example        # 环境变量配置模板
-├── requirements.txt    # 桌面端 Python 依赖清单
-└── requirements-termux.txt # Termux 精简依赖清单
+│   ├── lynkco/              # Python 协议 API 签到、分享与多渠道通知模块
+│   └── ui_auto/             # ADB + uiautomator2 纯控件树 UI 自动化模块
+├── tests/                   # 全离线 Python 单元测试套件（含 OTA 脚本校验）
+├── .env.example             # 环境变量配置模板
+├── requirements.txt         # 桌面端 Python 依赖清单
+└── requirements-termux.txt  # Termux 精简依赖清单
 ```
 
 ---
 
-## 免责声明（Disclaimer）
+## 风险提示、免责声明、用户协议与开源声明
 
-1. **学习研究用途**：本项目（包含源码、脚本、规则文件、Android 编译产物 APK 及 iOS 脚本/模块）仅限用于个人学习、移动端自动化技术研究与自用设备的日常效率测试，**严禁**用于任何商业用途、代签牟利、批量控号、恶意请求或任何违反所在地法律法规及平台服务条款的行为。
-2. **无官方关联**：本项目为社区个人开源项目，与 **领克（Lynk & Co）**、**吉利汽车**、**腾讯 / 微信**、**Shizuku** 及任何相关方均无从属、合作、授权或官方背书关系。项目文档或代码中提及的品牌与软件名称仅用于说明适配目标，其商标及著作权归各自权利人所有。
-3. **风险自担**：
-   - 使用自动化脚本或第三方客户端操作存在一定不确定性，可能导致账号触发平台风控、限制活动资格、积分/权益异常或接口失效；
-   - 使用自动解锁（PIN / 滑动）及 UI 模拟点击功能时，若配置错误、系统版本升级或界面改版，可能导致误操作（如密码错误触发锁屏冷却、误发消息等）。请在充分了解原理并完成测试后再启用无人值守定时任务。
-   - **因使用或无法使用本项目而产生的任何直接或间接损失、账号异常、数据丢失或法律纠纷，均由使用者本人自行承担，项目作者及贡献者不承担任何责任。**
-4. **隐私与安全**：本项目不会主动收集或向第三方服务器上传您的个人账号、密码、Token、设备序列号或解锁 PIN（您自行配置的通知推送通道除外）。请务必妥善保管本地 `.env`、Keystore、签名证书及推送 Webhook，切勿将其提交至公开代码仓库或分享给他人。
-5. **按现状提供与下架声明**：本项目依据“按现状（AS IS）”原则提供，不附带任何明示或暗示的适用性、稳定性或持续维护保证。若相关权利人认为本项目存在侵犯合法权益的情形，请通过 GitHub Issue 联系，项目维护者将在核实后第一时间配合修改或下架处理。
+> 本节与 Android 端首页/开箱合规确认弹窗保持一致；使用本项目任何端（Android / iOS / Python / Termux）前请务必完整阅读并确认知晓以下四项条款。
+
+### 一、风险提示（重要必读）
+
+> [!WARNING]
+> - **单设备互斥登录风险**：领克官方同一账号仅允许单设备在线。使用「直连协议模式」（含 Android 直连协议模式及全部 iOS 方案）完成登录后，会顶掉本机或其他设备上的领克官方 App 登录态（影响远程控车、蓝牙钥匙、数字钥匙）；反之在官方 App 重新登录也会导致协议模式失效。**主力控车机请优先选择 Android「Shizuku 控屏模式」**。
+> - **平台风控与接口变更风险**：无论是直连协议请求还是 Shizuku / ADB 界面模拟点击，均可能因领克 App 版本升级、接口加密调整或风控策略收紧导致任务失败、积分未入账或活动资格受限。
+> - **控屏与自动解锁风险（Shizuku / ADB 模式）**：自动解锁 PIN 功能内置单次尝试硬限与跨日熔断保护，但若系统升级、密码变更未同步或界面改版，仍可能出现误点击、误发消息或触发锁屏冷却，请务必先完整试跑验收后再开启无人值守定时。
+
+### 二、免责声明（责任边界）
+
+1. 本软件及配套脚本、规则文件、文档与编译产物仅限用于**个人学习、移动端自动化技术研究与自用设备日常效率体验**，不得用于任何商业或盈利目的。
+2. 本项目为社区个人开源项目，与 **领克（Lynk & Co）**、**吉利汽车**、**腾讯 / 微信**、**Shizuku**、**Scriptable** 及任何相关方均无从属、合作、授权或官方背书关系；文中提及的品牌与软件名称仅用于说明适配目标，其商标及著作权归各自权利人所有。
+3. 本软件按 **「现状（AS IS）」** 提供，不附带任何明示或暗示的稳定性、可用性或持续维护保证。因使用或无法使用本项目产生的任何直接或间接损失、账号异常、权益变动、锁屏、数据损失或法律纠纷，均由使用者自行承担，项目作者及贡献者不承担任何责任。
+
+### 三、用户协议（使用规范）
+
+1. **严禁**将本项目用于收费代签牟利、批量控号、恶意高频请求或任何违反所在地法律法规及平台服务条款的行为。
+2. **本地隐私与加密承诺**：本项目不设任何云端服务器，不收集或上传您的手机号、账号 Token、签名密钥、设备序列号、锁屏 PIN 或推送密钥（您主动配置的第三方通知推送渠道除外）；Android 端全部敏感凭据均通过 `Android Keystore (AES-256-GCM)` 加密保存在应用私有目录，iOS 端通过系统 `Keychain` 加密保存，您随时可在设置或菜单中一键彻底清除。
+3. 请妥善保管本地设备安全、`.env`、Keystore、签名证书及导出的诊断包/迁移 JSON，切勿将个人真实凭据提交至公开代码仓库或分享给他人。
+
+### 四、开源声明（开源合规）
+
+1. 本项目为免费开源社区项目，源代码公开托管于 GitHub（[`https://github.com/zimiaonei/lynkco-shizuku-auto`](https://github.com/zimiaonei/lynkco-shizuku-auto)），欢迎审阅源码与提交改进，**严禁倒卖安装包或闭源收费分发**。
+2. 如相关权利人认为本项目存在侵犯合法权益的情形，请通过 [GitHub Issues](https://github.com/zimiaonei/lynkco-shizuku-auto/issues) 联系，维护者核实后将第一时间配合修改或下架处理。
+3. **核心开源组件致谢**：
+   - Kotlin / AndroidX / Jetpack Compose / OkHttp（Apache License 2.0）
+   - Shizuku API（Apache License 2.0）
+   - Google ML Kit Chinese Text Recognition（Google APIs Terms of Service）
+4. **问题反馈建议**：如遇新机型适配、领克 App 改版或使用疑问，建议先在 Android「记录」页或 iOS Scriptable 菜单生成脱敏诊断报告，确认不含敏感凭据后再通过 GitHub Issue 反馈。
