@@ -277,13 +277,7 @@ jobs:
             USER_VAL="${MIRROR_USER:-cnb}"
             ASKPASS="$(mktemp)"
             trap 'rm -f "$ASKPASS"' EXIT
-            cat <<'EOF' > "$ASKPASS"
-            #!/usr/bin/env sh
-            case "$1" in
-              *Username*|*username*) printf '%s\n' "$USER_VAL" ;;
-              *) printf '%s\n' "$MIRROR_TOKEN" ;;
-            esac
-            EOF
+            printf '%s\n' '#!/usr/bin/env sh' 'case "$1" in' '  *Username*|*username*) printf "%s\n" "$USER_VAL" ;;' '  *) printf "%s\n" "$MIRROR_TOKEN" ;;' 'esac' > "$ASKPASS"
             chmod 700 "$ASKPASS"
             USER_VAL="$USER_VAL" GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$ASKPASS" git push --force "$MIRROR_URL" HEAD:refs/heads/master
             echo "[OK] Synced master (with android/update-manifest.json) to Tencent CNB"
