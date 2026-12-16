@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -34,9 +35,22 @@ test("dist bundles and modules are strictly synced with source and contain zero 
     assert.ok(fs.existsSync(filePath), `缺少产物 ${name}`);
     const actual = fs.readFileSync(filePath, "utf8").replace(/\r\n/g, "\n");
     assert.equal(actual, expected, `产物 ${name} 与源码不同步，请重新执行 node ios/scripts/build.mjs`);
-    assert.ok(!/^\s*(import|export)\s+/m.test(actual), `${name} 不得包含未打包的 ES import/export`);
-    assert.ok(!/\brequire\s*\(/.test(actual), `${name} 不得包含 Node require()`);
+    if (name.endsWith(".js")) {
+      assert.ok(!/^\s*(import|export)\s+/m.test(actual), `${name} 不得包含未打包的 ES import/export`);
+      assert.ok(!/\brequire\s*\(/.test(actual), `${name} 不得包含 Node require()`);
+    }
   }
+
+  // 校验 update-manifest.json 的 SHA-256 与 lynkco-scriptable.js 严格一致
+  const manifest = JSON.parse(distFiles["update-manifest.json"]);
+  assert.equal(manifest.schemaVersion, 1);
+  assert.equal(manifest.scriptFile, "lynkco-scriptable.js");
+  const expectedSha = crypto.createHash("sha256").update(distFiles["lynkco-scriptable.js"], "utf8").digest("hex");
+  assert.equal(manifest.sha256, expectedSha);
+  assert.ok(Array.isArray(manifest.mirrors) && manifest.mirrors.length >= 6);
+  assert.ok(manifest.mirrors.every((m) => /^https:\/\//.test(m.scriptUrl)));
+  assert.ok(manifest.mirrors.some((m) => m.id === "cnb-cn" && m.region === "cn"));
+  assert.ok(manifest.mirrors.some((m) => m.id === "gitcode-cn" && m.region === "cn"));
 
   for (const [name, expected] of Object.entries(moduleFiles)) {
     const filePath = path.join(IOS_ROOT, "modules", name);
@@ -188,6 +202,14 @@ test("local LAN debug server rewrites module URLs safely and never leaks .env", 
     const dl = await httpGetText(`${base}/download/lynkco-scriptable.js`);
     assert.equal(dl.status, 200);
     assert.ok(dl.text.includes("Variables used by Scriptable"));
+
+    const mf = await httpGetText(`${base}/dist/update-manifest.json`);
+    assert.equal(mf.status, 200);
+    const mfJson = JSON.parse(mf.text);
+    assert.equal(
+      mfJson.sha256,
+      crypto.createHash("sha256").update(js.text, "utf8").digest("hex")
+    );
 
     const envAttempt = await httpGetText(`${base}/.env`);
     assert.equal(envAttempt.status, 404);

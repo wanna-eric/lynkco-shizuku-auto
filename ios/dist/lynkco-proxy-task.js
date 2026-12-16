@@ -854,6 +854,7 @@
           lastConfigRefreshTokenHash: "",
           source: "",
           updatedAt: "",
+          lastGoodUpdateUrl: "",
         },
         dailyDone: {
           date: "",
@@ -863,6 +864,9 @@
           shareOk: false,
           pointBefore: "",
           pointAfter: "",
+          growthBefore: "",
+          growthAfter: "",
+          growthLevel: "",
           continueDays: null,
         },
         lastRun: null,
@@ -896,6 +900,7 @@
           ).trim(),
           source: String(src.meta.source ?? "").trim(),
           updatedAt: String(src.meta.updatedAt ?? "").trim(),
+          lastGoodUpdateUrl: String(src.meta.lastGoodUpdateUrl ?? "").trim(),
         };
       }
       if (src.dailyDone && typeof src.dailyDone === "object") {
@@ -1121,6 +1126,9 @@
         shareOk: Boolean(summary.shareOk),
         pointBefore: String(summary.pointBefore ?? ""),
         pointAfter: String(summary.pointAfter ?? ""),
+        growthBefore: String(summary.growthBefore ?? ""),
+        growthAfter: String(summary.growthAfter ?? ""),
+        growthLevel: String(summary.growthLevel ?? ""),
         continueDays: summary.continueDays ?? null,
       };
       return state;
@@ -2222,8 +2230,14 @@
         const signData = signResult.data || {};
         if (signOk) {
           lines.push("### 签到成功");
-          if (signData.rewardEnergyNumber !== undefined && signData.rewardEnergyNumber !== null) {
+          if (signData.rewardEnergyNumber !== undefined && signData.rewardEnergyNumber !== null && Number(signData.rewardEnergyNumber) !== 0) {
             lines.push(`- 本次奖励能量体：**+${signData.rewardEnergyNumber}**`);
+          }
+          if (signData.rewardPointNumber !== undefined && signData.rewardPointNumber !== null && Number(signData.rewardPointNumber) !== 0) {
+            lines.push(`- 本次奖励 Co 积分：**+${signData.rewardPointNumber}**`);
+          }
+          if (signData.rewardSignCardNumber !== undefined && signData.rewardSignCardNumber !== null && Number(signData.rewardSignCardNumber) !== 0) {
+            lines.push(`- 本次奖励补签卡：**+${signData.rewardSignCardNumber} 张**`);
           }
         } else {
           lines.push("### 签到失败");
@@ -2254,8 +2268,20 @@
 
       const [lvlBefore, growthBefore] = extractGrowth(result.growthBefore || {});
       const [lvlAfter, growthAfter] = extractGrowth(result.growthAfter || {});
-      lines.push("\n### 成长等级");
-      lines.push(`- ${lvlBefore} / ${growthBefore} -> **${lvlAfter} / ${growthAfter}**`);
+      lines.push("\n### 能量体（成长值）");
+      let growthDeltaStr = "";
+      const gBeforeNum = Number(growthBefore);
+      const gAfterNum = Number(growthAfter);
+      if (
+        growthBefore !== "?" &&
+        growthAfter !== "?" &&
+        Number.isFinite(gBeforeNum) &&
+        Number.isFinite(gAfterNum)
+      ) {
+        const gDelta = Math.trunc(gAfterNum) - Math.trunc(gBeforeNum);
+        growthDeltaStr = gDelta > 0 ? `（+${gDelta}）` : gDelta < 0 ? `（${gDelta}）` : "（无变化）";
+      }
+      lines.push(`- ${lvlBefore} ${growthBefore} -> **${lvlAfter} ${growthAfter}** ${growthDeltaStr}`.trimEnd());
 
       const tasks = extractTasks(result.tasksAfter || result.tasksBefore || {});
       if (tasks.length > 0) {
@@ -2267,7 +2293,7 @@
 
       const pointBefore = extractPoint(result.energyBefore || {});
       const pointAfter = extractPoint(result.energyAfter || {});
-      lines.push("\n### 积分变化");
+      lines.push("\n### Co 积分变化");
       let deltaStr = "";
       const beforeNum = Number(pointBefore);
       const afterNum = Number(pointAfter);
@@ -2302,10 +2328,13 @@
           : "分享: 失败";
       const pBefore = extractPoint(result.energyBefore || {});
       const pAfter = extractPoint(result.energyAfter || {});
+      const [, gBefore] = extractGrowth(result.growthBefore || {});
+      const [, gAfter] = extractGrowth(result.growthAfter || {});
+      const energyPart = gAfter !== "?" ? ` · 能量体 ${gBefore}→${gAfter}` : "";
       const continueDays =
         result.continueInfo && result.continueInfo.data && result.continueInfo.data.continueDays;
       const daysPart = continueDays !== undefined && continueDays !== null ? ` · 连签${continueDays}天` : "";
-      return `${signPart} | ${sharePart} | 能量体 ${pBefore}→${pAfter}${daysPart}`;
+      return `${signPart} | ${sharePart} | Co积分 ${pBefore}→${pAfter}${energyPart}${daysPart}`;
     }
 
     function getConfiguredNotifyChannels(config = {}) {
@@ -2701,7 +2730,7 @@
      */
 
     const { EP_GET_SHARE_CODE, EP_SIGN_DAY_INFO, EP_SIGN_UPGRADE, LynkCoClient, loadOrRefreshToken } = __m["core/client.js"];
-    const { buildMarkdownReport, buildShortSummary, extractPoint, getConfiguredNotifyChannels, sendAllNotifications } = __m["core/notify.js"];
+    const { buildMarkdownReport, buildShortSummary, extractGrowth, extractPoint, getConfiguredNotifyChannels, sendAllNotifications } = __m["core/notify.js"];
     const { createRedactor } = __m["core/redact.js"];
     const { BASE_URL, buildIosSecurityInfo, buildIosSignature, buildNativeAppHeaders, normalizeBoolString } = __m["core/signature.js"];
     const { appendRunHistory, getChinaDateKey, isTodayDone, markTodayDone, normalizeState, resolveCredentials, resolveSecrets } = __m["core/state.js"];
@@ -3069,6 +3098,8 @@
 
       const pointBefore = extractPoint(result.energyBefore || {});
       const pointAfter = extractPoint(result.energyAfter || {});
+      const [, growthBefore] = extractGrowth(result.growthBefore || {});
+      const [growthLevel, growthAfter] = extractGrowth(result.growthAfter || {});
       const continueDays =
         result.continueInfo && result.continueInfo.data
           ? result.continueInfo.data.continueDays ?? null
@@ -3086,6 +3117,9 @@
             shareOk,
             pointBefore,
             pointAfter,
+            growthBefore: growthBefore !== "?" ? growthBefore : "",
+            growthAfter: growthAfter !== "?" ? growthAfter : "",
+            growthLevel: growthLevel !== "?" ? growthLevel : "",
             continueDays,
           },
           now
@@ -3101,6 +3135,9 @@
         shareOk,
         pointBefore,
         pointAfter,
+        growthBefore: growthBefore !== "?" ? growthBefore : "",
+        growthAfter: growthAfter !== "?" ? growthAfter : "",
+        growthLevel: growthLevel !== "?" ? growthLevel : "",
         continueDays,
         summary: shortSummary,
       });
@@ -3679,7 +3716,7 @@
         <h2>运行状态</h2>
         <div class="grid" id="stats">
           <div class="stat"><div class="k">今日状态</div><div class="v" id="st-today">加载中...</div></div>
-          <div class="stat"><div class="k">能量体 / 连签</div><div class="v" id="st-point">--</div></div>
+          <div class="stat"><div class="k">Co 积分 / 能量体 / 连签</div><div class="v" id="st-point">--</div></div>
           <div class="stat"><div class="k">账号凭据</div><div class="v" id="st-cred">--</div></div>
           <div class="stat"><div class="k">签名密钥</div><div class="v" id="st-sec">--</div></div>
         </div>
@@ -3749,8 +3786,9 @@
           ? '<span class="badge b-ok">' + d.dailyDone.date + ' 已完成</span>'
           : '<span class="badge b-warn">未完成</span>';
         const pt = d.dailyDone && d.dailyDone.pointAfter ? d.dailyDone.pointAfter : '--';
+        const en = d.dailyDone && d.dailyDone.growthAfter ? d.dailyDone.growthAfter : '--';
         const days = d.dailyDone && d.dailyDone.continueDays != null ? d.dailyDone.continueDays + '天' : '--';
-        document.getElementById('st-point').textContent = pt + ' / ' + days;
+        document.getElementById('st-point').textContent = pt + ' / ' + en + ' / ' + days;
         document.getElementById('st-cred').innerHTML = d.dryRun.credentials.hasRefreshToken
           ? '<span class="badge b-ok">RefreshToken 就绪</span>'
           : (d.dryRun.credentials.hasStaticOrCachedToken

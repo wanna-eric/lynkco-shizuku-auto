@@ -15,6 +15,7 @@ import {
 import {
   buildMarkdownReport,
   buildShortSummary,
+  extractGrowth,
   extractPoint,
   getConfiguredNotifyChannels,
   sendAllNotifications,
@@ -400,6 +401,8 @@ export async function runDailyWorkflow({
 
   const pointBefore = extractPoint(result.energyBefore || {});
   const pointAfter = extractPoint(result.energyAfter || {});
+  const [, growthBefore] = extractGrowth(result.growthBefore || {});
+  const [growthLevel, growthAfter] = extractGrowth(result.growthAfter || {});
   const continueDays =
     result.continueInfo && result.continueInfo.data
       ? result.continueInfo.data.continueDays ?? null
@@ -417,6 +420,9 @@ export async function runDailyWorkflow({
         shareOk,
         pointBefore,
         pointAfter,
+        growthBefore: growthBefore !== "?" ? growthBefore : "",
+        growthAfter: growthAfter !== "?" ? growthAfter : "",
+        growthLevel: growthLevel !== "?" ? growthLevel : "",
         continueDays,
       },
       now
@@ -432,6 +438,9 @@ export async function runDailyWorkflow({
     shareOk,
     pointBefore,
     pointAfter,
+    growthBefore: growthBefore !== "?" ? growthBefore : "",
+    growthAfter: growthAfter !== "?" ? growthAfter : "",
+    growthLevel: growthLevel !== "?" ? growthLevel : "",
     continueDays,
     summary: shortSummary,
   });

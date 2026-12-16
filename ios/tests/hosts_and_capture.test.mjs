@@ -6,13 +6,19 @@ import { buildGeetestMobileHtml } from "../src/core/client.js";
 import { runProxyCaptureMain } from "../src/hosts/proxy_capture.js";
 import { STORE_KEYS } from "../src/hosts/proxy_env.js";
 import { runProxyTaskMain } from "../src/hosts/proxy_task.js";
+import { sha256Hex } from "../src/core/crypto.js";
+import { createEmptyState } from "../src/core/state.js";
 import {
+  BACKUP_FILE_NAME,
+  DEFAULT_UPDATE_URLS,
   KEYCHAIN_CONFIG_KEY,
   KEYCHAIN_STATE_KEY,
+  checkAndSelfUpdateScript,
   createScriptableSleep,
   mergeImportedScriptableConfig,
   parseShortcutParam,
   runScriptableMain,
+  validateRemoteScriptableBundle,
 } from "../src/hosts/scriptable_app.js";
 
 function createSurgeMockGlobal(extra = {}) {
@@ -206,11 +212,20 @@ test("Scriptable host supports Widget rendering, Shortcuts headless mode, and Ge
     },
   };
 
-  // 1) 桌面小组件模式
+  // 1) 桌面小组件模式（校验 Co积分 与 能量体 区分展示）
+  kcMap.set(
+    KEYCHAIN_STATE_KEY,
+    JSON.stringify({
+      schemaVersion: 1,
+      dailyDone: { date: "2026-12-16", pointAfter: "596", growthAfter: "1520", continueDays: 45 },
+    })
+  );
   await runScriptableMain({ ...baseScriptable, config: { runsInWidget: true }, args: {} });
   assert.ok(widgetAttached);
   assert.ok(widgetAttached.texts.some((x) => x.text.includes("领克自动签到")));
+  assert.ok(widgetAttached.texts.some((x) => x.text.includes("Co积分 596") && x.text.includes("能量体 1520")));
   assert.equal(completed, true);
+  kcMap.delete(KEYCHAIN_STATE_KEY);
 
   // 2) 快捷指令 dryrun 无头模式（零网络）
   completed = false;
@@ -390,4 +405,145 @@ test("clear-all-secrets removes all Keychain and proxy stored secrets and creden
   assert.equal(afterExport.appSecrets, undefined);
   assert.equal(afterExport.refreshToken, undefined);
   assert.equal(afterExport.barkKey, undefined);
+});
+
+test("Scriptable self-update validates syntax/headers, falls back across mirrors, skips identical hash, and preserves Keychain", async () => {
+  // 1) 校验非法 HTML / 截断 / 语法错误内容被严格拒绝
+  assert.throws(() => validateRemoteScriptableBundle("<html>404 Not Found</html>"), /过短/);
+  assert.throws(
+    () => validateRemoteScriptableBundle("x".repeat(25000)),
+    /缺少 Scriptable 文件头标记/
+  );
+  assert.throws(
+    () =>
+      validateRemoteScriptableBundle(
+        "// Variables used by Scriptable.\n// Lynk & Co iOS Auto\nfunction runScriptableMain( {\n" +
+          "// ".repeat(8000)
+      ),
+    /语法校验失败/
+  );
+
+  // 2) 合法远端脚本（第 1 源 SHA-256 错配自动拒收并回退第 2 源，同时写 .bak 备份并记忆最快源）
+  assert.ok(DEFAULT_UPDATE_URLS.length >= 6);
+  assert.ok(DEFAULT_UPDATE_URLS[0].includes("cnb.cool/zimiaonei/lynkco-shizuku-auto"));
+  assert.ok(DEFAULT_UPDATE_URLS[1].includes("raw.gitcode.com/zzziao/lynkco-shizuku-auto"));
+  const validRemoteV2 =
+    "// Variables used by Scriptable.\n// Lynk & Co iOS Auto v2\nawait (async function(){ function runScriptableMain(){} })();\n" +
+    "// pad\n".repeat(3500);
+  const validSha256 = sha256Hex(validRemoteV2);
+  const staleRemoteV1 =
+    "// Variables used by Scriptable.\n// Lynk & Co iOS Auto v1-stale\nawait (async function(){ function runScriptableMain(){} })();\n" +
+    "// pad\n".repeat(3500);
+  const files = new Map([["/icloud/docs/领克自动签到.js", "// old content"]]);
+  const iCloudFm = {
+    documentsDirectory: () => "/icloud/docs",
+    joinPath: (a, b) => `${a}/${b}`,
+    fileExists: (p) => files.has(p),
+    isFileStoredIniCloud: () => true,
+    downloadFileFromiCloud: async () => {},
+    readString: (p) => files.get(p),
+    writeString: (p, content) => files.set(p, content),
+  };
+  const fakeG = {
+    Script: { name: () => "领克自动签到" },
+    FileManager: { iCloud: () => iCloudFm, local: () => iCloudFm },
+  };
+
+  let savedState = createEmptyState();
+  const triedUrls = [];
+  const res1 = await checkAndSelfUpdateScript(fakeG, {
+    config: {},
+    state: savedState,
+    saveState: (s) => {
+      savedState = s;
+    },
+    httpRequest: async ({ url }) => {
+      triedUrls.push(url);
+      // 第 1 源（CNB）返回新 manifest 但返回旧脚本（模拟缓存半同步），必须被 SHA-256 拦截并自动切第 2 源（GitCode）
+      if (url.includes("cnb.cool") && url.includes("update-manifest.json")) {
+        return {
+          status: 200,
+          text: JSON.stringify({ schemaVersion: 1, sha256: validSha256, bytes: validRemoteV2.length }),
+        };
+      }
+      if (url.includes("cnb.cool")) {
+        return { status: 200, text: staleRemoteV1 };
+      }
+      if (url.includes("raw.gitcode.com") && url.includes("update-manifest.json")) {
+        return {
+          status: 200,
+          text: JSON.stringify({ schemaVersion: 1, sha256: validSha256, bytes: validRemoteV2.length }),
+        };
+      }
+      if (url.includes("raw.gitcode.com")) {
+        return { status: 200, text: validRemoteV2 };
+      }
+      throw new Error("unexpected url");
+    },
+  });
+  assert.equal(res1.ok, true);
+  assert.equal(res1.updated, true);
+  assert.equal(res1.storageKind, "iCloud");
+  assert.equal(res1.sourceUrl, DEFAULT_UPDATE_URLS[1]);
+  assert.equal(files.get("/icloud/docs/领克自动签到.js"), validRemoteV2);
+  assert.equal(files.get(`/icloud/docs/${BACKUP_FILE_NAME}`), "// old content");
+  assert.equal(savedState.meta.lastGoodUpdateUrl, DEFAULT_UPDATE_URLS[1]);
+
+  // 3) 下次检查优先命中上次最快源（GitCode），且通过 Manifest SHA-256 秒验跳过下载大脚本（零写入）
+  const fastCalls = [];
+  let writes = 0;
+  iCloudFm.writeString = () => {
+    writes += 1;
+  };
+  const res2 = await checkAndSelfUpdateScript(fakeG, {
+    config: {},
+    state: savedState,
+    httpRequest: async ({ url }) => {
+      fastCalls.push(url);
+      if (url.includes("raw.gitcode.com") && url.includes("update-manifest.json")) {
+        return {
+          status: 200,
+          text: JSON.stringify({ schemaVersion: 1, sha256: validSha256, bytes: validRemoteV2.length }),
+        };
+      }
+      throw new Error(`不应再拉取其他 URL 或大脚本: ${url}`);
+    },
+  });
+  assert.equal(res2.ok, true);
+  assert.equal(res2.updated, false);
+  assert.equal(res2.fastCheck, true);
+  assert.equal(fastCalls.length, 1);
+  assert.equal(writes, 0);
+
+  // 4) 写盘失败时自动回滚保留旧版脚本
+  const rollbackFiles = new Map([["/icloud/docs/领克自动签到.js", "// previous good script"]]);
+  let mainWriteAttempts = 0;
+  const flakyFm = {
+    documentsDirectory: () => "/icloud/docs",
+    joinPath: (a, b) => `${a}/${b}`,
+    fileExists: (p) => rollbackFiles.has(p),
+    readString: (p) => rollbackFiles.get(p),
+    writeString: (p, content) => {
+      if (p.endsWith("领克自动签到.js")) {
+        mainWriteAttempts += 1;
+        if (mainWriteAttempts === 1) throw new Error("disk full");
+      }
+      rollbackFiles.set(p, content);
+    },
+  };
+  await assert.rejects(
+    () =>
+      checkAndSelfUpdateScript(
+        { Script: { name: () => "领克自动签到" }, FileManager: { iCloud: () => flakyFm } },
+        {
+          config: { updateUrl: "http://192.168.50.154:8765/dist/lynkco-scriptable.js" },
+          httpRequest: async ({ url }) => {
+            if (url.includes("update-manifest.json")) return { status: 404, text: "" };
+            return { status: 200, text: validRemoteV2 };
+          },
+        }
+      ),
+    /写入新版脚本失败/
+  );
+  assert.equal(rollbackFiles.get("/icloud/docs/领克自动签到.js"), "// previous good script");
 });

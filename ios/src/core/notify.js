@@ -65,8 +65,14 @@ export function buildMarkdownReport(result) {
     const signData = signResult.data || {};
     if (signOk) {
       lines.push("### 签到成功");
-      if (signData.rewardEnergyNumber !== undefined && signData.rewardEnergyNumber !== null) {
+      if (signData.rewardEnergyNumber !== undefined && signData.rewardEnergyNumber !== null && Number(signData.rewardEnergyNumber) !== 0) {
         lines.push(`- 本次奖励能量体：**+${signData.rewardEnergyNumber}**`);
+      }
+      if (signData.rewardPointNumber !== undefined && signData.rewardPointNumber !== null && Number(signData.rewardPointNumber) !== 0) {
+        lines.push(`- 本次奖励 Co 积分：**+${signData.rewardPointNumber}**`);
+      }
+      if (signData.rewardSignCardNumber !== undefined && signData.rewardSignCardNumber !== null && Number(signData.rewardSignCardNumber) !== 0) {
+        lines.push(`- 本次奖励补签卡：**+${signData.rewardSignCardNumber} 张**`);
       }
     } else {
       lines.push("### 签到失败");
@@ -97,8 +103,20 @@ export function buildMarkdownReport(result) {
 
   const [lvlBefore, growthBefore] = extractGrowth(result.growthBefore || {});
   const [lvlAfter, growthAfter] = extractGrowth(result.growthAfter || {});
-  lines.push("\n### 成长等级");
-  lines.push(`- ${lvlBefore} / ${growthBefore} -> **${lvlAfter} / ${growthAfter}**`);
+  lines.push("\n### 能量体（成长值）");
+  let growthDeltaStr = "";
+  const gBeforeNum = Number(growthBefore);
+  const gAfterNum = Number(growthAfter);
+  if (
+    growthBefore !== "?" &&
+    growthAfter !== "?" &&
+    Number.isFinite(gBeforeNum) &&
+    Number.isFinite(gAfterNum)
+  ) {
+    const gDelta = Math.trunc(gAfterNum) - Math.trunc(gBeforeNum);
+    growthDeltaStr = gDelta > 0 ? `（+${gDelta}）` : gDelta < 0 ? `（${gDelta}）` : "（无变化）";
+  }
+  lines.push(`- ${lvlBefore} ${growthBefore} -> **${lvlAfter} ${growthAfter}** ${growthDeltaStr}`.trimEnd());
 
   const tasks = extractTasks(result.tasksAfter || result.tasksBefore || {});
   if (tasks.length > 0) {
@@ -110,7 +128,7 @@ export function buildMarkdownReport(result) {
 
   const pointBefore = extractPoint(result.energyBefore || {});
   const pointAfter = extractPoint(result.energyAfter || {});
-  lines.push("\n### 积分变化");
+  lines.push("\n### Co 积分变化");
   let deltaStr = "";
   const beforeNum = Number(pointBefore);
   const afterNum = Number(pointAfter);
@@ -145,10 +163,13 @@ export function buildShortSummary(result) {
       : "分享: 失败";
   const pBefore = extractPoint(result.energyBefore || {});
   const pAfter = extractPoint(result.energyAfter || {});
+  const [, gBefore] = extractGrowth(result.growthBefore || {});
+  const [, gAfter] = extractGrowth(result.growthAfter || {});
+  const energyPart = gAfter !== "?" ? ` · 能量体 ${gBefore}→${gAfter}` : "";
   const continueDays =
     result.continueInfo && result.continueInfo.data && result.continueInfo.data.continueDays;
   const daysPart = continueDays !== undefined && continueDays !== null ? ` · 连签${continueDays}天` : "";
-  return `${signPart} | ${sharePart} | 能量体 ${pBefore}→${pAfter}${daysPart}`;
+  return `${signPart} | ${sharePart} | Co积分 ${pBefore}→${pAfter}${energyPart}${daysPart}`;
 }
 
 export function getConfiguredNotifyChannels(config = {}) {

@@ -161,9 +161,14 @@ test("runDailyWorkflow executes full sign + dynamic article share + idempotent s
   assert.equal(first.skipped, false);
   assert.equal(first.result.shareResult.ok, true);
   assert.equal(first.result.shareResult.articleTitle, "测试文章标题");
+  assert.ok(first.markdownBody.includes("### Co 积分变化"));
   assert.ok(first.markdownBody.includes("100 -> **115** （+15）"));
+  assert.ok(first.markdownBody.includes("### 能量体（成长值）"));
+  assert.ok(first.shortSummary.includes("Co积分 100→115"));
+  assert.ok(first.shortSummary.includes("能量体 500→500"));
   assert.equal(localNotes.length, 1);
   assert.equal(state.dailyDone.date, "2026-12-15");
+  assert.equal(state.dailyDone.growthAfter, "500");
 
   // 同一天再次运行应命中防重锁，零网络跳过
   const second = await runDailyWorkflow({

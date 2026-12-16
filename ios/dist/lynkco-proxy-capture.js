@@ -1019,6 +1019,7 @@
           lastConfigRefreshTokenHash: "",
           source: "",
           updatedAt: "",
+          lastGoodUpdateUrl: "",
         },
         dailyDone: {
           date: "",
@@ -1028,6 +1029,9 @@
           shareOk: false,
           pointBefore: "",
           pointAfter: "",
+          growthBefore: "",
+          growthAfter: "",
+          growthLevel: "",
           continueDays: null,
         },
         lastRun: null,
@@ -1061,6 +1065,7 @@
           ).trim(),
           source: String(src.meta.source ?? "").trim(),
           updatedAt: String(src.meta.updatedAt ?? "").trim(),
+          lastGoodUpdateUrl: String(src.meta.lastGoodUpdateUrl ?? "").trim(),
         };
       }
       if (src.dailyDone && typeof src.dailyDone === "object") {
@@ -1286,6 +1291,9 @@
         shareOk: Boolean(summary.shareOk),
         pointBefore: String(summary.pointBefore ?? ""),
         pointAfter: String(summary.pointAfter ?? ""),
+        growthBefore: String(summary.growthBefore ?? ""),
+        growthAfter: String(summary.growthAfter ?? ""),
+        growthLevel: String(summary.growthLevel ?? ""),
         continueDays: summary.continueDays ?? null,
       };
       return state;

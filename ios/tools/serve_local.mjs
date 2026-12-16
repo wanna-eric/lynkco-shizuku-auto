@@ -228,8 +228,11 @@ export function createLocalDebugServer({ host = "0.0.0.0", port = 8765, publicHo
     if (pathname.startsWith("/dist/")) {
       const name = pathname.slice("/dist/".length);
       if (Object.prototype.hasOwnProperty.call(distFiles, name)) {
+        const isJson = name.endsWith(".json");
         res.writeHead(200, {
-          "Content-Type": "application/javascript; charset=utf-8",
+          "Content-Type": isJson
+            ? "application/json; charset=utf-8"
+            : "application/javascript; charset=utf-8",
           "Cache-Control": "no-store",
         });
         res.end(distFiles[name]);

@@ -112,7 +112,7 @@ function buildConsoleHtml() {
     <h2>运行状态</h2>
     <div class="grid" id="stats">
       <div class="stat"><div class="k">今日状态</div><div class="v" id="st-today">加载中...</div></div>
-      <div class="stat"><div class="k">能量体 / 连签</div><div class="v" id="st-point">--</div></div>
+      <div class="stat"><div class="k">Co 积分 / 能量体 / 连签</div><div class="v" id="st-point">--</div></div>
       <div class="stat"><div class="k">账号凭据</div><div class="v" id="st-cred">--</div></div>
       <div class="stat"><div class="k">签名密钥</div><div class="v" id="st-sec">--</div></div>
     </div>
@@ -182,8 +182,9 @@ async function refreshState() {
       ? '<span class="badge b-ok">' + d.dailyDone.date + ' 已完成</span>'
       : '<span class="badge b-warn">未完成</span>';
     const pt = d.dailyDone && d.dailyDone.pointAfter ? d.dailyDone.pointAfter : '--';
+    const en = d.dailyDone && d.dailyDone.growthAfter ? d.dailyDone.growthAfter : '--';
     const days = d.dailyDone && d.dailyDone.continueDays != null ? d.dailyDone.continueDays + '天' : '--';
-    document.getElementById('st-point').textContent = pt + ' / ' + days;
+    document.getElementById('st-point').textContent = pt + ' / ' + en + ' / ' + days;
     document.getElementById('st-cred').innerHTML = d.dryRun.credentials.hasRefreshToken
       ? '<span class="badge b-ok">RefreshToken 就绪</span>'
       : (d.dryRun.credentials.hasStaticOrCachedToken

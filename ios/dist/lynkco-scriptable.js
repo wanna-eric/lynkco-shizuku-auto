@@ -857,6 +857,7 @@ await (async function (globalScope) {
           lastConfigRefreshTokenHash: "",
           source: "",
           updatedAt: "",
+          lastGoodUpdateUrl: "",
         },
         dailyDone: {
           date: "",
@@ -866,6 +867,9 @@ await (async function (globalScope) {
           shareOk: false,
           pointBefore: "",
           pointAfter: "",
+          growthBefore: "",
+          growthAfter: "",
+          growthLevel: "",
           continueDays: null,
         },
         lastRun: null,
@@ -899,6 +903,7 @@ await (async function (globalScope) {
           ).trim(),
           source: String(src.meta.source ?? "").trim(),
           updatedAt: String(src.meta.updatedAt ?? "").trim(),
+          lastGoodUpdateUrl: String(src.meta.lastGoodUpdateUrl ?? "").trim(),
         };
       }
       if (src.dailyDone && typeof src.dailyDone === "object") {
@@ -1124,6 +1129,9 @@ await (async function (globalScope) {
         shareOk: Boolean(summary.shareOk),
         pointBefore: String(summary.pointBefore ?? ""),
         pointAfter: String(summary.pointAfter ?? ""),
+        growthBefore: String(summary.growthBefore ?? ""),
+        growthAfter: String(summary.growthAfter ?? ""),
+        growthLevel: String(summary.growthLevel ?? ""),
         continueDays: summary.continueDays ?? null,
       };
       return state;
@@ -2823,6 +2831,462 @@ await (async function (globalScope) {
     return { LYNKCO_VERSION_INFO_URL, LYNKCO_APK_CDN_PREFIX, KEYVAULT_ENTRY_PATH, KEYVAULT_TABLE_OFFSET, KEYVAULT_TABLE_COUNT_OFFSET, KEYVAULT_ENTRY_SIZE, DEFAULT_FALLBACK_APK_VERSIONS, inflateRaw, fetchZipEntryByRange, extractKeyVaultFromSo, fetchAppSecretsFromOfficialApk };
   })();
 
+  __m["core/mirrors.js"] = (function () {
+    /**
+     * Scriptable 高冗余在线更新镜像源注册表（单一事实来源）：
+     * - 严禁内置不受控的第三方公共代理站（如随机 ghproxy），防止供应链劫持；
+     * - 优先使用作者本人可控的国内直连镜像（CNB / GitCode / EdgeOne Pages），随后自动回退官方多云 CDN 与 GitHub Raw；
+     * - 开通任意国内镜像后，只需将对应项的 `enabled` 改为 `true` 并填入真实地址，重新运行 `node ios/scripts/build.mjs` 即可全网生效。
+     */
+
+    const UPDATE_SCRIPT_FILENAME = "lynkco-scriptable.js";
+    const UPDATE_MANIFEST_FILENAME = "update-manifest.json";
+
+    const UPDATE_MIRROR_REGISTRY = [
+      // ---- 第一梯队：国内骨干网直连（作者自有公开镜像，永久免登录直连，由 GitHub Actions 自动同步） ----
+      {
+        id: "cnb-cn",
+        name: "腾讯 CNB 镜像（国内骨干直连）",
+        region: "cn",
+        baseUrl: "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/git/raw/master/ios/dist",
+        enabled: true,
+      },
+      {
+        id: "gitcode-cn",
+        name: "GitCode 镜像（国内直连）",
+        region: "cn",
+        baseUrl: "https://raw.gitcode.com/zzziao/lynkco-shizuku-auto/raw/master/ios/dist",
+        enabled: true,
+      },
+      {
+        id: "edgeone-cn",
+        name: "腾讯云 EdgeOne 自定义备案域名（国内边缘）",
+        region: "cn",
+        baseUrl: "", // 若日后在 EdgeOne Makers 绑定已备案自定义域名，填入 https://你的域名/dist 并改 enabled: true
+        enabled: false,
+      },
+
+      // ---- 第二梯队：全球多云独立 CDN 与源站自动回退 ----
+      {
+        id: "jsdelivr-fastly",
+        name: "jsDelivr Fastly 节点",
+        region: "global",
+        baseUrl: "https://fastly.jsdelivr.net/gh/zimiaonei/lynkco-shizuku-auto@master/ios/dist",
+        enabled: true,
+      },
+      {
+        id: "jsdelivr-testingcf",
+        name: "jsDelivr Cloudflare 节点",
+        region: "global",
+        baseUrl: "https://testingcf.jsdelivr.net/gh/zimiaonei/lynkco-shizuku-auto@master/ios/dist",
+        enabled: true,
+      },
+      {
+        id: "jsdelivr-gcore",
+        name: "jsDelivr Gcore 节点",
+        region: "global",
+        baseUrl: "https://gcore.jsdelivr.net/gh/zimiaonei/lynkco-shizuku-auto@master/ios/dist",
+        enabled: true,
+      },
+      {
+        id: "edgeone-global",
+        name: "腾讯云 EdgeOne Makers（海外边缘）",
+        region: "global",
+        baseUrl: "https://lynkco-shizuku-auto-968pvuum.edgeone.run/dist",
+        enabled: true,
+      },
+      {
+        id: "github-raw",
+        name: "GitHub Raw 官方源",
+        region: "global",
+        baseUrl: "https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/dist",
+        enabled: true,
+      },
+      {
+        id: "jsdelivr-cdn",
+        name: "jsDelivr 默认智能节点",
+        region: "global",
+        baseUrl: "https://cdn.jsdelivr.net/gh/zimiaonei/lynkco-shizuku-auto@master/ios/dist",
+        enabled: true,
+      },
+    ];
+
+    function buildMirrorEntry(item) {
+      const cleanBase = String(item.baseUrl || "").trim().replace(/\/+$/, "");
+      if (!cleanBase) return null;
+      return {
+        id: String(item.id || cleanBase),
+        name: String(item.name || item.id || cleanBase),
+        region: item.region === "cn" ? "cn" : "global",
+        baseUrl: cleanBase,
+        scriptUrl: `${cleanBase}/${UPDATE_SCRIPT_FILENAME}`,
+        manifestUrl: `${cleanBase}/${UPDATE_MANIFEST_FILENAME}`,
+      };
+    }
+
+    function getEnabledUpdateMirrors() {
+      const out = [];
+      for (const item of UPDATE_MIRROR_REGISTRY) {
+        if (!item.enabled) continue;
+        const built = buildMirrorEntry(item);
+        if (built) out.push(built);
+      }
+      return out;
+    }
+
+    return { UPDATE_SCRIPT_FILENAME, UPDATE_MANIFEST_FILENAME, UPDATE_MIRROR_REGISTRY, buildMirrorEntry, getEnabledUpdateMirrors };
+  })();
+
+  __m["core/notify.js"] = (function () {
+    /**
+     * 多渠道通知与报告构建模块（对齐 `src/lynkco/notify.py`）：
+     * - 支持 iOS 本地系统通知 + Bark（GET 默认 / 可选 POST）+ 飞书 + 钉钉 + 企业微信；
+     * - 严格实现单渠道异常隔离，绝不因通知失败导致主任务失败或泄露敏感 Key/Webhook。
+     */
+
+    const { buildRequestUrl } = __m["core/signature.js"];
+
+    const BARK_DEFAULT_BASE = "https://api.day.app";
+    const BARK_DEFAULT_GROUP = "example";
+    const BARK_DEFAULT_TTL = 600;
+    const BARK_DEFAULT_METHOD = "get";
+
+    function extractPoint(energyResp) {
+      const point = energyResp && energyResp.data ? energyResp.data.point : undefined;
+      return point !== undefined && point !== null ? String(point) : "?";
+    }
+
+    function extractGrowth(growthResp) {
+      const data = (growthResp && growthResp.data) || {};
+      const level = data.accountLevelVo || data;
+      return [
+        level.name !== undefined && level.name !== null ? String(level.name) : "?",
+        level.growth !== undefined && level.growth !== null ? String(level.growth) : "?",
+      ];
+    }
+
+    function extractTasks(tasksResp) {
+      const rawTasks = (tasksResp && tasksResp.data) || [];
+      if (!Array.isArray(rawTasks)) {
+        return [];
+      }
+      const out = [];
+      for (const task of rawTasks) {
+        if (!task || typeof task !== "object") {
+          continue;
+        }
+        const rewards = task.rewardContent;
+        const reward = Array.isArray(rewards)
+          ? rewards.map((x) => String(x)).join(", ")
+          : rewards
+          ? String(rewards)
+          : "";
+        out.push({
+          name: String(task.taskName || "?"),
+          process: String(task.taskProcess || "?"),
+          reward: reward || "无奖励字段",
+        });
+      }
+      return out;
+    }
+
+    /**
+     * 组装完整 Markdown 推送正文（与 Python `build_markdown_report` 保持完全一致格式）。
+     */
+    function buildMarkdownReport(result) {
+      const lines = [];
+
+      if (result.alreadySigned) {
+        lines.push("### 签到");
+        lines.push("- 今日已签到，无需重复签到");
+      } else {
+        const signResult = result.signResult || {};
+        const signOk = Boolean(signResult.success);
+        const signData = signResult.data || {};
+        if (signOk) {
+          lines.push("### 签到成功");
+          if (signData.rewardEnergyNumber !== undefined && signData.rewardEnergyNumber !== null && Number(signData.rewardEnergyNumber) !== 0) {
+            lines.push(`- 本次奖励能量体：**+${signData.rewardEnergyNumber}**`);
+          }
+          if (signData.rewardPointNumber !== undefined && signData.rewardPointNumber !== null && Number(signData.rewardPointNumber) !== 0) {
+            lines.push(`- 本次奖励 Co 积分：**+${signData.rewardPointNumber}**`);
+          }
+          if (signData.rewardSignCardNumber !== undefined && signData.rewardSignCardNumber !== null && Number(signData.rewardSignCardNumber) !== 0) {
+            lines.push(`- 本次奖励补签卡：**+${signData.rewardSignCardNumber} 张**`);
+          }
+        } else {
+          lines.push("### 签到失败");
+          lines.push(`- ${signResult.message || "未知错误"}`);
+        }
+      }
+
+      const continueData = (result.continueInfo && result.continueInfo.data) || {};
+      if (continueData.continueDays !== undefined && continueData.continueDays !== null) {
+        lines.push(`- 连续签到：**${continueData.continueDays} 天**`);
+      }
+      if (continueData.signCardNumber !== undefined && continueData.signCardNumber !== null) {
+        lines.push(`- 签到卡剩余：**${continueData.signCardNumber} 张**`);
+      }
+
+      if (result.shareResult !== null && result.shareResult !== undefined) {
+        lines.push("\n### 分享任务");
+        if (result.shareResult.ok) {
+          lines.push("- 状态：**上报成功**");
+          if (result.shareResult.articleTitle) {
+            lines.push(`- 分享文章：${result.shareResult.articleTitle}`);
+          }
+        } else {
+          const detail = result.shareResult.detail || {};
+          lines.push(`- 状态：**失败**（${detail.message || "详情见日志"}）`);
+        }
+      }
+
+      const [lvlBefore, growthBefore] = extractGrowth(result.growthBefore || {});
+      const [lvlAfter, growthAfter] = extractGrowth(result.growthAfter || {});
+      lines.push("\n### 能量体（成长值）");
+      let growthDeltaStr = "";
+      const gBeforeNum = Number(growthBefore);
+      const gAfterNum = Number(growthAfter);
+      if (
+        growthBefore !== "?" &&
+        growthAfter !== "?" &&
+        Number.isFinite(gBeforeNum) &&
+        Number.isFinite(gAfterNum)
+      ) {
+        const gDelta = Math.trunc(gAfterNum) - Math.trunc(gBeforeNum);
+        growthDeltaStr = gDelta > 0 ? `（+${gDelta}）` : gDelta < 0 ? `（${gDelta}）` : "（无变化）";
+      }
+      lines.push(`- ${lvlBefore} ${growthBefore} -> **${lvlAfter} ${growthAfter}** ${growthDeltaStr}`.trimEnd());
+
+      const tasks = extractTasks(result.tasksAfter || result.tasksBefore || {});
+      if (tasks.length > 0) {
+        lines.push("\n### 任务进度");
+        for (const task of tasks) {
+          lines.push(`- ${task.name}：\`${task.process}\`（${task.reward}）`);
+        }
+      }
+
+      const pointBefore = extractPoint(result.energyBefore || {});
+      const pointAfter = extractPoint(result.energyAfter || {});
+      lines.push("\n### Co 积分变化");
+      let deltaStr = "";
+      const beforeNum = Number(pointBefore);
+      const afterNum = Number(pointAfter);
+      if (
+        pointBefore !== "?" &&
+        pointAfter !== "?" &&
+        Number.isFinite(beforeNum) &&
+        Number.isFinite(afterNum)
+      ) {
+        const delta = Math.trunc(afterNum) - Math.trunc(beforeNum);
+        deltaStr = delta > 0 ? `（+${delta}）` : delta < 0 ? `（${delta}）` : "（无变化）";
+      }
+      lines.push(`- ${pointBefore} -> **${pointAfter}** ${deltaStr}`.trimEnd());
+
+      return lines.join("\n");
+    }
+
+    /**
+     * 组装适合 iOS 弹窗/通知横幅展示的精简摘要。
+     */
+    function buildShortSummary(result) {
+      const signPart = result.alreadySigned
+        ? "签到: 今日已签"
+        : result.signResult && result.signResult.success
+        ? "签到: 成功"
+        : "签到: 失败";
+      const sharePart =
+        result.shareResult === null || result.shareResult === undefined
+          ? "分享: 已跳过"
+          : result.shareResult.ok
+          ? "分享: 成功"
+          : "分享: 失败";
+      const pBefore = extractPoint(result.energyBefore || {});
+      const pAfter = extractPoint(result.energyAfter || {});
+      const [, gBefore] = extractGrowth(result.growthBefore || {});
+      const [, gAfter] = extractGrowth(result.growthAfter || {});
+      const energyPart = gAfter !== "?" ? ` · 能量体 ${gBefore}→${gAfter}` : "";
+      const continueDays =
+        result.continueInfo && result.continueInfo.data && result.continueInfo.data.continueDays;
+      const daysPart = continueDays !== undefined && continueDays !== null ? ` · 连签${continueDays}天` : "";
+      return `${signPart} | ${sharePart} | Co积分 ${pBefore}→${pAfter}${energyPart}${daysPart}`;
+    }
+
+    function getConfiguredNotifyChannels(config = {}) {
+      return {
+        bark: Boolean(String(config.barkKey || "").trim()),
+        feishu: Boolean(String(config.feishuWebhook || "").trim()),
+        dingtalk: Boolean(String(config.dingtalkWebhook || "").trim()),
+        wecom: Boolean(String(config.wecomWebhook || "").trim()),
+      };
+    }
+
+    function resolveBarkTtl(rawTtl) {
+      if (rawTtl === undefined || rawTtl === null || String(rawTtl).trim() === "") {
+        return BARK_DEFAULT_TTL;
+      }
+      const lowered = String(rawTtl).trim().toLowerCase();
+      if (lowered === "0" || lowered === "none" || lowered === "off" || lowered === "false") {
+        return null;
+      }
+      const num = Number.parseInt(lowered, 10);
+      return Number.isFinite(num) && num > 0 ? num : BARK_DEFAULT_TTL;
+    }
+
+    async function sendBarkNotification({
+      title,
+      markdownBody,
+      config = {},
+      httpRequest,
+      redactor = null,
+    }) {
+      const barkKey = String(config.barkKey || "").trim();
+      if (!barkKey) {
+        return { skipped: true };
+      }
+      if (redactor) {
+        redactor.register(barkKey);
+      }
+      const group = String(config.barkGroup || "").trim() || BARK_DEFAULT_GROUP;
+      const ttl = resolveBarkTtl(config.barkTtl);
+      const method = String(config.barkMethod || BARK_DEFAULT_METHOD).trim().toLowerCase() === "post"
+        ? "post"
+        : "get";
+      const icon = String(config.barkIcon || "").trim();
+      const baseUrl = String(config.barkBaseUrl || BARK_DEFAULT_BASE).trim().replace(/\/+$/, "");
+
+      if (method === "get") {
+        const path = `/${barkKey}/${encodeURIComponent(String(title))}/${encodeURIComponent(
+          String(markdownBody)
+        )}`;
+        const params = { group };
+        if (ttl !== null) {
+          params.ttl = String(ttl);
+        }
+        if (icon) {
+          params.icon = icon;
+        }
+        const url = buildRequestUrl(baseUrl, path, params);
+        const resp = await httpRequest({ method: "GET", url, headers: {}, timeoutMs: 15000 });
+        return resp.json || { statusCode: resp.status };
+      }
+
+      const payload = {
+        title: String(title),
+        markdown: String(markdownBody),
+        group,
+        level: "active",
+      };
+      if (ttl !== null) {
+        payload.ttl = ttl;
+      }
+      if (icon) {
+        payload.icon = icon;
+      }
+      const resp = await httpRequest({
+        method: "POST",
+        url: `${baseUrl}/${barkKey}`,
+        headers: { "Content-Type": "application/json; charset=utf-8" },
+        body: JSON.stringify(payload),
+        timeoutMs: 15000,
+      });
+      return resp.json || { statusCode: resp.status };
+    }
+
+    async function postWebhook({ url, payload, httpRequest, redactor }) {
+      const cleaned = String(url || "").trim();
+      if (!cleaned) {
+        return { skipped: true };
+      }
+      if (redactor) {
+        redactor.register(cleaned);
+      }
+      const resp = await httpRequest({
+        method: "POST",
+        url: cleaned,
+        headers: { "Content-Type": "application/json; charset=utf-8" },
+        body: JSON.stringify(payload),
+        timeoutMs: 15000,
+      });
+      return resp.json || { statusCode: resp.status };
+    }
+
+    async function sendAllNotifications({
+      title,
+      markdownBody,
+      shortSummary,
+      config = {},
+      httpRequest,
+      localNotify = null,
+      redactor = null,
+    }) {
+      const results = {};
+
+      if (typeof localNotify === "function" && config.enableLocalNotify !== false) {
+        try {
+          await localNotify(title, shortSummary || markdownBody);
+          results.local = { ok: true };
+        } catch (err) {
+          results.local = {
+            skipped: true,
+            error: redactor ? redactor.redactText(String(err.message || err)) : String(err.message || err),
+          };
+        }
+      } else {
+        results.local = { skipped: true };
+      }
+
+      const runChannel = async (name, fn) => {
+        try {
+          results[name] = await fn();
+        } catch (err) {
+          results[name] = {
+            skipped: true,
+            error: redactor ? redactor.redactText(String(err.message || err)) : String(err.message || err),
+          };
+        }
+      };
+
+      await runChannel("bark", () =>
+        sendBarkNotification({ title, markdownBody, config, httpRequest, redactor })
+      );
+      await runChannel("wecom", () =>
+        postWebhook({
+          url: config.wecomWebhook,
+          payload: { msgtype: "markdown", markdown: { content: `# ${title}\n\n${markdownBody}` } },
+          httpRequest,
+          redactor,
+        })
+      );
+      await runChannel("dingtalk", () =>
+        postWebhook({
+          url: config.dingtalkWebhook,
+          payload: { msgtype: "markdown", markdown: { title, text: `## ${title}\n\n${markdownBody}` } },
+          httpRequest,
+          redactor,
+        })
+      );
+      await runChannel("feishu", () =>
+        postWebhook({
+          url: config.feishuWebhook,
+          payload: {
+            msg_type: "interactive",
+            card: {
+              header: { title: { tag: "plain_text", content: title }, template: "blue" },
+              elements: [{ tag: "markdown", content: markdownBody }],
+            },
+          },
+          httpRequest,
+          redactor,
+        })
+      );
+
+      return results;
+    }
+
+    return { BARK_DEFAULT_BASE, BARK_DEFAULT_GROUP, BARK_DEFAULT_TTL, BARK_DEFAULT_METHOD, extractPoint, extractGrowth, extractTasks, buildMarkdownReport, buildShortSummary, getConfiguredNotifyChannels, sendBarkNotification, sendAllNotifications };
+  })();
+
   __m["core/redact.js"] = (function () {
     /**
      * 全链路脱敏模块：对齐 `src/lynkco/common.py` 的脱敏策略，
@@ -3032,335 +3496,6 @@ await (async function (globalScope) {
     return { maskMobile, createRedactor };
   })();
 
-  __m["core/notify.js"] = (function () {
-    /**
-     * 多渠道通知与报告构建模块（对齐 `src/lynkco/notify.py`）：
-     * - 支持 iOS 本地系统通知 + Bark（GET 默认 / 可选 POST）+ 飞书 + 钉钉 + 企业微信；
-     * - 严格实现单渠道异常隔离，绝不因通知失败导致主任务失败或泄露敏感 Key/Webhook。
-     */
-
-    const { buildRequestUrl } = __m["core/signature.js"];
-
-    const BARK_DEFAULT_BASE = "https://api.day.app";
-    const BARK_DEFAULT_GROUP = "example";
-    const BARK_DEFAULT_TTL = 600;
-    const BARK_DEFAULT_METHOD = "get";
-
-    function extractPoint(energyResp) {
-      const point = energyResp && energyResp.data ? energyResp.data.point : undefined;
-      return point !== undefined && point !== null ? String(point) : "?";
-    }
-
-    function extractGrowth(growthResp) {
-      const data = (growthResp && growthResp.data) || {};
-      const level = data.accountLevelVo || data;
-      return [
-        level.name !== undefined && level.name !== null ? String(level.name) : "?",
-        level.growth !== undefined && level.growth !== null ? String(level.growth) : "?",
-      ];
-    }
-
-    function extractTasks(tasksResp) {
-      const rawTasks = (tasksResp && tasksResp.data) || [];
-      if (!Array.isArray(rawTasks)) {
-        return [];
-      }
-      const out = [];
-      for (const task of rawTasks) {
-        if (!task || typeof task !== "object") {
-          continue;
-        }
-        const rewards = task.rewardContent;
-        const reward = Array.isArray(rewards)
-          ? rewards.map((x) => String(x)).join(", ")
-          : rewards
-          ? String(rewards)
-          : "";
-        out.push({
-          name: String(task.taskName || "?"),
-          process: String(task.taskProcess || "?"),
-          reward: reward || "无奖励字段",
-        });
-      }
-      return out;
-    }
-
-    /**
-     * 组装完整 Markdown 推送正文（与 Python `build_markdown_report` 保持完全一致格式）。
-     */
-    function buildMarkdownReport(result) {
-      const lines = [];
-
-      if (result.alreadySigned) {
-        lines.push("### 签到");
-        lines.push("- 今日已签到，无需重复签到");
-      } else {
-        const signResult = result.signResult || {};
-        const signOk = Boolean(signResult.success);
-        const signData = signResult.data || {};
-        if (signOk) {
-          lines.push("### 签到成功");
-          if (signData.rewardEnergyNumber !== undefined && signData.rewardEnergyNumber !== null) {
-            lines.push(`- 本次奖励能量体：**+${signData.rewardEnergyNumber}**`);
-          }
-        } else {
-          lines.push("### 签到失败");
-          lines.push(`- ${signResult.message || "未知错误"}`);
-        }
-      }
-
-      const continueData = (result.continueInfo && result.continueInfo.data) || {};
-      if (continueData.continueDays !== undefined && continueData.continueDays !== null) {
-        lines.push(`- 连续签到：**${continueData.continueDays} 天**`);
-      }
-      if (continueData.signCardNumber !== undefined && continueData.signCardNumber !== null) {
-        lines.push(`- 签到卡剩余：**${continueData.signCardNumber} 张**`);
-      }
-
-      if (result.shareResult !== null && result.shareResult !== undefined) {
-        lines.push("\n### 分享任务");
-        if (result.shareResult.ok) {
-          lines.push("- 状态：**上报成功**");
-          if (result.shareResult.articleTitle) {
-            lines.push(`- 分享文章：${result.shareResult.articleTitle}`);
-          }
-        } else {
-          const detail = result.shareResult.detail || {};
-          lines.push(`- 状态：**失败**（${detail.message || "详情见日志"}）`);
-        }
-      }
-
-      const [lvlBefore, growthBefore] = extractGrowth(result.growthBefore || {});
-      const [lvlAfter, growthAfter] = extractGrowth(result.growthAfter || {});
-      lines.push("\n### 成长等级");
-      lines.push(`- ${lvlBefore} / ${growthBefore} -> **${lvlAfter} / ${growthAfter}**`);
-
-      const tasks = extractTasks(result.tasksAfter || result.tasksBefore || {});
-      if (tasks.length > 0) {
-        lines.push("\n### 任务进度");
-        for (const task of tasks) {
-          lines.push(`- ${task.name}：\`${task.process}\`（${task.reward}）`);
-        }
-      }
-
-      const pointBefore = extractPoint(result.energyBefore || {});
-      const pointAfter = extractPoint(result.energyAfter || {});
-      lines.push("\n### 积分变化");
-      let deltaStr = "";
-      const beforeNum = Number(pointBefore);
-      const afterNum = Number(pointAfter);
-      if (
-        pointBefore !== "?" &&
-        pointAfter !== "?" &&
-        Number.isFinite(beforeNum) &&
-        Number.isFinite(afterNum)
-      ) {
-        const delta = Math.trunc(afterNum) - Math.trunc(beforeNum);
-        deltaStr = delta > 0 ? `（+${delta}）` : delta < 0 ? `（${delta}）` : "（无变化）";
-      }
-      lines.push(`- ${pointBefore} -> **${pointAfter}** ${deltaStr}`.trimEnd());
-
-      return lines.join("\n");
-    }
-
-    /**
-     * 组装适合 iOS 弹窗/通知横幅展示的精简摘要。
-     */
-    function buildShortSummary(result) {
-      const signPart = result.alreadySigned
-        ? "签到: 今日已签"
-        : result.signResult && result.signResult.success
-        ? "签到: 成功"
-        : "签到: 失败";
-      const sharePart =
-        result.shareResult === null || result.shareResult === undefined
-          ? "分享: 已跳过"
-          : result.shareResult.ok
-          ? "分享: 成功"
-          : "分享: 失败";
-      const pBefore = extractPoint(result.energyBefore || {});
-      const pAfter = extractPoint(result.energyAfter || {});
-      const continueDays =
-        result.continueInfo && result.continueInfo.data && result.continueInfo.data.continueDays;
-      const daysPart = continueDays !== undefined && continueDays !== null ? ` · 连签${continueDays}天` : "";
-      return `${signPart} | ${sharePart} | 能量体 ${pBefore}→${pAfter}${daysPart}`;
-    }
-
-    function getConfiguredNotifyChannels(config = {}) {
-      return {
-        bark: Boolean(String(config.barkKey || "").trim()),
-        feishu: Boolean(String(config.feishuWebhook || "").trim()),
-        dingtalk: Boolean(String(config.dingtalkWebhook || "").trim()),
-        wecom: Boolean(String(config.wecomWebhook || "").trim()),
-      };
-    }
-
-    function resolveBarkTtl(rawTtl) {
-      if (rawTtl === undefined || rawTtl === null || String(rawTtl).trim() === "") {
-        return BARK_DEFAULT_TTL;
-      }
-      const lowered = String(rawTtl).trim().toLowerCase();
-      if (lowered === "0" || lowered === "none" || lowered === "off" || lowered === "false") {
-        return null;
-      }
-      const num = Number.parseInt(lowered, 10);
-      return Number.isFinite(num) && num > 0 ? num : BARK_DEFAULT_TTL;
-    }
-
-    async function sendBarkNotification({
-      title,
-      markdownBody,
-      config = {},
-      httpRequest,
-      redactor = null,
-    }) {
-      const barkKey = String(config.barkKey || "").trim();
-      if (!barkKey) {
-        return { skipped: true };
-      }
-      if (redactor) {
-        redactor.register(barkKey);
-      }
-      const group = String(config.barkGroup || "").trim() || BARK_DEFAULT_GROUP;
-      const ttl = resolveBarkTtl(config.barkTtl);
-      const method = String(config.barkMethod || BARK_DEFAULT_METHOD).trim().toLowerCase() === "post"
-        ? "post"
-        : "get";
-      const icon = String(config.barkIcon || "").trim();
-      const baseUrl = String(config.barkBaseUrl || BARK_DEFAULT_BASE).trim().replace(/\/+$/, "");
-
-      if (method === "get") {
-        const path = `/${barkKey}/${encodeURIComponent(String(title))}/${encodeURIComponent(
-          String(markdownBody)
-        )}`;
-        const params = { group };
-        if (ttl !== null) {
-          params.ttl = String(ttl);
-        }
-        if (icon) {
-          params.icon = icon;
-        }
-        const url = buildRequestUrl(baseUrl, path, params);
-        const resp = await httpRequest({ method: "GET", url, headers: {}, timeoutMs: 15000 });
-        return resp.json || { statusCode: resp.status };
-      }
-
-      const payload = {
-        title: String(title),
-        markdown: String(markdownBody),
-        group,
-        level: "active",
-      };
-      if (ttl !== null) {
-        payload.ttl = ttl;
-      }
-      if (icon) {
-        payload.icon = icon;
-      }
-      const resp = await httpRequest({
-        method: "POST",
-        url: `${baseUrl}/${barkKey}`,
-        headers: { "Content-Type": "application/json; charset=utf-8" },
-        body: JSON.stringify(payload),
-        timeoutMs: 15000,
-      });
-      return resp.json || { statusCode: resp.status };
-    }
-
-    async function postWebhook({ url, payload, httpRequest, redactor }) {
-      const cleaned = String(url || "").trim();
-      if (!cleaned) {
-        return { skipped: true };
-      }
-      if (redactor) {
-        redactor.register(cleaned);
-      }
-      const resp = await httpRequest({
-        method: "POST",
-        url: cleaned,
-        headers: { "Content-Type": "application/json; charset=utf-8" },
-        body: JSON.stringify(payload),
-        timeoutMs: 15000,
-      });
-      return resp.json || { statusCode: resp.status };
-    }
-
-    async function sendAllNotifications({
-      title,
-      markdownBody,
-      shortSummary,
-      config = {},
-      httpRequest,
-      localNotify = null,
-      redactor = null,
-    }) {
-      const results = {};
-
-      if (typeof localNotify === "function" && config.enableLocalNotify !== false) {
-        try {
-          await localNotify(title, shortSummary || markdownBody);
-          results.local = { ok: true };
-        } catch (err) {
-          results.local = {
-            skipped: true,
-            error: redactor ? redactor.redactText(String(err.message || err)) : String(err.message || err),
-          };
-        }
-      } else {
-        results.local = { skipped: true };
-      }
-
-      const runChannel = async (name, fn) => {
-        try {
-          results[name] = await fn();
-        } catch (err) {
-          results[name] = {
-            skipped: true,
-            error: redactor ? redactor.redactText(String(err.message || err)) : String(err.message || err),
-          };
-        }
-      };
-
-      await runChannel("bark", () =>
-        sendBarkNotification({ title, markdownBody, config, httpRequest, redactor })
-      );
-      await runChannel("wecom", () =>
-        postWebhook({
-          url: config.wecomWebhook,
-          payload: { msgtype: "markdown", markdown: { content: `# ${title}\n\n${markdownBody}` } },
-          httpRequest,
-          redactor,
-        })
-      );
-      await runChannel("dingtalk", () =>
-        postWebhook({
-          url: config.dingtalkWebhook,
-          payload: { msgtype: "markdown", markdown: { title, text: `## ${title}\n\n${markdownBody}` } },
-          httpRequest,
-          redactor,
-        })
-      );
-      await runChannel("feishu", () =>
-        postWebhook({
-          url: config.feishuWebhook,
-          payload: {
-            msg_type: "interactive",
-            card: {
-              header: { title: { tag: "plain_text", content: title }, template: "blue" },
-              elements: [{ tag: "markdown", content: markdownBody }],
-            },
-          },
-          httpRequest,
-          redactor,
-        })
-      );
-
-      return results;
-    }
-
-    return { BARK_DEFAULT_BASE, BARK_DEFAULT_GROUP, BARK_DEFAULT_TTL, BARK_DEFAULT_METHOD, extractPoint, extractGrowth, extractTasks, buildMarkdownReport, buildShortSummary, getConfiguredNotifyChannels, sendBarkNotification, sendAllNotifications };
-  })();
-
   __m["core/runner.js"] = (function () {
     /**
      * 顶层任务编排模块：
@@ -3370,7 +3505,7 @@ await (async function (globalScope) {
      */
 
     const { EP_GET_SHARE_CODE, EP_SIGN_DAY_INFO, EP_SIGN_UPGRADE, LynkCoClient, loadOrRefreshToken } = __m["core/client.js"];
-    const { buildMarkdownReport, buildShortSummary, extractPoint, getConfiguredNotifyChannels, sendAllNotifications } = __m["core/notify.js"];
+    const { buildMarkdownReport, buildShortSummary, extractGrowth, extractPoint, getConfiguredNotifyChannels, sendAllNotifications } = __m["core/notify.js"];
     const { createRedactor } = __m["core/redact.js"];
     const { BASE_URL, buildIosSecurityInfo, buildIosSignature, buildNativeAppHeaders, normalizeBoolString } = __m["core/signature.js"];
     const { appendRunHistory, getChinaDateKey, isTodayDone, markTodayDone, normalizeState, resolveCredentials, resolveSecrets } = __m["core/state.js"];
@@ -3738,6 +3873,8 @@ await (async function (globalScope) {
 
       const pointBefore = extractPoint(result.energyBefore || {});
       const pointAfter = extractPoint(result.energyAfter || {});
+      const [, growthBefore] = extractGrowth(result.growthBefore || {});
+      const [growthLevel, growthAfter] = extractGrowth(result.growthAfter || {});
       const continueDays =
         result.continueInfo && result.continueInfo.data
           ? result.continueInfo.data.continueDays ?? null
@@ -3755,6 +3892,9 @@ await (async function (globalScope) {
             shareOk,
             pointBefore,
             pointAfter,
+            growthBefore: growthBefore !== "?" ? growthBefore : "",
+            growthAfter: growthAfter !== "?" ? growthAfter : "",
+            growthLevel: growthLevel !== "?" ? growthLevel : "",
             continueDays,
           },
           now
@@ -3770,6 +3910,9 @@ await (async function (globalScope) {
         shareOk,
         pointBefore,
         pointAfter,
+        growthBefore: growthBefore !== "?" ? growthBefore : "",
+        growthAfter: growthAfter !== "?" ? growthAfter : "",
+        growthLevel: growthLevel !== "?" ? growthLevel : "",
         continueDays,
         summary: shortSummary,
       });
@@ -3819,8 +3962,10 @@ await (async function (globalScope) {
      */
 
     const { LynkCoClient, applyCapturedOrLoginCredentials, buildGeetestMobileHtml } = __m["core/client.js"];
-    const { base64ToBytes, randomDeviceId16 } = __m["core/crypto.js"];
+    const { base64ToBytes, randomDeviceId16, sha256Hex } = __m["core/crypto.js"];
     const { fetchAppSecretsFromOfficialApk } = __m["core/keyvault.js"];
+    const { UPDATE_MANIFEST_FILENAME, UPDATE_SCRIPT_FILENAME, getEnabledUpdateMirrors } = __m["core/mirrors.js"];
+    const { extractGrowth, extractPoint } = __m["core/notify.js"];
     const { createRedactor } = __m["core/redact.js"];
     const { runDailyWorkflow, runDryRun, runStatusOnly } = __m["core/runner.js"];
     const { clearTodayDone, createEmptyState, getChinaDateKey, isTodayDone, normalizeState, resolveSecrets } = __m["core/state.js"];
@@ -3828,6 +3973,8 @@ await (async function (globalScope) {
     const KEYCHAIN_CONFIG_KEY = "lynkco_ios_scriptable_config_v1";
     const KEYCHAIN_STATE_KEY = "lynkco_ios_scriptable_state_v1";
     const SUMMARY_FILE_NAME = "lynkco_ios_widget_summary.json";
+    const BACKUP_FILE_NAME = "lynkco_ios_scriptable_backup.bak";
+    const DEFAULT_UPDATE_URLS = getEnabledUpdateMirrors().map((m) => m.scriptUrl);
 
     function defaultScriptableConfig() {
       return {
@@ -3839,6 +3986,7 @@ await (async function (globalScope) {
         nativeAppSecret: "",
         nativeAppCode: "",
         loginAppCode: "",
+        updateUrl: "",
         doShare: true,
         skipIfDone: true,
         notifyOnSkip: false,
@@ -4031,6 +4179,7 @@ await (async function (globalScope) {
         feishuWebhook: "飞书 Webhook",
         dingtalkWebhook: "钉钉 Webhook",
         wecomWebhook: "企微 Webhook",
+        updateUrl: "自定义更新地址",
         doShare: "每日分享开关",
         skipIfDone: "当日防重锁",
         notifyOnSkip: "跳过通知开关",
@@ -4130,6 +4279,314 @@ await (async function (globalScope) {
       };
     }
 
+    /**
+     * 校验远端拉取的 Scriptable 脚本内容是否合法且语法无误（防止 404/HTML/截断内容破坏本地脚本）。
+     */
+    function validateRemoteScriptableBundle(code) {
+      const normalized = String(code ?? "").replace(/\r\n/g, "\n");
+      if (normalized.length < 20000) {
+        throw new Error(`远端内容过短（${normalized.length} 字节），疑似错误页或下载截断`);
+      }
+      if (!normalized.startsWith("// Variables used by Scriptable.")) {
+        throw new Error("远端内容缺少 Scriptable 文件头标记，已拒绝覆写");
+      }
+      if (!normalized.includes("Lynk & Co iOS Auto") || !normalized.includes("runScriptableMain")) {
+        throw new Error("远端内容不是领克自动签到 Scriptable 发行包，已拒绝覆写");
+      }
+      try {
+        const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+        new AsyncFunction(normalized);
+      } catch (err) {
+        throw new Error(`远端脚本语法校验失败，已拒绝覆写: ${err && err.message ? err.message : err}`);
+      }
+      return normalized;
+    }
+
+    function resolveSelfScriptTarget(g = globalThis) {
+      if (!g.FileManager || !g.Script || typeof g.Script.name !== "function") {
+        throw new Error("当前环境缺少 Scriptable FileManager / Script.name 接口，无法定位本脚本文件");
+      }
+      const scriptName = String(g.Script.name() || "").trim();
+      if (!scriptName) {
+        throw new Error("无法获取当前脚本名称，请先保存脚本后再尝试在线更新");
+      }
+      const fileName = scriptName.endsWith(".js") ? scriptName : `${scriptName}.js`;
+      const managers = [];
+      if (typeof g.FileManager.iCloud === "function") {
+        try {
+          managers.push({ kind: "iCloud", fm: g.FileManager.iCloud() });
+        } catch {
+          // 未开启 iCloud Drive 时回退本地存储
+        }
+      }
+      if (typeof g.FileManager.local === "function") {
+        try {
+          managers.push({ kind: "local", fm: g.FileManager.local() });
+        } catch {
+          // 忽略异常
+        }
+      }
+
+      for (const item of managers) {
+        const { fm, kind } = item;
+        if (!fm || typeof fm.documentsDirectory !== "function" || typeof fm.joinPath !== "function") {
+          continue;
+        }
+        const targetPath = fm.joinPath(fm.documentsDirectory(), fileName);
+        if (typeof fm.fileExists === "function" && fm.fileExists(targetPath)) {
+          return { fm, kind, targetPath, scriptName };
+        }
+      }
+
+      if (managers.length > 0) {
+        const first = managers[0];
+        return {
+          fm: first.fm,
+          kind: first.kind,
+          targetPath: first.fm.joinPath(first.fm.documentsDirectory(), fileName),
+          scriptName,
+        };
+      }
+      throw new Error("未找到可用的 Scriptable 存储目录");
+    }
+
+    function appendCacheBuster(url) {
+      const sep = url.includes("?") ? "&" : "?";
+      return `${url}${sep}_ts=${Date.now()}`;
+    }
+
+    function deriveManifestUrl(scriptUrl) {
+      const clean = String(scriptUrl || "").split("?")[0];
+      if (clean.endsWith(`/${UPDATE_SCRIPT_FILENAME}`)) {
+        return `${clean.slice(0, -UPDATE_SCRIPT_FILENAME.length)}${UPDATE_MANIFEST_FILENAME}`;
+      }
+      return "";
+    }
+
+    function buildUpdateCandidates(config = {}, state = null) {
+      const customUrl = String(config.updateUrl || "").trim();
+      if (customUrl) {
+        return [
+          {
+            id: "custom",
+            name: "自定义更新源",
+            region: "custom",
+            scriptUrl: customUrl,
+            manifestUrl: deriveManifestUrl(customUrl),
+          },
+        ];
+      }
+      const mirrors = getEnabledUpdateMirrors();
+      const lastGood = String(state && state.meta && state.meta.lastGoodUpdateUrl ? state.meta.lastGoodUpdateUrl : "").trim();
+      if (!lastGood) {
+        return mirrors;
+      }
+      const idx = mirrors.findIndex((m) => m.scriptUrl === lastGood);
+      if (idx <= 0) {
+        return mirrors;
+      }
+      const reordered = [...mirrors];
+      const [promoted] = reordered.splice(idx, 1);
+      reordered.unshift(promoted);
+      return reordered;
+    }
+
+    /**
+     * 在线检查并覆写当前 Scriptable 脚本文件（高冗余多源故障切换 + Manifest SHA-256 校验 + 写前备份回滚 + 保留全部 Keychain 密钥）。
+     */
+    async function checkAndSelfUpdateScript(
+      g = globalThis,
+      { config = {}, state = null, saveState = null, httpRequest, redactor = null } = {}
+    ) {
+      const target = resolveSelfScriptTarget(g);
+      let localCode = "";
+      try {
+        if (
+          typeof target.fm.fileExists === "function" &&
+          target.fm.fileExists(target.targetPath)
+        ) {
+          if (
+            typeof target.fm.isFileStoredIniCloud === "function" &&
+            target.fm.isFileStoredIniCloud(target.targetPath) &&
+            typeof target.fm.downloadFileFromiCloud === "function"
+          ) {
+            await target.fm.downloadFileFromiCloud(target.targetPath);
+          }
+          if (typeof target.fm.readString === "function") {
+            localCode = String(target.fm.readString(target.targetPath) || "").replace(/\r\n/g, "\n");
+          }
+        }
+      } catch {
+        localCode = "";
+      }
+
+      const localFullHash = localCode ? sha256Hex(localCode) : "";
+      const localHash = localFullHash ? localFullHash.slice(0, 8) : "";
+
+      const candidates = buildUpdateCandidates(config, state);
+      const seenUrls = new Set(candidates.map((c) => c.scriptUrl));
+      const errors = [];
+      let remoteCode = "";
+      let remoteFullHash = "";
+      let matchedMirror = null;
+      let fastChecked = false;
+      let remoteBytes = 0;
+
+      const persistLastGood = async (mirror) => {
+        if (typeof saveState !== "function" || !mirror || !mirror.scriptUrl || mirror.id === "custom") {
+          return;
+        }
+        try {
+          const nextState = normalizeState(state);
+          if (nextState.meta.lastGoodUpdateUrl !== mirror.scriptUrl) {
+            nextState.meta.lastGoodUpdateUrl = mirror.scriptUrl;
+            await saveState(nextState);
+          }
+        } catch {
+          // 记忆最快源失败不影响更新主结果
+        }
+      };
+
+      for (let i = 0; i < candidates.length; i++) {
+        const mirror = candidates[i];
+        try {
+          let expectedSha256 = "";
+          if (mirror.manifestUrl) {
+            try {
+              const mResp = await httpRequest({
+                method: "GET",
+                url: appendCacheBuster(mirror.manifestUrl),
+                headers: { "Cache-Control": "no-cache" },
+                timeoutMs: 8000,
+              });
+              if (mResp.status >= 200 && mResp.status < 300) {
+                const manifest = mResp.json || (mResp.text ? JSON.parse(mResp.text) : null);
+                if (
+                  manifest &&
+                  manifest.schemaVersion === 1 &&
+                  typeof manifest.sha256 === "string" &&
+                  /^[0-9a-f]{64}$/i.test(manifest.sha256)
+                ) {
+                  expectedSha256 = manifest.sha256.toLowerCase();
+                  remoteBytes = Number(manifest.bytes) || 0;
+                  // 动态吸收清单里新增的官方 HTTPS 镜像（仅在未指定自定义源时）
+                  if (mirror.id !== "custom" && Array.isArray(manifest.mirrors)) {
+                    for (const extra of manifest.mirrors) {
+                      const u = String((extra && extra.scriptUrl) || "").trim();
+                      if (!u || !/^https:\/\//i.test(u) || seenUrls.has(u)) continue;
+                      seenUrls.add(u);
+                      candidates.push({
+                        id: String(extra.id || u),
+                        name: String(extra.name || extra.id || u),
+                        region: extra.region === "cn" ? "cn" : "global",
+                        scriptUrl: u,
+                        manifestUrl: String(extra.manifestUrl || deriveManifestUrl(u)),
+                      });
+                    }
+                  }
+                  if (localFullHash && localFullHash === expectedSha256) {
+                    matchedMirror = mirror;
+                    remoteFullHash = expectedSha256;
+                    fastChecked = true;
+                    break;
+                  }
+                }
+              }
+            } catch {
+              // Manifest 不可用时降级为直接拉取脚本 + 5 层语法校验
+            }
+          }
+
+          const resp = await httpRequest({
+            method: "GET",
+            url: appendCacheBuster(mirror.scriptUrl),
+            headers: { "Cache-Control": "no-cache" },
+            timeoutMs: 12000,
+          });
+          if (resp.status < 200 || resp.status >= 300) {
+            throw new Error(`HTTP ${resp.status}`);
+          }
+          const validated = validateRemoteScriptableBundle(resp.text);
+          const actualSha256 = sha256Hex(validated);
+          if (expectedSha256 && actualSha256 !== expectedSha256) {
+            throw new Error(
+              `SHA-256 校验不一致（清单 ${expectedSha256.slice(0, 8)} != 脚本 ${actualSha256.slice(0, 8)}，可能为 CDN 缓存同步中）`
+            );
+          }
+          remoteCode = validated;
+          remoteFullHash = actualSha256;
+          remoteBytes = validated.length;
+          matchedMirror = mirror;
+          break;
+        } catch (err) {
+          const msg = redactor ? redactor.redactText(String(err.message || err)) : String(err.message || err);
+          errors.push(`[${mirror.name}] ${msg}`);
+        }
+      }
+
+      if (!matchedMirror) {
+        throw new Error(
+          `全部 ${candidates.length} 个更新源均拉取失败：\n${errors.join("\n")}\n\n提示：若当前国内网络屏蔽全部 GitHub/jsDelivr 节点，请开启代理后重试，或在「2. 设置自定义更新地址」填入国内镜像或本机局域网地址（http://192.168.x.x:8765/dist/lynkco-scriptable.js）。`
+        );
+      }
+
+      await persistLastGood(matchedMirror);
+
+      const remoteHash = remoteFullHash.slice(0, 8);
+      if (fastChecked || (localFullHash && localFullHash === remoteFullHash)) {
+        return {
+          ok: true,
+          updated: false,
+          fastCheck: fastChecked,
+          sourceName: matchedMirror.name,
+          sourceUrl: matchedMirror.scriptUrl,
+          storageKind: target.kind,
+          scriptName: target.scriptName,
+          localHash,
+          remoteHash,
+          bytes: remoteBytes || localCode.length,
+        };
+      }
+
+      // 写入前备份旧版脚本（非 .js 扩展名，避免在 Scriptable 列表中出现重复条目），写失败自动回滚
+      const backupPath =
+        typeof target.fm.documentsDirectory === "function" && typeof target.fm.joinPath === "function"
+          ? target.fm.joinPath(target.fm.documentsDirectory(), BACKUP_FILE_NAME)
+          : "";
+      if (localCode && backupPath) {
+        try {
+          target.fm.writeString(backupPath, localCode);
+        } catch {
+          // 备份失败不阻断，但保留内存中的 localCode 供回滚
+        }
+      }
+      try {
+        target.fm.writeString(target.targetPath, remoteCode);
+      } catch (writeErr) {
+        if (localCode) {
+          try {
+            target.fm.writeString(target.targetPath, localCode);
+          } catch {
+            // 忽略回滚二次异常
+          }
+        }
+        throw new Error(`写入新版脚本失败（已尝试保留旧版）: ${writeErr && writeErr.message ? writeErr.message : writeErr}`);
+      }
+
+      return {
+        ok: true,
+        updated: true,
+        fastCheck: false,
+        sourceName: matchedMirror.name,
+        sourceUrl: matchedMirror.scriptUrl,
+        storageKind: target.kind,
+        scriptName: target.scriptName,
+        localHash,
+        remoteHash,
+        bytes: remoteCode.length,
+      };
+    }
+
     async function sendScriptableLocalNotification(g, title, body) {
       if (typeof g.Notification === "undefined") {
         return;
@@ -4175,19 +4632,28 @@ await (async function (globalScope) {
       widget.addSpacer(6);
 
       const pt = (state.dailyDone && state.dailyDone.pointAfter) || "--";
+      const energyVal = (state.dailyDone && state.dailyDone.growthAfter) || "";
       const days =
         state.dailyDone && state.dailyDone.continueDays !== null && state.dailyDone.continueDays !== undefined
-          ? `${state.dailyDone.continueDays} 天`
+          ? `${state.dailyDone.continueDays}天`
           : "--";
-      const metric = widget.addText(`能量体 ${pt} · 连签 ${days}`);
+      const metricText = energyVal
+        ? `Co积分 ${pt} · 能量体 ${energyVal}`
+        : `Co积分 ${pt} · 连签 ${days}`;
+      const metric = widget.addText(metricText);
       metric.font = g.Font.mediumSystemFont(12);
       metric.textColor = new g.Color("#e2e8f0");
       widget.addSpacer(4);
 
-      const footerText =
+      const dateLabel =
         state.lastRun && state.lastRun.time
-          ? `最近运行: ${String(state.lastRun.date || getChinaDateKey(now))}`
-          : `业务日: ${getChinaDateKey(now)}`;
+          ? String(state.lastRun.date || getChinaDateKey(now))
+          : getChinaDateKey(now);
+      const footerText = energyVal
+        ? `连签 ${days} · ${dateLabel}`
+        : state.lastRun && state.lastRun.time
+        ? `最近运行: ${dateLabel}`
+        : `业务日: ${dateLabel}`;
       const footer = widget.addText(footerText);
       footer.font = g.Font.systemFont(10);
       footer.textColor = new g.Color("#94a3b8");
@@ -4416,6 +4882,76 @@ await (async function (globalScope) {
       }
     }
 
+    async function runInteractiveSelfUpdate(g, { storage, httpRequest, redactor }) {
+      const cfg = storage.loadConfig();
+      const currentSource = cfg.updateUrl ? `自定义源（${cfg.updateUrl}）` : "官方默认源（GitHub Raw / jsDelivr）";
+      const choice = await showAlert(
+        g,
+        "在线更新脚本",
+        `当前更新源：${currentSource}\n更新仅覆盖脚本代码，已保存的密钥、Token 与推送配置全部保留。`,
+        [
+          "1. 🔄 立即检查并更新脚本",
+          "2. 🌐 设置自定义更新地址（留空恢复官方源）",
+        ],
+        "返回"
+      );
+      if (choice < 0) return false;
+
+      if (choice === 1) {
+        const nextUrl = await promptText(
+          g,
+          "自定义更新地址",
+          "可填写局域网调试地址（如 http://192.168.x.x:8765/dist/lynkco-scriptable.js）或自有仓库 Raw 链接；留空并保存即恢复官方默认源。",
+          "https://... 或 http://...",
+          cfg.updateUrl || "",
+          false
+        );
+        if (nextUrl === null) return false;
+        if (nextUrl && !/^https?:\/\//i.test(nextUrl)) {
+          await showAlert(g, "地址格式错误", "更新地址必须以 http:// 或 https:// 开头。");
+          return false;
+        }
+        storage.saveConfig({ ...cfg, updateUrl: nextUrl });
+        await showAlert(
+          g,
+          "已保存更新源",
+          nextUrl ? `已切换为自定义更新源：\n${nextUrl}` : "已恢复官方默认更新源（GitHub Raw / jsDelivr）。"
+        );
+        return false;
+      }
+
+      try {
+        const res = await checkAndSelfUpdateScript(g, {
+          config: cfg,
+          state: storage.loadState(),
+          saveState: (s) => storage.saveState(s),
+          httpRequest,
+          redactor,
+        });
+        const kb = Math.max(1, Math.round(res.bytes / 1024));
+        if (!res.updated) {
+          await showAlert(
+            g,
+            "已是最新版本",
+            `脚本「${res.scriptName}」已是最新（指纹 ${res.remoteHash}，约 ${kb} KB，位置 ${res.storageKind}）。\n更新源：${res.sourceName}${
+              res.fastCheck ? "（清单秒验命中，零流量下载）" : ""
+            }`
+          );
+          return false;
+        }
+        await showAlert(
+          g,
+          "脚本更新成功",
+          `已更新「${res.scriptName}」（${res.localHash || "旧版"} → ${res.remoteHash}，约 ${kb} KB，存储于 ${res.storageKind}）。\n更新源：${res.sourceName}\n\n` +
+            `旧版已自动备份且所有钥匙串密钥与凭据均已保留。点击「好」关闭当前窗口后，重新点击运行本脚本即生效！`
+        );
+        return true;
+      } catch (err) {
+        await showAlert(g, "在线更新失败", redactor.redactText(String(err.message || err)));
+        return false;
+      }
+    }
+
     async function runSetupWizard(g, { storage, httpRequest, fetchRange, sleep, redactor }) {
       const cfg = storage.loadConfig();
       const choice = await showAlert(
@@ -4552,14 +5088,17 @@ await (async function (globalScope) {
         };
 
         const pt = (state.dailyDone && state.dailyDone.pointAfter) || "--";
+        const energyVal = (state.dailyDone && state.dailyDone.growthAfter) || "";
         const days =
           state.dailyDone && state.dailyDone.continueDays !== null && state.dailyDone.continueDays !== undefined
-            ? `${state.dailyDone.continueDays} 天`
+            ? `${state.dailyDone.continueDays}天`
             : "--";
 
         addHeader(
           "领克自动签到 · iOS",
-          `${doneToday ? "✅ 今日已完成" : "⏳ 今日待签到"} ｜ 能量体 ${pt} ｜ 连签 ${days}`
+          `${doneToday ? "✅ 今日已完成" : "⏳ 今日待签到"} ｜ Co积分 ${pt}${
+            energyVal ? ` ｜ 能量体 ${energyVal}` : ""
+          } ｜ 连签 ${days}`
         );
 
         addItem(
@@ -4588,7 +5127,7 @@ await (async function (globalScope) {
         addItem("🔁 强制立即重跑", "忽略今日完成锁，适合调试验证", () => {
           pendingAction = "force";
         });
-        addItem("🔍 只读查验线上状态", "仅查积分与签到状态，绝不写操作", () => {
+        addItem("🔍 只读查验线上状态", "仅查 Co 积分、能量体与签到状态，绝不写操作", () => {
           pendingAction = "status";
         });
         addItem("🧪 离线 Dry-run 自检", "零网络校验密钥、状态机与签名头", () => {
@@ -4606,6 +5145,13 @@ await (async function (globalScope) {
         addItem("🗑️ 删除已保存的所有密钥", "彻底清空钥匙串中的签名密钥、Token 与推送密钥", () => {
           pendingAction = "clear-secrets";
         });
+        addItem(
+          "🔄 在线检查并更新脚本",
+          config.updateUrl ? `自定义源: ${config.updateUrl}` : "官方 GitHub / jsDelivr 一键覆写更新，保留全部密钥",
+          () => {
+            pendingAction = "self-update";
+          }
+        );
         addItem("📋 复制脱敏诊断报告", "已自动剔除全部密钥/Token，可安全发 Issue 排错", () => {
           pendingAction = "diag";
         });
@@ -4648,12 +5194,16 @@ await (async function (globalScope) {
               httpRequest,
               sleep,
             });
+            const coPoints = extractPoint(st.energy || {});
+            const [growthLevel, energyVal] = extractGrowth(st.growth || {});
+            const cDays =
+              (st.continueInfo && st.continueInfo.data && st.continueInfo.data.continueDays) ?? "?";
             await showAlert(
               g,
               "线上只读状态",
-              `今日签到：${st.alreadySigned ? "已签到" : "未签到"}\n能量体：${
-                (st.energy && st.energy.data && st.energy.data.point) ?? "?"
-              }\n连续签到：${(st.continueInfo && st.continueInfo.data && st.continueInfo.data.continueDays) ?? "?"} 天`
+              `今日签到：${st.alreadySigned ? "已签到" : "未签到"}\nCo 积分：${coPoints}\n能量体：${energyVal}${
+                growthLevel && growthLevel !== "?" ? `（${growthLevel}）` : ""
+              }\n连续签到：${cDays} 天`
             );
           } catch (err) {
             await showAlert(g, "查验失败", redactor.redactText(String(err.message || err)));
@@ -4669,6 +5219,12 @@ await (async function (globalScope) {
           await showAlert(g, "已清除", "今日完成锁已重置。");
         } else if (pendingAction === "clear-secrets") {
           await confirmAndClearAllSecrets(g, storage);
+        } else if (pendingAction === "self-update") {
+          const updated = await runInteractiveSelfUpdate(g, { storage, httpRequest, redactor });
+          if (updated) {
+            keepOpen = false;
+            break;
+          }
         } else if (pendingAction === "diag") {
           const diag = redactor.maskSensitive({
             generatedAt: new Date().toISOString(),
@@ -4745,6 +5301,18 @@ await (async function (globalScope) {
         } else if (param.mode === "clear-secrets") {
           storage.clearAllSecrets();
           output = { ok: true, mode: "clear-secrets", message: "已删除钥匙串中保存的所有密钥与凭据" };
+        } else if (param.mode === "update") {
+          try {
+            output = await checkAndSelfUpdateScript(g, {
+              config,
+              state,
+              saveState: (s) => storage.saveState(s),
+              httpRequest,
+              redactor,
+            });
+          } catch (err) {
+            output = { ok: false, mode: "update", error: redactor.redactText(String(err.message || err)) };
+          }
         } else if (param.mode === "fetch-secrets") {
           try {
             const res = await fetchAppSecretsFromOfficialApk({
@@ -4786,11 +5354,16 @@ await (async function (globalScope) {
               httpRequest,
               sleep,
             });
+            const coPoints = (res.energy && res.energy.data && res.energy.data.point) ?? null;
+            const [growthLevel, energyVal] = extractGrowth(res.growth || {});
             output = {
               ok: true,
               mode: "status",
               alreadySigned: res.alreadySigned,
-              point: (res.energy && res.energy.data && res.energy.data.point) ?? null,
+              point: coPoints,
+              coPoints,
+              energy: energyVal !== "?" ? energyVal : null,
+              level: growthLevel !== "?" ? growthLevel : null,
               continueDays:
                 (res.continueInfo && res.continueInfo.data && res.continueInfo.data.continueDays) ?? null,
             };
@@ -4837,7 +5410,7 @@ await (async function (globalScope) {
       return { mode: "app" };
     }
 
-    return { KEYCHAIN_CONFIG_KEY, KEYCHAIN_STATE_KEY, SUMMARY_FILE_NAME, defaultScriptableConfig, parseShortcutParam, createScriptableStorage, createScriptableSleep, mergeImportedScriptableConfig, createScriptableHttp, createScriptableBinaryRangeFetcher, sendScriptableLocalNotification, buildHomeWidget, runScriptableMain };
+    return { KEYCHAIN_CONFIG_KEY, KEYCHAIN_STATE_KEY, SUMMARY_FILE_NAME, BACKUP_FILE_NAME, DEFAULT_UPDATE_URLS, defaultScriptableConfig, parseShortcutParam, createScriptableStorage, createScriptableSleep, mergeImportedScriptableConfig, createScriptableHttp, createScriptableBinaryRangeFetcher, validateRemoteScriptableBundle, checkAndSelfUpdateScript, sendScriptableLocalNotification, buildHomeWidget, runScriptableMain };
   })();
 
   const __entry = __m["hosts/scriptable_app.js"];

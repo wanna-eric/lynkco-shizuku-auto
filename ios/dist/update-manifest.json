@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "version": "1.0.0-beta.1",
+  "scriptFile": "lynkco-scriptable.js",
+  "sha256": "8b3992889a4e42f335804ff6ee3998d5d3786a992cb56965eb29bdfd49cdee0d",
+  "bytes": 198137,
+  "mirrors": [
+    {
+      "id": "cnb-cn",
+      "name": "腾讯 CNB 镜像（国内骨干直连）",
+      "region": "cn",
+      "scriptUrl": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/git/raw/master/ios/dist/lynkco-scriptable.js",
+      "manifestUrl": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/git/raw/master/ios/dist/update-manifest.json"
+    },
+    {
+      "id": "gitcode-cn",
+      "name": "GitCode 镜像（国内直连）",
+      "region": "cn",
+      "scriptUrl": "https://raw.gitcode.com/zzziao/lynkco-shizuku-auto/raw/master/ios/dist/lynkco-scriptable.js",
+      "manifestUrl": "https://raw.gitcode.com/zzziao/lynkco-shizuku-auto/raw/master/ios/dist/update-manifest.json"
+    },
+    {
+      "id": "jsdelivr-fastly",
+      "name": "jsDelivr Fastly 节点",
+      "region": "global",
+      "scriptUrl": "https://fastly.jsdelivr.net/gh/zimiaonei/lynkco-shizuku-auto@master/ios/dist/lynkco-scriptable.js",
+      "manifestUrl": "https://fastly.jsdelivr.net/gh/zimiaonei/lynkco-shizuku-auto@master/ios/dist/update-manifest.json"
+    },
+    {
+      "id": "jsdelivr-testingcf",
+      "name": "jsDelivr Cloudflare 节点",
+      "region": "global",
+      "scriptUrl": "https://testingcf.jsdelivr.net/gh/zimiaonei/lynkco-shizuku-auto@master/ios/dist/lynkco-scriptable.js",
+      "manifestUrl": "https://testingcf.jsdelivr.net/gh/zimiaonei/lynkco-shizuku-auto@master/ios/dist/update-manifest.json"
+    },
+    {
+      "id": "jsdelivr-gcore",
+      "name": "jsDelivr Gcore 节点",
+      "region": "global",
+      "scriptUrl": "https://gcore.jsdelivr.net/gh/zimiaonei/lynkco-shizuku-auto@master/ios/dist/lynkco-scriptable.js",
+      "manifestUrl": "https://gcore.jsdelivr.net/gh/zimiaonei/lynkco-shizuku-auto@master/ios/dist/update-manifest.json"
+    },
+    {
+      "id": "edgeone-global",
+      "name": "腾讯云 EdgeOne Makers（海外边缘）",
+      "region": "global",
+      "scriptUrl": "https://lynkco-shizuku-auto-968pvuum.edgeone.run/dist/lynkco-scriptable.js",
+      "manifestUrl": "https://lynkco-shizuku-auto-968pvuum.edgeone.run/dist/update-manifest.json"
+    },
+    {
+      "id": "github-raw",
+      "name": "GitHub Raw 官方源",
+      "region": "global",
+      "scriptUrl": "https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/dist/lynkco-scriptable.js",
+      "manifestUrl": "https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/dist/update-manifest.json"
+    },
+    {
+      "id": "jsdelivr-cdn",
+      "name": "jsDelivr 默认智能节点",
+      "region": "global",
+      "scriptUrl": "https://cdn.jsdelivr.net/gh/zimiaonei/lynkco-shizuku-auto@master/ios/dist/lynkco-scriptable.js",
+      "manifestUrl": "https://cdn.jsdelivr.net/gh/zimiaonei/lynkco-shizuku-auto@master/ios/dist/update-manifest.json"
+    }
+  ]
+}

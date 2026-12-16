@@ -14,8 +14,14 @@ import {
   applyCapturedOrLoginCredentials,
   buildGeetestMobileHtml,
 } from "../core/client.js";
-import { base64ToBytes, randomDeviceId16 } from "../core/crypto.js";
+import { base64ToBytes, randomDeviceId16, sha256Hex } from "../core/crypto.js";
 import { fetchAppSecretsFromOfficialApk } from "../core/keyvault.js";
+import {
+  UPDATE_MANIFEST_FILENAME,
+  UPDATE_SCRIPT_FILENAME,
+  getEnabledUpdateMirrors,
+} from "../core/mirrors.js";
+import { extractGrowth, extractPoint } from "../core/notify.js";
 import { createRedactor } from "../core/redact.js";
 import { runDailyWorkflow, runDryRun, runStatusOnly } from "../core/runner.js";
 import {
@@ -30,6 +36,8 @@ import {
 export const KEYCHAIN_CONFIG_KEY = "lynkco_ios_scriptable_config_v1";
 export const KEYCHAIN_STATE_KEY = "lynkco_ios_scriptable_state_v1";
 export const SUMMARY_FILE_NAME = "lynkco_ios_widget_summary.json";
+export const BACKUP_FILE_NAME = "lynkco_ios_scriptable_backup.bak";
+export const DEFAULT_UPDATE_URLS = getEnabledUpdateMirrors().map((m) => m.scriptUrl);
 
 export function defaultScriptableConfig() {
   return {
@@ -41,6 +49,7 @@ export function defaultScriptableConfig() {
     nativeAppSecret: "",
     nativeAppCode: "",
     loginAppCode: "",
+    updateUrl: "",
     doShare: true,
     skipIfDone: true,
     notifyOnSkip: false,
@@ -233,6 +242,7 @@ export function mergeImportedScriptableConfig(currentConfig, rawImported) {
     feishuWebhook: "飞书 Webhook",
     dingtalkWebhook: "钉钉 Webhook",
     wecomWebhook: "企微 Webhook",
+    updateUrl: "自定义更新地址",
     doShare: "每日分享开关",
     skipIfDone: "当日防重锁",
     notifyOnSkip: "跳过通知开关",
@@ -332,6 +342,314 @@ export function createScriptableBinaryRangeFetcher(g = globalThis) {
   };
 }
 
+/**
+ * 校验远端拉取的 Scriptable 脚本内容是否合法且语法无误（防止 404/HTML/截断内容破坏本地脚本）。
+ */
+export function validateRemoteScriptableBundle(code) {
+  const normalized = String(code ?? "").replace(/\r\n/g, "\n");
+  if (normalized.length < 20000) {
+    throw new Error(`远端内容过短（${normalized.length} 字节），疑似错误页或下载截断`);
+  }
+  if (!normalized.startsWith("// Variables used by Scriptable.")) {
+    throw new Error("远端内容缺少 Scriptable 文件头标记，已拒绝覆写");
+  }
+  if (!normalized.includes("Lynk & Co iOS Auto") || !normalized.includes("runScriptableMain")) {
+    throw new Error("远端内容不是领克自动签到 Scriptable 发行包，已拒绝覆写");
+  }
+  try {
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+    new AsyncFunction(normalized);
+  } catch (err) {
+    throw new Error(`远端脚本语法校验失败，已拒绝覆写: ${err && err.message ? err.message : err}`);
+  }
+  return normalized;
+}
+
+function resolveSelfScriptTarget(g = globalThis) {
+  if (!g.FileManager || !g.Script || typeof g.Script.name !== "function") {
+    throw new Error("当前环境缺少 Scriptable FileManager / Script.name 接口，无法定位本脚本文件");
+  }
+  const scriptName = String(g.Script.name() || "").trim();
+  if (!scriptName) {
+    throw new Error("无法获取当前脚本名称，请先保存脚本后再尝试在线更新");
+  }
+  const fileName = scriptName.endsWith(".js") ? scriptName : `${scriptName}.js`;
+  const managers = [];
+  if (typeof g.FileManager.iCloud === "function") {
+    try {
+      managers.push({ kind: "iCloud", fm: g.FileManager.iCloud() });
+    } catch {
+      // 未开启 iCloud Drive 时回退本地存储
+    }
+  }
+  if (typeof g.FileManager.local === "function") {
+    try {
+      managers.push({ kind: "local", fm: g.FileManager.local() });
+    } catch {
+      // 忽略异常
+    }
+  }
+
+  for (const item of managers) {
+    const { fm, kind } = item;
+    if (!fm || typeof fm.documentsDirectory !== "function" || typeof fm.joinPath !== "function") {
+      continue;
+    }
+    const targetPath = fm.joinPath(fm.documentsDirectory(), fileName);
+    if (typeof fm.fileExists === "function" && fm.fileExists(targetPath)) {
+      return { fm, kind, targetPath, scriptName };
+    }
+  }
+
+  if (managers.length > 0) {
+    const first = managers[0];
+    return {
+      fm: first.fm,
+      kind: first.kind,
+      targetPath: first.fm.joinPath(first.fm.documentsDirectory(), fileName),
+      scriptName,
+    };
+  }
+  throw new Error("未找到可用的 Scriptable 存储目录");
+}
+
+function appendCacheBuster(url) {
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}_ts=${Date.now()}`;
+}
+
+function deriveManifestUrl(scriptUrl) {
+  const clean = String(scriptUrl || "").split("?")[0];
+  if (clean.endsWith(`/${UPDATE_SCRIPT_FILENAME}`)) {
+    return `${clean.slice(0, -UPDATE_SCRIPT_FILENAME.length)}${UPDATE_MANIFEST_FILENAME}`;
+  }
+  return "";
+}
+
+function buildUpdateCandidates(config = {}, state = null) {
+  const customUrl = String(config.updateUrl || "").trim();
+  if (customUrl) {
+    return [
+      {
+        id: "custom",
+        name: "自定义更新源",
+        region: "custom",
+        scriptUrl: customUrl,
+        manifestUrl: deriveManifestUrl(customUrl),
+      },
+    ];
+  }
+  const mirrors = getEnabledUpdateMirrors();
+  const lastGood = String(state && state.meta && state.meta.lastGoodUpdateUrl ? state.meta.lastGoodUpdateUrl : "").trim();
+  if (!lastGood) {
+    return mirrors;
+  }
+  const idx = mirrors.findIndex((m) => m.scriptUrl === lastGood);
+  if (idx <= 0) {
+    return mirrors;
+  }
+  const reordered = [...mirrors];
+  const [promoted] = reordered.splice(idx, 1);
+  reordered.unshift(promoted);
+  return reordered;
+}
+
+/**
+ * 在线检查并覆写当前 Scriptable 脚本文件（高冗余多源故障切换 + Manifest SHA-256 校验 + 写前备份回滚 + 保留全部 Keychain 密钥）。
+ */
+export async function checkAndSelfUpdateScript(
+  g = globalThis,
+  { config = {}, state = null, saveState = null, httpRequest, redactor = null } = {}
+) {
+  const target = resolveSelfScriptTarget(g);
+  let localCode = "";
+  try {
+    if (
+      typeof target.fm.fileExists === "function" &&
+      target.fm.fileExists(target.targetPath)
+    ) {
+      if (
+        typeof target.fm.isFileStoredIniCloud === "function" &&
+        target.fm.isFileStoredIniCloud(target.targetPath) &&
+        typeof target.fm.downloadFileFromiCloud === "function"
+      ) {
+        await target.fm.downloadFileFromiCloud(target.targetPath);
+      }
+      if (typeof target.fm.readString === "function") {
+        localCode = String(target.fm.readString(target.targetPath) || "").replace(/\r\n/g, "\n");
+      }
+    }
+  } catch {
+    localCode = "";
+  }
+
+  const localFullHash = localCode ? sha256Hex(localCode) : "";
+  const localHash = localFullHash ? localFullHash.slice(0, 8) : "";
+
+  const candidates = buildUpdateCandidates(config, state);
+  const seenUrls = new Set(candidates.map((c) => c.scriptUrl));
+  const errors = [];
+  let remoteCode = "";
+  let remoteFullHash = "";
+  let matchedMirror = null;
+  let fastChecked = false;
+  let remoteBytes = 0;
+
+  const persistLastGood = async (mirror) => {
+    if (typeof saveState !== "function" || !mirror || !mirror.scriptUrl || mirror.id === "custom") {
+      return;
+    }
+    try {
+      const nextState = normalizeState(state);
+      if (nextState.meta.lastGoodUpdateUrl !== mirror.scriptUrl) {
+        nextState.meta.lastGoodUpdateUrl = mirror.scriptUrl;
+        await saveState(nextState);
+      }
+    } catch {
+      // 记忆最快源失败不影响更新主结果
+    }
+  };
+
+  for (let i = 0; i < candidates.length; i++) {
+    const mirror = candidates[i];
+    try {
+      let expectedSha256 = "";
+      if (mirror.manifestUrl) {
+        try {
+          const mResp = await httpRequest({
+            method: "GET",
+            url: appendCacheBuster(mirror.manifestUrl),
+            headers: { "Cache-Control": "no-cache" },
+            timeoutMs: 8000,
+          });
+          if (mResp.status >= 200 && mResp.status < 300) {
+            const manifest = mResp.json || (mResp.text ? JSON.parse(mResp.text) : null);
+            if (
+              manifest &&
+              manifest.schemaVersion === 1 &&
+              typeof manifest.sha256 === "string" &&
+              /^[0-9a-f]{64}$/i.test(manifest.sha256)
+            ) {
+              expectedSha256 = manifest.sha256.toLowerCase();
+              remoteBytes = Number(manifest.bytes) || 0;
+              // 动态吸收清单里新增的官方 HTTPS 镜像（仅在未指定自定义源时）
+              if (mirror.id !== "custom" && Array.isArray(manifest.mirrors)) {
+                for (const extra of manifest.mirrors) {
+                  const u = String((extra && extra.scriptUrl) || "").trim();
+                  if (!u || !/^https:\/\//i.test(u) || seenUrls.has(u)) continue;
+                  seenUrls.add(u);
+                  candidates.push({
+                    id: String(extra.id || u),
+                    name: String(extra.name || extra.id || u),
+                    region: extra.region === "cn" ? "cn" : "global",
+                    scriptUrl: u,
+                    manifestUrl: String(extra.manifestUrl || deriveManifestUrl(u)),
+                  });
+                }
+              }
+              if (localFullHash && localFullHash === expectedSha256) {
+                matchedMirror = mirror;
+                remoteFullHash = expectedSha256;
+                fastChecked = true;
+                break;
+              }
+            }
+          }
+        } catch {
+          // Manifest 不可用时降级为直接拉取脚本 + 5 层语法校验
+        }
+      }
+
+      const resp = await httpRequest({
+        method: "GET",
+        url: appendCacheBuster(mirror.scriptUrl),
+        headers: { "Cache-Control": "no-cache" },
+        timeoutMs: 12000,
+      });
+      if (resp.status < 200 || resp.status >= 300) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      const validated = validateRemoteScriptableBundle(resp.text);
+      const actualSha256 = sha256Hex(validated);
+      if (expectedSha256 && actualSha256 !== expectedSha256) {
+        throw new Error(
+          `SHA-256 校验不一致（清单 ${expectedSha256.slice(0, 8)} != 脚本 ${actualSha256.slice(0, 8)}，可能为 CDN 缓存同步中）`
+        );
+      }
+      remoteCode = validated;
+      remoteFullHash = actualSha256;
+      remoteBytes = validated.length;
+      matchedMirror = mirror;
+      break;
+    } catch (err) {
+      const msg = redactor ? redactor.redactText(String(err.message || err)) : String(err.message || err);
+      errors.push(`[${mirror.name}] ${msg}`);
+    }
+  }
+
+  if (!matchedMirror) {
+    throw new Error(
+      `全部 ${candidates.length} 个更新源均拉取失败：\n${errors.join("\n")}\n\n提示：若当前国内网络屏蔽全部 GitHub/jsDelivr 节点，请开启代理后重试，或在「2. 设置自定义更新地址」填入国内镜像或本机局域网地址（http://192.168.x.x:8765/dist/lynkco-scriptable.js）。`
+    );
+  }
+
+  await persistLastGood(matchedMirror);
+
+  const remoteHash = remoteFullHash.slice(0, 8);
+  if (fastChecked || (localFullHash && localFullHash === remoteFullHash)) {
+    return {
+      ok: true,
+      updated: false,
+      fastCheck: fastChecked,
+      sourceName: matchedMirror.name,
+      sourceUrl: matchedMirror.scriptUrl,
+      storageKind: target.kind,
+      scriptName: target.scriptName,
+      localHash,
+      remoteHash,
+      bytes: remoteBytes || localCode.length,
+    };
+  }
+
+  // 写入前备份旧版脚本（非 .js 扩展名，避免在 Scriptable 列表中出现重复条目），写失败自动回滚
+  const backupPath =
+    typeof target.fm.documentsDirectory === "function" && typeof target.fm.joinPath === "function"
+      ? target.fm.joinPath(target.fm.documentsDirectory(), BACKUP_FILE_NAME)
+      : "";
+  if (localCode && backupPath) {
+    try {
+      target.fm.writeString(backupPath, localCode);
+    } catch {
+      // 备份失败不阻断，但保留内存中的 localCode 供回滚
+    }
+  }
+  try {
+    target.fm.writeString(target.targetPath, remoteCode);
+  } catch (writeErr) {
+    if (localCode) {
+      try {
+        target.fm.writeString(target.targetPath, localCode);
+      } catch {
+        // 忽略回滚二次异常
+      }
+    }
+    throw new Error(`写入新版脚本失败（已尝试保留旧版）: ${writeErr && writeErr.message ? writeErr.message : writeErr}`);
+  }
+
+  return {
+    ok: true,
+    updated: true,
+    fastCheck: false,
+    sourceName: matchedMirror.name,
+    sourceUrl: matchedMirror.scriptUrl,
+    storageKind: target.kind,
+    scriptName: target.scriptName,
+    localHash,
+    remoteHash,
+    bytes: remoteCode.length,
+  };
+}
+
 export async function sendScriptableLocalNotification(g, title, body) {
   if (typeof g.Notification === "undefined") {
     return;
@@ -377,19 +695,28 @@ export function buildHomeWidget(g, { config, state, now = new Date() }) {
   widget.addSpacer(6);
 
   const pt = (state.dailyDone && state.dailyDone.pointAfter) || "--";
+  const energyVal = (state.dailyDone && state.dailyDone.growthAfter) || "";
   const days =
     state.dailyDone && state.dailyDone.continueDays !== null && state.dailyDone.continueDays !== undefined
-      ? `${state.dailyDone.continueDays} 天`
+      ? `${state.dailyDone.continueDays}天`
       : "--";
-  const metric = widget.addText(`能量体 ${pt} · 连签 ${days}`);
+  const metricText = energyVal
+    ? `Co积分 ${pt} · 能量体 ${energyVal}`
+    : `Co积分 ${pt} · 连签 ${days}`;
+  const metric = widget.addText(metricText);
   metric.font = g.Font.mediumSystemFont(12);
   metric.textColor = new g.Color("#e2e8f0");
   widget.addSpacer(4);
 
-  const footerText =
+  const dateLabel =
     state.lastRun && state.lastRun.time
-      ? `最近运行: ${String(state.lastRun.date || getChinaDateKey(now))}`
-      : `业务日: ${getChinaDateKey(now)}`;
+      ? String(state.lastRun.date || getChinaDateKey(now))
+      : getChinaDateKey(now);
+  const footerText = energyVal
+    ? `连签 ${days} · ${dateLabel}`
+    : state.lastRun && state.lastRun.time
+    ? `最近运行: ${dateLabel}`
+    : `业务日: ${dateLabel}`;
   const footer = widget.addText(footerText);
   footer.font = g.Font.systemFont(10);
   footer.textColor = new g.Color("#94a3b8");
@@ -618,6 +945,76 @@ async function runOneTapFetchAppSecrets(g, { storage, httpRequest, fetchRange, s
   }
 }
 
+async function runInteractiveSelfUpdate(g, { storage, httpRequest, redactor }) {
+  const cfg = storage.loadConfig();
+  const currentSource = cfg.updateUrl ? `自定义源（${cfg.updateUrl}）` : "官方默认源（GitHub Raw / jsDelivr）";
+  const choice = await showAlert(
+    g,
+    "在线更新脚本",
+    `当前更新源：${currentSource}\n更新仅覆盖脚本代码，已保存的密钥、Token 与推送配置全部保留。`,
+    [
+      "1. 🔄 立即检查并更新脚本",
+      "2. 🌐 设置自定义更新地址（留空恢复官方源）",
+    ],
+    "返回"
+  );
+  if (choice < 0) return false;
+
+  if (choice === 1) {
+    const nextUrl = await promptText(
+      g,
+      "自定义更新地址",
+      "可填写局域网调试地址（如 http://192.168.x.x:8765/dist/lynkco-scriptable.js）或自有仓库 Raw 链接；留空并保存即恢复官方默认源。",
+      "https://... 或 http://...",
+      cfg.updateUrl || "",
+      false
+    );
+    if (nextUrl === null) return false;
+    if (nextUrl && !/^https?:\/\//i.test(nextUrl)) {
+      await showAlert(g, "地址格式错误", "更新地址必须以 http:// 或 https:// 开头。");
+      return false;
+    }
+    storage.saveConfig({ ...cfg, updateUrl: nextUrl });
+    await showAlert(
+      g,
+      "已保存更新源",
+      nextUrl ? `已切换为自定义更新源：\n${nextUrl}` : "已恢复官方默认更新源（GitHub Raw / jsDelivr）。"
+    );
+    return false;
+  }
+
+  try {
+    const res = await checkAndSelfUpdateScript(g, {
+      config: cfg,
+      state: storage.loadState(),
+      saveState: (s) => storage.saveState(s),
+      httpRequest,
+      redactor,
+    });
+    const kb = Math.max(1, Math.round(res.bytes / 1024));
+    if (!res.updated) {
+      await showAlert(
+        g,
+        "已是最新版本",
+        `脚本「${res.scriptName}」已是最新（指纹 ${res.remoteHash}，约 ${kb} KB，位置 ${res.storageKind}）。\n更新源：${res.sourceName}${
+          res.fastCheck ? "（清单秒验命中，零流量下载）" : ""
+        }`
+      );
+      return false;
+    }
+    await showAlert(
+      g,
+      "脚本更新成功",
+      `已更新「${res.scriptName}」（${res.localHash || "旧版"} → ${res.remoteHash}，约 ${kb} KB，存储于 ${res.storageKind}）。\n更新源：${res.sourceName}\n\n` +
+        `旧版已自动备份且所有钥匙串密钥与凭据均已保留。点击「好」关闭当前窗口后，重新点击运行本脚本即生效！`
+    );
+    return true;
+  } catch (err) {
+    await showAlert(g, "在线更新失败", redactor.redactText(String(err.message || err)));
+    return false;
+  }
+}
+
 async function runSetupWizard(g, { storage, httpRequest, fetchRange, sleep, redactor }) {
   const cfg = storage.loadConfig();
   const choice = await showAlert(
@@ -754,14 +1151,17 @@ async function presentDashboard(g, { storage, httpRequest, fetchRange, sleep, re
     };
 
     const pt = (state.dailyDone && state.dailyDone.pointAfter) || "--";
+    const energyVal = (state.dailyDone && state.dailyDone.growthAfter) || "";
     const days =
       state.dailyDone && state.dailyDone.continueDays !== null && state.dailyDone.continueDays !== undefined
-        ? `${state.dailyDone.continueDays} 天`
+        ? `${state.dailyDone.continueDays}天`
         : "--";
 
     addHeader(
       "领克自动签到 · iOS",
-      `${doneToday ? "✅ 今日已完成" : "⏳ 今日待签到"} ｜ 能量体 ${pt} ｜ 连签 ${days}`
+      `${doneToday ? "✅ 今日已完成" : "⏳ 今日待签到"} ｜ Co积分 ${pt}${
+        energyVal ? ` ｜ 能量体 ${energyVal}` : ""
+      } ｜ 连签 ${days}`
     );
 
     addItem(
@@ -790,7 +1190,7 @@ async function presentDashboard(g, { storage, httpRequest, fetchRange, sleep, re
     addItem("🔁 强制立即重跑", "忽略今日完成锁，适合调试验证", () => {
       pendingAction = "force";
     });
-    addItem("🔍 只读查验线上状态", "仅查积分与签到状态，绝不写操作", () => {
+    addItem("🔍 只读查验线上状态", "仅查 Co 积分、能量体与签到状态，绝不写操作", () => {
       pendingAction = "status";
     });
     addItem("🧪 离线 Dry-run 自检", "零网络校验密钥、状态机与签名头", () => {
@@ -808,6 +1208,13 @@ async function presentDashboard(g, { storage, httpRequest, fetchRange, sleep, re
     addItem("🗑️ 删除已保存的所有密钥", "彻底清空钥匙串中的签名密钥、Token 与推送密钥", () => {
       pendingAction = "clear-secrets";
     });
+    addItem(
+      "🔄 在线检查并更新脚本",
+      config.updateUrl ? `自定义源: ${config.updateUrl}` : "官方 GitHub / jsDelivr 一键覆写更新，保留全部密钥",
+      () => {
+        pendingAction = "self-update";
+      }
+    );
     addItem("📋 复制脱敏诊断报告", "已自动剔除全部密钥/Token，可安全发 Issue 排错", () => {
       pendingAction = "diag";
     });
@@ -850,12 +1257,16 @@ async function presentDashboard(g, { storage, httpRequest, fetchRange, sleep, re
           httpRequest,
           sleep,
         });
+        const coPoints = extractPoint(st.energy || {});
+        const [growthLevel, energyVal] = extractGrowth(st.growth || {});
+        const cDays =
+          (st.continueInfo && st.continueInfo.data && st.continueInfo.data.continueDays) ?? "?";
         await showAlert(
           g,
           "线上只读状态",
-          `今日签到：${st.alreadySigned ? "已签到" : "未签到"}\n能量体：${
-            (st.energy && st.energy.data && st.energy.data.point) ?? "?"
-          }\n连续签到：${(st.continueInfo && st.continueInfo.data && st.continueInfo.data.continueDays) ?? "?"} 天`
+          `今日签到：${st.alreadySigned ? "已签到" : "未签到"}\nCo 积分：${coPoints}\n能量体：${energyVal}${
+            growthLevel && growthLevel !== "?" ? `（${growthLevel}）` : ""
+          }\n连续签到：${cDays} 天`
         );
       } catch (err) {
         await showAlert(g, "查验失败", redactor.redactText(String(err.message || err)));
@@ -871,6 +1282,12 @@ async function presentDashboard(g, { storage, httpRequest, fetchRange, sleep, re
       await showAlert(g, "已清除", "今日完成锁已重置。");
     } else if (pendingAction === "clear-secrets") {
       await confirmAndClearAllSecrets(g, storage);
+    } else if (pendingAction === "self-update") {
+      const updated = await runInteractiveSelfUpdate(g, { storage, httpRequest, redactor });
+      if (updated) {
+        keepOpen = false;
+        break;
+      }
     } else if (pendingAction === "diag") {
       const diag = redactor.maskSensitive({
         generatedAt: new Date().toISOString(),
@@ -947,6 +1364,18 @@ export async function runScriptableMain(g = globalThis) {
     } else if (param.mode === "clear-secrets") {
       storage.clearAllSecrets();
       output = { ok: true, mode: "clear-secrets", message: "已删除钥匙串中保存的所有密钥与凭据" };
+    } else if (param.mode === "update") {
+      try {
+        output = await checkAndSelfUpdateScript(g, {
+          config,
+          state,
+          saveState: (s) => storage.saveState(s),
+          httpRequest,
+          redactor,
+        });
+      } catch (err) {
+        output = { ok: false, mode: "update", error: redactor.redactText(String(err.message || err)) };
+      }
     } else if (param.mode === "fetch-secrets") {
       try {
         const res = await fetchAppSecretsFromOfficialApk({
@@ -988,11 +1417,16 @@ export async function runScriptableMain(g = globalThis) {
           httpRequest,
           sleep,
         });
+        const coPoints = (res.energy && res.energy.data && res.energy.data.point) ?? null;
+        const [growthLevel, energyVal] = extractGrowth(res.growth || {});
         output = {
           ok: true,
           mode: "status",
           alreadySigned: res.alreadySigned,
-          point: (res.energy && res.energy.data && res.energy.data.point) ?? null,
+          point: coPoints,
+          coPoints,
+          energy: energyVal !== "?" ? energyVal : null,
+          level: growthLevel !== "?" ? growthLevel : null,
           continueDays:
             (res.continueInfo && res.continueInfo.data && res.continueInfo.data.continueDays) ?? null,
         };

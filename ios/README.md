@@ -6,7 +6,7 @@
 > [!NOTE]
 > 当前处于 **Beta 公开测试阶段**，对应 Release：[**`ios-v1.0.0-beta.1`（Pre-release）**](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/ios-v1.0.0-beta.1)。遇到任何问题或机型/客户端兼容差异，欢迎在 GitHub Issue 中反馈。
 
-无需 **Mac**、无需 **苹果开发者账号（99 美元/年）**、无需 **7 天掉签重装侧载 IPA**，也无需越狱或挂电脑——一套**零外部依赖的纯 JavaScript 协议引擎**，完整覆盖全部主流 iOS 运行宿主，锁屏后台即可每天静默完成 **领克每日签到、帖子分享上报、能量体变动统计与多渠道通知推送**。
+无需 **Mac**、无需 **苹果开发者账号（99 美元/年）**、无需 **7 天掉签重装侧载 IPA**，也无需越狱或挂电脑——一套**零外部依赖的纯 JavaScript 协议引擎**，完整覆盖全部主流 iOS 运行宿主，锁屏后台即可每天静默完成 **领克每日签到、帖子分享上报、Co 积分与能量体变动统计及多渠道通知推送**。
 
 ### 快速获取与远程订阅直链（Beta）
 
@@ -73,10 +73,17 @@
    - 再点 **`📱 短信 + 极验滑块登录（免抓包）`** 完成滑块与短信验证码登录。
 3. **方式 ②（从小火箭/代理端一键无损迁移，免重登）**：先在原代理控制台 `http://lynkco.auto/` 点 **「生成迁移 JSON → 一键复制迁移 JSON」**，关掉小火箭切回日常 VPN，再在 Scriptable 主页点 **「📥 从剪贴板一键导入配置」**。
 4. 先点击 **「🔍 只读查验线上状态」** 或 **「🧪 离线 Dry-run 自检」** 确认就绪，再点击 **「▶️ 立即执行每日任务」** 验证签到、分享与积分更新（如需清理敏感项，点 **`🗑️ 删除已保存的所有密钥`** 即可彻底移除钥匙串记录）。
+5. **后续在线一键更新（8 路跨 6 云高冗余 + SHA-256 校验，国内免代理秒更）**：
+   - 在 Scriptable 仪表盘点 **`🔄 在线检查并更新脚本`**，自动按「上次最快可用源 → **腾讯 CNB 国内直连** → **GitCode 国内直连** → jsDelivr（Fastly / Cloudflare / Gcore）→ 腾讯云 EdgeOne 海外边缘 → GitHub Raw → jsDelivr Default」快速故障切换；
+   - 国内直接下载脚本链接（免代理）：
+     - 腾讯 CNB：`https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/git/raw/master/ios/dist/lynkco-scriptable.js`
+     - GitCode：`https://raw.gitcode.com/zzziao/lynkco-shizuku-auto/raw/master/ios/dist/lynkco-scriptable.js`
+   - 更新前先拉取轻量 `ios/dist/update-manifest.json` 校验 SHA-256（已是最新零流量跳过；下载后核对 SHA-256 + 语法编译 + 写前 `.bak` 自动备份才覆写，完全保留钥匙串密钥与凭据）。
+   - 每次推送 GitHub `master` 后，工作流 [`.github/workflows/sync-ios-mirrors.yml`](../.github/workflows/sync-ios-mirrors.yml) 会先执行单测门禁，再自动同步 CNB / GitCode 镜像并刷新 jsDelivr 缓存；EdgeOne Makers 自动部署海外边缘节点（`https://lynkco-shizuku-auto-968pvuum.edgeone.run/dist/`；如需大陆直连可在 EdgeOne 绑定已备案自定义域名并填回 [`ios/src/core/mirrors.js`](src/core/mirrors.js)）。
 
 ### 3. 设置 iOS 桌面小组件（可选）
 1. 在 iPhone 桌面长按空白处 → 左上角 `+` → 搜索 **Scriptable** → 选择小号或中号小组件添加到桌面。
-2. 长按小组件 →「编辑小组件」→ Script 选择 **`领克自动签到`**，即可在桌面直接查看今日签到状态、能量体余额与连续签到天数。
+2. 长按小组件 →「编辑小组件」→ Script 选择 **`领克自动签到`**，即可在桌面直接查看今日签到状态、Co 积分、能量体与连续签到天数。
 
 ### 4. 设置每天自动定时执行（苹果自带「快捷指令」）
 1. 打开 iPhone 自带 **「快捷指令」** App → 底部 **「自动化」** → 右上角 `+` → 选择 **「特定时间」**。

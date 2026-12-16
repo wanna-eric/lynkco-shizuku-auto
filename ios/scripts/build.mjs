@@ -6,9 +6,15 @@
  * - 支持 `--check` 校验产物与源码是否完全同步（无脏漂移），以及 `--base-url <url>` 自定义脚本托管前缀。
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  UPDATE_MANIFEST_FILENAME,
+  UPDATE_SCRIPT_FILENAME,
+  getEnabledUpdateMirrors,
+} from "../src/core/mirrors.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -470,12 +476,11 @@ export function generateAllArtifacts(baseUrl = DEFAULT_REPO_RAW_BASE) {
  * Source: https://github.com/zimiaonei/lynkco-shizuku-auto
  */`;
 
-  const distFiles = {
-    "lynkco-scriptable.js": buildBundle({
-      entryRelPath: "hosts/scriptable_app.js",
-      headerComment: scriptableHeader,
-      topLevelAwait: true,
-      bootstrapCode: `  if (globalScope && globalScope.__LYNKCO_IOS_EXPORT_ONLY__) {
+  const scriptableBundle = buildBundle({
+    entryRelPath: "hosts/scriptable_app.js",
+    headerComment: scriptableHeader,
+    topLevelAwait: true,
+    bootstrapCode: `  if (globalScope && globalScope.__LYNKCO_IOS_EXPORT_ONLY__) {
     globalScope.__LYNKCO_IOS_BUNDLE__ = __entry;
     return;
   }
@@ -490,7 +495,44 @@ export function generateAllArtifacts(baseUrl = DEFAULT_REPO_RAW_BASE) {
       globalScope.Script.complete();
     }
   }`,
-    }),
+  });
+
+  const scriptableSha256 = crypto.createHash("sha256").update(scriptableBundle, "utf8").digest("hex");
+  const cleanBase = String(baseUrl || DEFAULT_REPO_RAW_BASE).replace(/\/+$/, "");
+  const isCustomBase = cleanBase !== DEFAULT_REPO_RAW_BASE;
+  const manifestMirrors = isCustomBase
+    ? [
+        {
+          id: "custom-base",
+          name: "当前分发源",
+          region: "cn",
+          scriptUrl: `${cleanBase}/dist/${UPDATE_SCRIPT_FILENAME}`,
+          manifestUrl: `${cleanBase}/dist/${UPDATE_MANIFEST_FILENAME}`,
+        },
+      ]
+    : getEnabledUpdateMirrors().map(({ id, name, region, scriptUrl, manifestUrl }) => ({
+        id,
+        name,
+        region,
+        scriptUrl,
+        manifestUrl,
+      }));
+  const updateManifestJson = `${JSON.stringify(
+    {
+      schemaVersion: 1,
+      version: VERSION,
+      scriptFile: UPDATE_SCRIPT_FILENAME,
+      sha256: scriptableSha256,
+      bytes: Buffer.byteLength(scriptableBundle, "utf8"),
+      mirrors: manifestMirrors,
+    },
+    null,
+    2
+  )}\n`;
+
+  const distFiles = {
+    "lynkco-scriptable.js": scriptableBundle,
+    "update-manifest.json": updateManifestJson,
     "lynkco-proxy-task.js": buildBundle({
       entryRelPath: "hosts/proxy_task.js",
       headerComment: proxyTaskHeader,
