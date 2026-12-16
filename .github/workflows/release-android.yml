@@ -58,7 +58,9 @@ jobs:
 
       - name: Run Android JVM unit test suite
         working-directory: android
-        run: ./gradlew testDebugUnitTest
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest
 
       - name: Decode permanent Release Keystore
         env:

@@ -1,0 +1,2 @@
+android/gradlew text eol=lf
+scripts/termux/*.sh text eol=lf
