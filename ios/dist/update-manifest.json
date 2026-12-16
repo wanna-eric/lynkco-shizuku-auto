@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "version": "1.0.0-beta.1",
   "scriptFile": "lynkco-scriptable.js",
-  "sha256": "8b3992889a4e42f335804ff6ee3998d5d3786a992cb56965eb29bdfd49cdee0d",
-  "bytes": 198137,
+  "sha256": "248d4159f2eff2d28720be8dd4039dcda8edafda534d5b443a58142714c08cfe",
+  "bytes": 198600,
   "mirrors": [
     {
       "id": "cnb-cn",
@@ -16,8 +16,15 @@
       "id": "gitcode-cn",
       "name": "GitCode 镜像（国内直连）",
       "region": "cn",
-      "scriptUrl": "https://raw.gitcode.com/zzziao/lynkco-shizuku-auto/raw/master/ios/dist/lynkco-scriptable.js",
-      "manifestUrl": "https://raw.gitcode.com/zzziao/lynkco-shizuku-auto/raw/master/ios/dist/update-manifest.json"
+      "scriptUrl": "https://api.gitcode.com/api/v5/repos/zzziao/lynkco-shizuku-auto/raw/ios/dist/lynkco-scriptable.js?ref=master",
+      "manifestUrl": "https://api.gitcode.com/api/v5/repos/zzziao/lynkco-shizuku-auto/raw/ios/dist/update-manifest.json?ref=master"
+    },
+    {
+      "id": "jsdelivr-cdn",
+      "name": "jsDelivr 默认智能节点",
+      "region": "global",
+      "scriptUrl": "https://cdn.jsdelivr.net/gh/zimiaonei/lynkco-shizuku-auto@master/ios/dist/lynkco-scriptable.js",
+      "manifestUrl": "https://cdn.jsdelivr.net/gh/zimiaonei/lynkco-shizuku-auto@master/ios/dist/update-manifest.json"
     },
     {
       "id": "jsdelivr-fastly",
@@ -53,13 +60,6 @@
       "region": "global",
       "scriptUrl": "https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/dist/lynkco-scriptable.js",
       "manifestUrl": "https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/dist/update-manifest.json"
-    },
-    {
-      "id": "jsdelivr-cdn",
-      "name": "jsDelivr 默认智能节点",
-      "region": "global",
-      "scriptUrl": "https://cdn.jsdelivr.net/gh/zimiaonei/lynkco-shizuku-auto@master/ios/dist/lynkco-scriptable.js",
-      "manifestUrl": "https://cdn.jsdelivr.net/gh/zimiaonei/lynkco-shizuku-auto@master/ios/dist/update-manifest.json"
     }
   ]
 }

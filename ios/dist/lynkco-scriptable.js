@@ -2855,7 +2855,8 @@ await (async function (globalScope) {
         id: "gitcode-cn",
         name: "GitCode 镜像（国内直连）",
         region: "cn",
-        baseUrl: "https://raw.gitcode.com/zzziao/lynkco-shizuku-auto/raw/master/ios/dist",
+        baseUrl: "https://api.gitcode.com/api/v5/repos/zzziao/lynkco-shizuku-auto/raw/ios/dist",
+        query: "ref=master",
         enabled: true,
       },
       {
@@ -2867,6 +2868,13 @@ await (async function (globalScope) {
       },
 
       // ---- 第二梯队：全球多云独立 CDN 与源站自动回退 ----
+      {
+        id: "jsdelivr-cdn",
+        name: "jsDelivr 默认智能节点",
+        region: "global",
+        baseUrl: "https://cdn.jsdelivr.net/gh/zimiaonei/lynkco-shizuku-auto@master/ios/dist",
+        enabled: true,
+      },
       {
         id: "jsdelivr-fastly",
         name: "jsDelivr Fastly 节点",
@@ -2902,25 +2910,29 @@ await (async function (globalScope) {
         baseUrl: "https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/dist",
         enabled: true,
       },
-      {
-        id: "jsdelivr-cdn",
-        name: "jsDelivr 默认智能节点",
-        region: "global",
-        baseUrl: "https://cdn.jsdelivr.net/gh/zimiaonei/lynkco-shizuku-auto@master/ios/dist",
-        enabled: true,
-      },
     ];
 
     function buildMirrorEntry(item) {
       const cleanBase = String(item.baseUrl || "").trim().replace(/\/+$/, "");
-      if (!cleanBase) return null;
+      const suffix = item.query ? `?${String(item.query).replace(/^\?/, "")}` : "";
+      const scriptUrl = item.scriptUrl
+        ? String(item.scriptUrl).trim()
+        : cleanBase
+          ? `${cleanBase}/${UPDATE_SCRIPT_FILENAME}${suffix}`
+          : "";
+      const manifestUrl = item.manifestUrl
+        ? String(item.manifestUrl).trim()
+        : cleanBase
+          ? `${cleanBase}/${UPDATE_MANIFEST_FILENAME}${suffix}`
+          : "";
+      if (!scriptUrl) return null;
       return {
-        id: String(item.id || cleanBase),
-        name: String(item.name || item.id || cleanBase),
+        id: String(item.id || scriptUrl),
+        name: String(item.name || item.id || scriptUrl),
         region: item.region === "cn" ? "cn" : "global",
         baseUrl: cleanBase,
-        scriptUrl: `${cleanBase}/${UPDATE_SCRIPT_FILENAME}`,
-        manifestUrl: `${cleanBase}/${UPDATE_MANIFEST_FILENAME}`,
+        scriptUrl,
+        manifestUrl,
       };
     }
 
@@ -4356,9 +4368,10 @@ await (async function (globalScope) {
     }
 
     function deriveManifestUrl(scriptUrl) {
-      const clean = String(scriptUrl || "").split("?")[0];
+      const [clean, query = ""] = String(scriptUrl || "").split("?");
       if (clean.endsWith(`/${UPDATE_SCRIPT_FILENAME}`)) {
-        return `${clean.slice(0, -UPDATE_SCRIPT_FILENAME.length)}${UPDATE_MANIFEST_FILENAME}`;
+        const base = `${clean.slice(0, -UPDATE_SCRIPT_FILENAME.length)}${UPDATE_MANIFEST_FILENAME}`;
+        return query ? `${base}?${query}` : base;
       }
       return "";
     }
@@ -4457,7 +4470,7 @@ await (async function (globalScope) {
                 method: "GET",
                 url: appendCacheBuster(mirror.manifestUrl),
                 headers: { "Cache-Control": "no-cache" },
-                timeoutMs: 8000,
+                timeoutMs: 10000,
               });
               if (mResp.status >= 200 && mResp.status < 300) {
                 const manifest = mResp.json || (mResp.text ? JSON.parse(mResp.text) : null);
@@ -4501,7 +4514,7 @@ await (async function (globalScope) {
             method: "GET",
             url: appendCacheBuster(mirror.scriptUrl),
             headers: { "Cache-Control": "no-cache" },
-            timeoutMs: 12000,
+            timeoutMs: 18000,
           });
           if (resp.status < 200 || resp.status >= 300) {
             throw new Error(`HTTP ${resp.status}`);

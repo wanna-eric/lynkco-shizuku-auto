@@ -426,7 +426,7 @@ test("Scriptable self-update validates syntax/headers, falls back across mirrors
   // 2) 合法远端脚本（第 1 源 SHA-256 错配自动拒收并回退第 2 源，同时写 .bak 备份并记忆最快源）
   assert.ok(DEFAULT_UPDATE_URLS.length >= 6);
   assert.ok(DEFAULT_UPDATE_URLS[0].includes("cnb.cool/zimiaonei/lynkco-shizuku-auto"));
-  assert.ok(DEFAULT_UPDATE_URLS[1].includes("raw.gitcode.com/zzziao/lynkco-shizuku-auto"));
+  assert.ok(DEFAULT_UPDATE_URLS[1].includes("api.gitcode.com/api/v5/repos/zzziao/lynkco-shizuku-auto/raw/ios/dist/lynkco-scriptable.js?ref=master"));
   const validRemoteV2 =
     "// Variables used by Scriptable.\n// Lynk & Co iOS Auto v2\nawait (async function(){ function runScriptableMain(){} })();\n" +
     "// pad\n".repeat(3500);
@@ -469,13 +469,13 @@ test("Scriptable self-update validates syntax/headers, falls back across mirrors
       if (url.includes("cnb.cool")) {
         return { status: 200, text: staleRemoteV1 };
       }
-      if (url.includes("raw.gitcode.com") && url.includes("update-manifest.json")) {
+      if (url.includes("api.gitcode.com") && url.includes("update-manifest.json")) {
         return {
           status: 200,
           text: JSON.stringify({ schemaVersion: 1, sha256: validSha256, bytes: validRemoteV2.length }),
         };
       }
-      if (url.includes("raw.gitcode.com")) {
+      if (url.includes("api.gitcode.com")) {
         return { status: 200, text: validRemoteV2 };
       }
       throw new Error("unexpected url");
@@ -500,7 +500,7 @@ test("Scriptable self-update validates syntax/headers, falls back across mirrors
     state: savedState,
     httpRequest: async ({ url }) => {
       fastCalls.push(url);
-      if (url.includes("raw.gitcode.com") && url.includes("update-manifest.json")) {
+      if (url.includes("api.gitcode.com") && url.includes("update-manifest.json")) {
         return {
           status: 200,
           text: JSON.stringify({ schemaVersion: 1, sha256: validSha256, bytes: validRemoteV2.length }),

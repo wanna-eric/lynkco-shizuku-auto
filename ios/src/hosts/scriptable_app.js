@@ -419,9 +419,10 @@ function appendCacheBuster(url) {
 }
 
 function deriveManifestUrl(scriptUrl) {
-  const clean = String(scriptUrl || "").split("?")[0];
+  const [clean, query = ""] = String(scriptUrl || "").split("?");
   if (clean.endsWith(`/${UPDATE_SCRIPT_FILENAME}`)) {
-    return `${clean.slice(0, -UPDATE_SCRIPT_FILENAME.length)}${UPDATE_MANIFEST_FILENAME}`;
+    const base = `${clean.slice(0, -UPDATE_SCRIPT_FILENAME.length)}${UPDATE_MANIFEST_FILENAME}`;
+    return query ? `${base}?${query}` : base;
   }
   return "";
 }
@@ -520,7 +521,7 @@ export async function checkAndSelfUpdateScript(
             method: "GET",
             url: appendCacheBuster(mirror.manifestUrl),
             headers: { "Cache-Control": "no-cache" },
-            timeoutMs: 8000,
+            timeoutMs: 10000,
           });
           if (mResp.status >= 200 && mResp.status < 300) {
             const manifest = mResp.json || (mResp.text ? JSON.parse(mResp.text) : null);
@@ -564,7 +565,7 @@ export async function checkAndSelfUpdateScript(
         method: "GET",
         url: appendCacheBuster(mirror.scriptUrl),
         headers: { "Cache-Control": "no-cache" },
-        timeoutMs: 12000,
+        timeoutMs: 18000,
       });
       if (resp.status < 200 || resp.status >= 300) {
         throw new Error(`HTTP ${resp.status}`);

@@ -74,10 +74,10 @@
 3. **方式 ②（从小火箭/代理端一键无损迁移，免重登）**：先在原代理控制台 `http://lynkco.auto/` 点 **「生成迁移 JSON → 一键复制迁移 JSON」**，关掉小火箭切回日常 VPN，再在 Scriptable 主页点 **「📥 从剪贴板一键导入配置」**。
 4. 先点击 **「🔍 只读查验线上状态」** 或 **「🧪 离线 Dry-run 自检」** 确认就绪，再点击 **「▶️ 立即执行每日任务」** 验证签到、分享与积分更新（如需清理敏感项，点 **`🗑️ 删除已保存的所有密钥`** 即可彻底移除钥匙串记录）。
 5. **后续在线一键更新（8 路跨 6 云高冗余 + SHA-256 校验，国内免代理秒更）**：
-   - 在 Scriptable 仪表盘点 **`🔄 在线检查并更新脚本`**，自动按「上次最快可用源 → **腾讯 CNB 国内直连** → **GitCode 国内直连** → jsDelivr（Fastly / Cloudflare / Gcore）→ 腾讯云 EdgeOne 海外边缘 → GitHub Raw → jsDelivr Default」快速故障切换；
+   - 在 Scriptable 仪表盘点 **`🔄 在线检查并更新脚本`**，自动按「上次最快可用源 → **腾讯 CNB 国内直连** → **GitCode 国内直连** → jsDelivr（默认智能 / Fastly / Cloudflare / Gcore）→ 腾讯云 EdgeOne 海外边缘 → GitHub Raw」快速故障切换；
    - 国内直接下载脚本链接（免代理）：
      - 腾讯 CNB：`https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/git/raw/master/ios/dist/lynkco-scriptable.js`
-     - GitCode：`https://raw.gitcode.com/zzziao/lynkco-shizuku-auto/raw/master/ios/dist/lynkco-scriptable.js`
+     - GitCode：`https://api.gitcode.com/api/v5/repos/zzziao/lynkco-shizuku-auto/raw/ios/dist/lynkco-scriptable.js?ref=master`
    - 更新前先拉取轻量 `ios/dist/update-manifest.json` 校验 SHA-256（已是最新零流量跳过；下载后核对 SHA-256 + 语法编译 + 写前 `.bak` 自动备份才覆写，完全保留钥匙串密钥与凭据）。
    - 每次推送 GitHub `master` 后，工作流 [`.github/workflows/sync-ios-mirrors.yml`](../.github/workflows/sync-ios-mirrors.yml) 会先执行单测门禁，再自动同步 CNB / GitCode 镜像并刷新 jsDelivr 缓存；EdgeOne Makers 自动部署海外边缘节点（`https://lynkco-shizuku-auto-968pvuum.edgeone.run/dist/`；如需大陆直连可在 EdgeOne 绑定已备案自定义域名并填回 [`ios/src/core/mirrors.js`](src/core/mirrors.js)）。
 
