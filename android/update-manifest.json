@@ -1,20 +1,20 @@
 {
   "schemaVersion": 1,
-  "versionCode": 5,
-  "versionName": "1.0.4",
+  "versionCode": 6,
+  "versionName": "1.1.0",
   "minSdk": 29,
-  "publishedAtIso": "2026-12-15T11:50:23Z",
-  "releaseNotes": "v1.0.4 稳定版基线（后续发布 v1.1.0+ 将由 Release CI 自动更新本清单并启用多镜像 OTA）。",
-  "apkFile": "lynkco-shizuku-auto-v1.0.4-arm64.apk",
-  "sha256": "79a143e3afbe805f372e47d836eaff2d5b25fa5dde030be7bb110e84e89d74f7",
-  "bytes": 77281693,
-  "certSha256": "",
+  "publishedAtIso": "2026-12-16T15:23:23Z",
+  "releaseNotes": "fix(ci): enforce LF line endings and +x mode on android/gradlew for Linux runners",
+  "apkFile": "lynkco-shizuku-auto-v1.1.0-arm64.apk",
+  "sha256": "6202009955e15d2170293c2ff220629f2e16dea0d2e73015cc3a9676f0779e52",
+  "bytes": 17590669,
+  "certSha256": "9770133efb966225605ee1e4f6f17b8c6a1ca9cfac6b2a2f0bf444d71cc17da1",
   "mirrors": [
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v1.0.4/lynkco-shizuku-auto-v1.0.4-arm64.apk"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/v1.1.0/lynkco-shizuku-auto-v1.1.0-arm64.apk"
     }
   ]
 }
