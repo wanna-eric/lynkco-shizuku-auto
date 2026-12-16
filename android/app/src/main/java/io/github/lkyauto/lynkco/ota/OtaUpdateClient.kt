@@ -2,12 +2,19 @@ package io.github.lkyauto.lynkco.ota
 
 import io.github.lkyauto.lynkco.state.SecretMasker
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
@@ -23,6 +30,21 @@ class OtaUpdateClient(
     private val json = Json {
         ignoreUnknownKeys = true
         coerceInputValues = true
+    }
+
+    private suspend fun <T> executeCancellable(call: Call, block: (Response) -> T): T = coroutineScope {
+        val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                call.cancel()
+            }
+        }
+        try {
+            call.execute().use(block)
+        } finally {
+            cancelWatcher.cancel()
+        }
     }
 
     suspend fun fetchManifest(): OtaManifestFetchResult = withContext(Dispatchers.IO) {
@@ -43,24 +65,29 @@ class OtaUpdateClient(
                     .header("User-Agent", USER_AGENT)
                     .build()
 
-                httpClient.newCall(request).execute().use { resp ->
+                val call = httpClient.newCall(request)
+                val fetched = executeCancellable(call) { resp ->
+                    if (!allowInsecureForTest && !resp.request.url.isHttps) {
+                        errors += "$label: 拒绝非 HTTPS 重定向降级"
+                        return@executeCancellable null
+                    }
                     if (!resp.isSuccessful) {
                         errors += "$label: HTTP ${resp.code}"
-                        return@use
+                        return@executeCancellable null
                     }
                     val contentType = resp.header("Content-Type").orEmpty().lowercase(Locale.US)
                     if (contentType.contains("text/html")) {
                         errors += "$label: 返回 HTML 页面（可能受限或需登录）"
-                        return@use
+                        return@executeCancellable null
                     }
                     val body = resp.body?.string().orEmpty()
                     if (body.isBlank() || body.trimStart().startsWith("<")) {
                         errors += "$label: 清单内容为空或非 JSON"
-                        return@use
+                        return@executeCancellable null
                     }
                     val parsed = json.decodeFromString<OtaManifest>(body)
                     validateManifestOrThrow(parsed)
-                    return@withContext OtaManifestFetchResult(
+                    OtaManifestFetchResult(
                         manifest = parsed.copy(
                             sha256 = parsed.sha256.trim().lowercase(Locale.US),
                             certSha256 = parsed.certSha256.trim().lowercase(Locale.US)
@@ -68,9 +95,13 @@ class OtaUpdateClient(
                         sourceMirror = mirror
                     )
                 }
+                if (fetched != null) {
+                    return@withContext fetched
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Throwable) {
+                if (!coroutineContext.isActive) throw CancellationException("OTA manifest fetch cancelled", e)
                 errors += "$label: ${SecretMasker.redact(e.message ?: e.javaClass.simpleName)}"
             }
         }
@@ -147,7 +178,11 @@ class OtaUpdateClient(
                     .header("User-Agent", USER_AGENT)
                     .build()
 
-                httpClient.newCall(request).execute().use { resp ->
+                val call = httpClient.newCall(request)
+                val downloadedResult = executeCancellable(call) { resp ->
+                    if (!allowInsecureForTest && !resp.request.url.isHttps) {
+                        throw IllegalStateException("拒绝非 HTTPS 重定向降级")
+                    }
                     if (!resp.isSuccessful) {
                         throw IllegalStateException("HTTP ${resp.code}")
                     }
@@ -166,7 +201,9 @@ class OtaUpdateClient(
                     body.byteStream().use { input ->
                         FileOutputStream(partFile).use { output ->
                             while (true) {
-                                coroutineContext.ensureActive()
+                                if (!coroutineContext.isActive) {
+                                    throw CancellationException("OTA download cancelled")
+                                }
                                 val read = input.read(buffer)
                                 if (read < 0) break
                                 if (read == 0) continue
@@ -215,7 +252,7 @@ class OtaUpdateClient(
                         partFile.delete()
                     }
 
-                    return@withContext OtaDownloadResult(
+                    OtaDownloadResult(
                         apkFile = finalFile,
                         sourceMirror = mirror,
                         sha256 = actualSha,
@@ -223,11 +260,13 @@ class OtaUpdateClient(
                         reusedCache = false
                     )
                 }
+                return@withContext downloadedResult
             } catch (ce: CancellationException) {
                 runCatching { partFile.delete() }
                 throw ce
             } catch (e: Throwable) {
                 runCatching { partFile.delete() }
+                if (!coroutineContext.isActive) throw CancellationException("OTA download cancelled", e)
                 errors += "$label: ${SecretMasker.redact(e.message ?: e.javaClass.simpleName)}"
             }
         }
@@ -264,7 +303,7 @@ class OtaUpdateClient(
             .readTimeout(60, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
             .followRedirects(true)
-            .followSslRedirects(true)
+            .followSslRedirects(false)
             .build()
 
         fun sha256File(file: File): String {

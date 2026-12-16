@@ -49,15 +49,16 @@ object ApkInstaller {
 
     fun getInstalledSigningCerts(context: Context): Set<String> {
         val pm = context.packageManager
+        val flags = PackageManager.GET_SIGNING_CERTIFICATES or @Suppress("DEPRECATION") PackageManager.GET_SIGNATURES
         val pkgInfo = runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 pm.getPackageInfo(
                     context.packageName,
-                    PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
+                    PackageManager.PackageInfoFlags.of(flags.toLong())
                 )
             } else {
                 @Suppress("DEPRECATION")
-                pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+                pm.getPackageInfo(context.packageName, flags)
             }
         }.getOrNull()
         return extractSigningCertSha256(pkgInfo)
@@ -68,15 +69,16 @@ object ApkInstaller {
             return ApkVerifyStatus.InvalidApk("安装包文件不存在或为空")
         }
         val pm = context.packageManager
+        val flags = PackageManager.GET_SIGNING_CERTIFICATES or @Suppress("DEPRECATION") PackageManager.GET_SIGNATURES
         val archiveInfo = runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 pm.getPackageArchiveInfo(
                     apkFile.absolutePath,
-                    PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
+                    PackageManager.PackageInfoFlags.of(flags.toLong())
                 )
             } else {
                 @Suppress("DEPRECATION")
-                pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES)
+                pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
             }
         }.getOrNull() ?: return ApkVerifyStatus.InvalidApk("系统无法解析该 APK 安装包")
 
@@ -118,27 +120,53 @@ object ApkInstaller {
         return target !in normInstalled
     }
 
-    fun cleanupStaleCache(otaDir: File, keepFileName: String? = null) {
+    fun cleanupStaleCache(
+        otaDir: File,
+        keepFileName: String? = null,
+        maxAgeMillis: Long = 0L,
+        nowMillis: Long = System.currentTimeMillis()
+    ) {
         if (!otaDir.isDirectory) return
         otaDir.listFiles()?.forEach { child ->
             if (keepFileName != null && child.name == keepFileName) return@forEach
+            val isPart = child.name.endsWith(".part")
+            if (!isPart && maxAgeMillis > 0L && (nowMillis - child.lastModified()) < maxAgeMillis) {
+                return@forEach
+            }
             runCatching { child.delete() }
         }
     }
 
-    private fun extractSigningCertSha256(pkgInfo: PackageInfo?): Set<String> {
-        val signingInfo = pkgInfo?.signingInfo ?: return emptySet()
-        val signatures = if (signingInfo.hasMultipleSigners()) {
-            signingInfo.apkContentsSigners
-        } else {
-            signingInfo.signingCertificateHistory
-        } ?: return emptySet()
+    internal fun hashRawSignatures(
+        primary: List<ByteArray>,
+        legacyFallback: List<ByteArray>
+    ): Set<String> {
+        val chosen = if (primary.isNotEmpty()) primary else legacyFallback
+        if (chosen.isEmpty()) return emptySet()
         val digest = MessageDigest.getInstance("SHA-256")
-        return signatures.mapNotNull { sig ->
+        return chosen.mapNotNull { bytes ->
             runCatching {
                 digest.reset()
-                digest.digest(sig.toByteArray()).joinToString("") { "%02x".format(Locale.US, it) }
+                digest.digest(bytes).joinToString("") { "%02x".format(Locale.US, it) }
             }.getOrNull()
         }.toSet()
+    }
+
+    private fun extractSigningCertSha256(pkgInfo: PackageInfo?): Set<String> {
+        if (pkgInfo == null) return emptySet()
+        val signingInfo = pkgInfo.signingInfo
+        val primarySigs = if (signingInfo != null) {
+            val chosen = if (signingInfo.hasMultipleSigners()) {
+                signingInfo.apkContentsSigners
+            } else {
+                signingInfo.signingCertificateHistory ?: signingInfo.apkContentsSigners
+            }
+            chosen?.map { it.toByteArray() }.orEmpty()
+        } else {
+            emptyList()
+        }
+        @Suppress("DEPRECATION")
+        val legacySigs = pkgInfo.signatures?.map { it.toByteArray() }.orEmpty()
+        return hashRawSignatures(primary = primarySigs, legacyFallback = legacySigs)
     }
 }

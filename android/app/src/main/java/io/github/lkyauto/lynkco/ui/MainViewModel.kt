@@ -59,6 +59,7 @@ import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 data class OtaUiState(
     val checking: Boolean = false,
@@ -116,6 +117,8 @@ class MainViewModel(
 
     private val configMutex = Mutex()
     private val autoOtaCheckTriggered = AtomicBoolean(false)
+    private val otaCheckInFlight = AtomicBoolean(false)
+    private val otaDownloadToken = AtomicLong(0L)
     private var otaDownloadJob: Job? = null
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
@@ -214,85 +217,89 @@ class MainViewModel(
     }
 
     fun checkForUpdate(manual: Boolean) {
-        if (_state.value.otaState.checking || _state.value.otaState.downloading) {
+        if (_state.value.otaState.downloading || !otaCheckInFlight.compareAndSet(false, true)) {
             if (manual) setBanner("正在检查或下载更新，请稍候")
             return
         }
+        _state.update {
+            it.copy(
+                otaState = it.otaState.copy(
+                    checking = true,
+                    errorMessage = "",
+                    statusMessage = if (manual) "正在从多镜像检查新版本..." else it.otaState.statusMessage
+                )
+            )
+        }
         viewModelScope.launch(Dispatchers.IO) {
-            _state.update {
-                it.copy(
-                    otaState = it.otaState.copy(
-                        checking = true,
-                        errorMessage = "",
-                        statusMessage = if (manual) "正在从多镜像检查新版本..." else it.otaState.statusMessage
-                    )
-                )
-            }
-            val nowMs = System.currentTimeMillis()
-            val result = runCatching { container.otaUpdateClient.fetchManifest() }
-            result.onSuccess { fetched ->
-                configMutex.withLock {
-                    container.configStore.update { it.copy(lastOtaCheckAtMillis = nowMs) }
-                }
-                val manifest = fetched.manifest
-                val available = OtaUpdatePolicy.isUpdateAvailable(
-                    manifest = manifest,
-                    currentVersionCode = BuildConfig.VERSION_CODE,
-                    deviceSdkInt = Build.VERSION.SDK_INT
-                )
-                val installedCerts = ApkInstaller.getInstalledSigningCerts(container.appContext)
-                val sigHint = ApkInstaller.isCertFingerprintMismatchHint(installedCerts, manifest.certSha256)
-                val canInstall = ApkInstaller.canRequestPackageInstalls(container.appContext)
-                if (available) {
-                    _state.update { cur ->
-                        val sameManifest = cur.otaState.availableUpdate?.versionCode == manifest.versionCode &&
-                            cur.otaState.availableUpdate?.sha256 == manifest.sha256
-                        cur.copy(
-                            config = cur.config.copy(lastOtaCheckAtMillis = nowMs),
-                            otaState = cur.otaState.copy(
-                                checking = false,
-                                availableUpdate = manifest,
-                                sourceMirrorName = fetched.sourceMirror.name.ifBlank { fetched.sourceMirror.id },
-                                preDownloadSignatureHint = sigHint,
-                                signatureMismatch = if (sameManifest) cur.otaState.signatureMismatch else false,
-                                readyApkFile = if (sameManifest) cur.otaState.readyApkFile else null,
-                                canInstallUnknownApps = canInstall,
-                                showDialog = if (manual) true else cur.otaState.showDialog,
-                                statusMessage = "",
-                                errorMessage = ""
-                            )
-                        )
+            try {
+                val nowMs = System.currentTimeMillis()
+                val result = runCatching { container.otaUpdateClient.fetchManifest() }
+                result.onSuccess { fetched ->
+                    configMutex.withLock {
+                        container.configStore.update { it.copy(lastOtaCheckAtMillis = nowMs) }
                     }
-                } else {
+                    val manifest = fetched.manifest
+                    val available = OtaUpdatePolicy.isUpdateAvailable(
+                        manifest = manifest,
+                        currentVersionCode = BuildConfig.VERSION_CODE,
+                        deviceSdkInt = Build.VERSION.SDK_INT
+                    )
+                    val installedCerts = ApkInstaller.getInstalledSigningCerts(container.appContext)
+                    val sigHint = ApkInstaller.isCertFingerprintMismatchHint(installedCerts, manifest.certSha256)
+                    val canInstall = ApkInstaller.canRequestPackageInstalls(container.appContext)
+                    if (available) {
+                        _state.update { cur ->
+                            val sameManifest = cur.otaState.availableUpdate?.versionCode == manifest.versionCode &&
+                                cur.otaState.availableUpdate?.sha256 == manifest.sha256
+                            cur.copy(
+                                config = cur.config.copy(lastOtaCheckAtMillis = nowMs),
+                                otaState = cur.otaState.copy(
+                                    checking = false,
+                                    availableUpdate = manifest,
+                                    sourceMirrorName = fetched.sourceMirror.name.ifBlank { fetched.sourceMirror.id },
+                                    preDownloadSignatureHint = sigHint,
+                                    signatureMismatch = if (sameManifest) cur.otaState.signatureMismatch else false,
+                                    readyApkFile = if (sameManifest) cur.otaState.readyApkFile else null,
+                                    canInstallUnknownApps = canInstall,
+                                    showDialog = if (manual) true else cur.otaState.showDialog,
+                                    statusMessage = "",
+                                    errorMessage = ""
+                                )
+                            )
+                        }
+                    } else {
+                        _state.update { cur ->
+                            cur.copy(
+                                config = cur.config.copy(lastOtaCheckAtMillis = nowMs),
+                                otaState = cur.otaState.copy(
+                                    checking = false,
+                                    availableUpdate = null,
+                                    readyApkFile = null,
+                                    showDialog = false,
+                                    statusMessage = "",
+                                    errorMessage = ""
+                                )
+                            )
+                        }
+                        if (manual) {
+                            setBanner("当前已是最新版本（v${BuildConfig.VERSION_NAME}）")
+                        }
+                    }
+                }.onFailure { err ->
                     _state.update { cur ->
                         cur.copy(
-                            config = cur.config.copy(lastOtaCheckAtMillis = nowMs),
                             otaState = cur.otaState.copy(
                                 checking = false,
-                                availableUpdate = null,
-                                readyApkFile = null,
-                                showDialog = false,
-                                statusMessage = "",
-                                errorMessage = ""
+                                statusMessage = ""
                             )
                         )
                     }
                     if (manual) {
-                        setBanner("当前已是最新版本（v${BuildConfig.VERSION_NAME}）")
+                        setBanner("检查更新失败：${SecretMasker.redact(err.message ?: err.toString())}")
                     }
                 }
-            }.onFailure { err ->
-                _state.update { cur ->
-                    cur.copy(
-                        otaState = cur.otaState.copy(
-                            checking = false,
-                            statusMessage = ""
-                        )
-                    )
-                }
-                if (manual) {
-                    setBanner("检查更新失败：${SecretMasker.redact(err.message ?: err.toString())}")
-                }
+            } finally {
+                otaCheckInFlight.set(false)
             }
         }
     }
@@ -322,34 +329,43 @@ class MainViewModel(
 
     fun startOtaDownload(manifest: OtaManifest) {
         if (_state.value.otaState.downloading) return
-        otaDownloadJob?.cancel()
-        otaDownloadJob = viewModelScope.launch(Dispatchers.IO) {
-            _state.update {
-                it.copy(
-                    otaState = it.otaState.copy(
-                        showDialog = true,
-                        downloading = true,
-                        progress = null,
-                        readyApkFile = null,
-                        signatureMismatch = false,
-                        statusMessage = "正在连接更新镜像...",
-                        errorMessage = ""
-                    )
+        val myToken = otaDownloadToken.incrementAndGet()
+        val previousJob = otaDownloadJob
+        _state.update {
+            it.copy(
+                otaState = it.otaState.copy(
+                    showDialog = true,
+                    downloading = true,
+                    progress = null,
+                    readyApkFile = null,
+                    signatureMismatch = false,
+                    statusMessage = "正在连接更新镜像...",
+                    errorMessage = ""
                 )
-            }
+            )
+        }
+        otaDownloadJob = viewModelScope.launch(Dispatchers.IO) {
+            // Wait for any previously cancelled download to release/clean .part before starting
+            previousJob?.cancel()
+            runCatching { previousJob?.join() }
+            if (otaDownloadToken.get() != myToken) return@launch
             try {
                 val dl = container.otaUpdateClient.downloadVerifiedApk(
                     manifest = manifest,
                     cacheDir = container.otaCacheDir,
                     onProgress = { prog ->
-                        _state.update { cur ->
-                            cur.copy(otaState = cur.otaState.copy(progress = prog))
+                        if (otaDownloadToken.get() == myToken) {
+                            _state.update { cur ->
+                                cur.copy(otaState = cur.otaState.copy(progress = prog))
+                            }
                         }
                     }
                 )
+                if (otaDownloadToken.get() != myToken) return@launch
                 ApkInstaller.cleanupStaleCache(container.otaCacheDir, keepFileName = dl.apkFile.name)
                 val verify = ApkInstaller.verifyDownloadedApk(container.appContext, dl.apkFile)
                 val canInstall = ApkInstaller.canRequestPackageInstalls(container.appContext)
+                if (otaDownloadToken.get() != myToken) return@launch
                 when (verify) {
                     is ApkVerifyStatus.Matched -> {
                         val sourceDesc = if (dl.reusedCache) "本地已校验缓存" else dl.sourceMirror.name.ifBlank { dl.sourceMirror.id }
@@ -395,33 +411,46 @@ class MainViewModel(
                     }
                 }
             } catch (_: CancellationException) {
-                _state.update { cur ->
-                    cur.copy(
-                        otaState = cur.otaState.copy(
-                            downloading = false,
-                            progress = null,
-                            statusMessage = "已取消下载"
+                if (otaDownloadToken.get() == myToken) {
+                    _state.update { cur ->
+                        cur.copy(
+                            otaState = cur.otaState.copy(
+                                downloading = false,
+                                progress = null,
+                                statusMessage = "已取消下载"
+                            )
                         )
-                    )
+                    }
                 }
             } catch (e: Throwable) {
-                _state.update { cur ->
-                    cur.copy(
-                        otaState = cur.otaState.copy(
-                            downloading = false,
-                            progress = null,
-                            statusMessage = "",
-                            errorMessage = "下载更新失败：${SecretMasker.redact(e.message ?: e.toString())}"
+                if (otaDownloadToken.get() == myToken) {
+                    _state.update { cur ->
+                        cur.copy(
+                            otaState = cur.otaState.copy(
+                                downloading = false,
+                                progress = null,
+                                statusMessage = "",
+                                errorMessage = "下载更新失败：${SecretMasker.redact(e.message ?: e.toString())}"
+                            )
                         )
-                    )
+                    }
                 }
             }
         }
     }
 
     fun cancelOtaDownload() {
+        otaDownloadToken.incrementAndGet()
         otaDownloadJob?.cancel()
-        otaDownloadJob = null
+        _state.update { cur ->
+            cur.copy(
+                otaState = cur.otaState.copy(
+                    downloading = false,
+                    progress = null,
+                    statusMessage = "已取消下载"
+                )
+            )
+        }
     }
 
     fun clearBanner() {

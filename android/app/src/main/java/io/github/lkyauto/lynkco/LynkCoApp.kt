@@ -81,7 +81,12 @@ class LynkCoApp : Application() {
                 AutomationForegroundService.syncKeepAlive(this, false)
             }
             runCatching { c.accessibilityGuard.recoverPendingCleanupIfNeeded() }
-            runCatching { ApkInstaller.cleanupStaleCache(c.otaCacheDir) }
+            runCatching {
+                ApkInstaller.cleanupStaleCache(
+                    otaDir = c.otaCacheDir,
+                    maxAgeMillis = 24L * 60L * 60L * 1000L
+                )
+            }
         }
 
         appScope.launch {
@@ -95,7 +100,12 @@ class LynkCoApp : Application() {
                 }
             }
             runCatching { c.accessibilityGuard.recoverPendingCleanupIfNeeded() }
-            runCatching { ApkInstaller.cleanupStaleCache(c.otaCacheDir) }
+            runCatching {
+                ApkInstaller.cleanupStaleCache(
+                    otaDir = c.otaCacheDir,
+                    maxAgeMillis = 24L * 60L * 60L * 1000L
+                )
+            }
         }
     }
 }

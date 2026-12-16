@@ -21,8 +21,8 @@ class _FakeHttpResponse:
         self.headers = headers or {}
         self._url = url
 
-    def read(self) -> bytes:
-        return self._body
+    def read(self, n: int = -1) -> bytes:
+        return self._body if n < 0 else self._body[:n]
 
     def geturl(self) -> str:
         return self._url
@@ -117,12 +117,13 @@ class TestAndroidOtaScripts(unittest.TestCase):
                 if method == "POST" and "/asset-upload-confirmation/" in url:
                     self.assertIn("authorization", hdrs)
                     return _FakeHttpResponse(200, b"{}")
-                if method == "HEAD" and "/-/releases/download/v1.1.0/" in url:
+                if method == "GET" and "/-/releases/download/v1.1.0/" in url:
                     self.assertNotIn("authorization", hdrs)
+                    self.assertEqual(hdrs.get("range"), "bytes=0-31")
                     return _FakeHttpResponse(
-                        200,
-                        b"",
-                        headers={"Content-Type": "application/vnd.android.package-archive", "Content-Length": "18"},
+                        206,
+                        b"PK\x03\x04\x14\x00\x00\x00\x08\x00synthetic-apk-hdr",
+                        headers={"Content-Type": "application/vnd.android.package-archive"},
                     )
                 raise AssertionError(f"Unexpected request: {method} {url}")
 
@@ -142,7 +143,7 @@ class TestAndroidOtaScripts(unittest.TestCase):
                 url,
                 "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/v1.1.0/lynkco-shizuku-auto-v1.1.0-arm64.apk",
             )
-            self.assertEqual([c[0] for c in calls], ["GET", "POST", "POST", "PUT", "POST", "HEAD"])
+            self.assertEqual([c[0] for c in calls], ["GET", "POST", "POST", "PUT", "POST", "GET"])
 
     def test_publish_cnb_release_rejects_html_anonymous_probe_and_403_token(self):
         import publish_cnb_release as pub
@@ -167,7 +168,7 @@ class TestAndroidOtaScripts(unittest.TestCase):
                     )
 
             def fake_html_probe(req, timeout=30):
-                return _FakeHttpResponse(200, b"", headers={"Content-Type": "text/html; charset=utf-8"})
+                return _FakeHttpResponse(200, b"<html>login</html>", headers={"Content-Type": "application/octet-stream"})
 
             with mock.patch("urllib.request.urlopen", side_effect=fake_html_probe):
                 self.assertFalse(pub.probe_anonymous_download("https://cnb.cool/org/repo/-/releases/download/v1/a.apk"))

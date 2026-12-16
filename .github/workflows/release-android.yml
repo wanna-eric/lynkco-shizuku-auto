@@ -4,7 +4,7 @@ on:
   push:
     tags:
       - "v*"
-      - "!ios-*"
+      - "!*-ios*"
   workflow_dispatch:
     inputs:
       tag_name:
@@ -26,7 +26,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-android-${{ github.ref }}
+  group: release-android-publish
   cancel-in-progress: false
 
 jobs:
@@ -81,7 +81,7 @@ jobs:
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: ./gradlew assembleRelease
 
-      - name: Verify APK signature & extract metadata
+      - name: Verify APK v2/v3 signature via apksigner & extract metadata
         id: apk
         env:
           INPUT_TAG: ${{ inputs.tag_name }}
@@ -106,14 +106,22 @@ jobs:
           APK_OUT="${RUNNER_TEMP}/${APK_NAME}"
           cp "$APK_SRC" "$APK_OUT"
 
-          CERT_SHA256=$(keytool -J-Duser.language=en -J-Duser.region=US -printcert -jarfile "$APK_OUT" \
-            | python -c 'import re,sys; m=re.search(r"SHA256:\s*([0-9A-Fa-f:]+)", sys.stdin.read()); assert m, "No SHA256 cert"; print(m.group(1).replace(":","").lower())')
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER=$(find "${SDK_ROOT}/build-tools" -maxdepth 2 -type f -name apksigner | sort -V | tail -n 1)
+          if [ -z "$APKSIGNER" ] || [ ! -x "$APKSIGNER" ]; then
+            echo "::error::apksigner not found under ${SDK_ROOT}/build-tools"
+            exit 1
+          fi
+
+          CERT_SHA256=$("$APKSIGNER" verify --print-certs "$APK_OUT" \
+            | python -c 'import re,sys; m=re.search(r"SHA-256 digest:\s*([0-9A-Fa-f]{64})", sys.stdin.read()); assert m, "No SHA-256 cert digest from apksigner"; print(m.group(1).lower())')
 
           NOTES="$INPUT_NOTES"
           if [ -z "$NOTES" ]; then
             NOTES="Android 正式版 ${TAG}（Release 签名全量包，支持应用内多镜像 OTA 升级）。"
           fi
 
+          DELIM="EOF_NOTES_$(python -c 'import secrets; print(secrets.token_hex(8))')"
           {
             echo "tag=${TAG}"
             echo "version_code=${VERSION_CODE}"
@@ -122,38 +130,41 @@ jobs:
             echo "apk_path=${APK_OUT}"
             echo "cert_sha256=${CERT_SHA256}"
             echo "prerelease=${INPUT_PRE:-false}"
-            echo "notes<<EOF_NOTES"
-            echo "${NOTES}"
-            echo "EOF_NOTES"
+            echo "notes<<${DELIM}"
+            printf '%s\n' "${NOTES}"
+            echo "${DELIM}"
           } >> "$GITHUB_OUTPUT"
-          echo "[OK] Verified Release APK: ${APK_NAME} (code=${VERSION_CODE}, ver=${VERSION_NAME}, cert=${CERT_SHA256})"
+          echo "[OK] Verified Release APK (v2/v3): ${APK_NAME} (code=${VERSION_CODE}, ver=${VERSION_NAME}, cert=${CERT_SHA256})"
 
       - name: Publish GitHub Release & upload APK
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.apk.outputs.tag }}
+          APK_PATH: ${{ steps.apk.outputs.apk_path }}
+          RELEASE_NOTES: ${{ steps.apk.outputs.notes }}
+          IS_PRERELEASE: ${{ steps.apk.outputs.prerelease }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.apk.outputs.tag }}"
-          APK_PATH="${{ steps.apk.outputs.apk_path }}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$APK_PATH" --clobber
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$APK_PATH" --clobber
           else
-            PRE_FLAG=""
-            if [ "${{ steps.apk.outputs.prerelease }}" = "true" ]; then
-              PRE_FLAG="--prerelease"
+            PRE_ARGS=()
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              PRE_ARGS+=(--prerelease)
             fi
-            gh release create "$TAG" "$APK_PATH" \
-              --title "$TAG" \
-              --notes "${{ steps.apk.outputs.notes }}" \
-              $PRE_FLAG
+            gh release create "$RELEASE_TAG" "$APK_PATH" \
+              --title "$RELEASE_TAG" \
+              --notes "$RELEASE_NOTES" \
+              "${PRE_ARGS[@]}"
           fi
 
-      - name: Pre-sync current commit to CNB mirror before creating CNB Release
+      - name: Push release tag to CNB mirror before creating CNB Release
         continue-on-error: true
         env:
           MIRROR_URL: ${{ secrets.CNB_MIRROR_URL }}
           MIRROR_USER: ${{ secrets.CNB_USERNAME }}
           MIRROR_TOKEN: ${{ secrets.CNB_TOKEN }}
+          RELEASE_TAG: ${{ steps.apk.outputs.tag }}
         run: |
           set -euo pipefail
           if [ -z "$MIRROR_URL" ] || [ -z "$MIRROR_TOKEN" ]; then
@@ -171,50 +182,63 @@ jobs:
           esac
           EOF
           chmod 700 "$ASKPASS"
-          USER_VAL="$USER_VAL" GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$ASKPASS" git push --force "$MIRROR_URL" HEAD:refs/heads/master
-          echo "[OK] Pre-synced release commit to Tencent CNB"
+          USER_VAL="$USER_VAL" GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$ASKPASS" git push --force "$MIRROR_URL" "HEAD:refs/tags/${RELEASE_TAG}"
+          echo "[OK] Synced release tag ${RELEASE_TAG} to Tencent CNB without rewinding master"
 
       - name: Publish CNB Release attachment & probe anonymous download
         continue-on-error: true
         env:
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          RELEASE_TAG: ${{ steps.apk.outputs.tag }}
+          RELEASE_NOTES: ${{ steps.apk.outputs.notes }}
+          APK_PATH: ${{ steps.apk.outputs.apk_path }}
+          IS_PRERELEASE: ${{ steps.apk.outputs.prerelease }}
         run: |
           set -euo pipefail
-          PRE_ARG=""
-          if [ "${{ steps.apk.outputs.prerelease }}" = "true" ]; then
-            PRE_ARG="--prerelease"
+          PRE_ARGS=()
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            PRE_ARGS+=(--prerelease)
           fi
           python scripts/android/publish_cnb_release.py \
             --repo "${GITHUB_REPOSITORY}" \
-            --tag "${{ steps.apk.outputs.tag }}" \
+            --tag "$RELEASE_TAG" \
             --commitish "${GITHUB_SHA}" \
-            --title "${{ steps.apk.outputs.tag }}" \
-            --body "${{ steps.apk.outputs.notes }}" \
-            --apk "${{ steps.apk.outputs.apk_path }}" \
+            --title "$RELEASE_TAG" \
+            --body "$RELEASE_NOTES" \
+            --apk "$APK_PATH" \
             --output-url-file "${RUNNER_TEMP}/cnb_url.txt" \
-            $PRE_ARG
+            "${PRE_ARGS[@]}"
 
-      - name: Generate android/update-manifest.json
+      - name: Generate OTA manifest in temp directory
+        env:
+          RELEASE_TAG: ${{ steps.apk.outputs.tag }}
+          RELEASE_NOTES: ${{ steps.apk.outputs.notes }}
+          APK_PATH: ${{ steps.apk.outputs.apk_path }}
+          APK_NAME: ${{ steps.apk.outputs.apk_name }}
+          VERSION_CODE: ${{ steps.apk.outputs.version_code }}
+          VERSION_NAME: ${{ steps.apk.outputs.version_name }}
+          CERT_SHA256: ${{ steps.apk.outputs.cert_sha256 }}
         run: |
           set -euo pipefail
-          GITHUB_APK_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${{ steps.apk.outputs.tag }}/${{ steps.apk.outputs.apk_name }}"
+          GITHUB_APK_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/${APK_NAME}"
           python scripts/android/generate_ota_manifest.py \
-            --apk "${{ steps.apk.outputs.apk_path }}" \
-            --version-code "${{ steps.apk.outputs.version_code }}" \
-            --version-name "${{ steps.apk.outputs.version_name }}" \
+            --apk "$APK_PATH" \
+            --version-code "$VERSION_CODE" \
+            --version-name "$VERSION_NAME" \
             --min-sdk 29 \
-            --release-notes "${{ steps.apk.outputs.notes }}" \
+            --release-notes "$RELEASE_NOTES" \
             --github-url "$GITHUB_APK_URL" \
             --cnb-url-file "${RUNNER_TEMP}/cnb_url.txt" \
-            --cert-sha256 "${{ steps.apk.outputs.cert_sha256 }}" \
-            --output "android/update-manifest.json"
-          cat android/update-manifest.json
+            --cert-sha256 "$CERT_SHA256" \
+            --output "${RUNNER_TEMP}/update-manifest.json"
+          cat "${RUNNER_TEMP}/update-manifest.json"
 
       - name: Commit updated android/update-manifest.json to master
         if: steps.apk.outputs.prerelease != 'true'
+        env:
+          RELEASE_TAG: ${{ steps.apk.outputs.tag }}
         run: |
           set -euo pipefail
-          cp android/update-manifest.json "${RUNNER_TEMP}/update-manifest.json"
           git fetch origin master
           git checkout -B master origin/master
           cp "${RUNNER_TEMP}/update-manifest.json" android/update-manifest.json
@@ -225,8 +249,15 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add android/update-manifest.json
-          git commit -m "chore(android): update OTA manifest for ${{ steps.apk.outputs.tag }} [skip ci]"
-          git push origin master
+          git commit -m "chore(android): update OTA manifest for ${RELEASE_TAG} [skip ci]"
+          for attempt in 1 2 3; do
+            if git push origin master; then
+              exit 0
+            fi
+            git pull --rebase origin master
+          done
+          echo "::error::Failed to push updated android/update-manifest.json after 3 attempts"
+          exit 1
 
       - name: Sync master to CNB mirror & purge jsDelivr manifest cache
         if: steps.apk.outputs.prerelease != 'true'

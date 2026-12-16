@@ -2,6 +2,9 @@ package io.github.lkyauto.lynkco.ota
 
 import io.github.lkyauto.lynkco.state.AppConfig
 import io.github.lkyauto.lynkco.state.CURRENT_LEGAL_CONSENT_VERSION
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
@@ -270,5 +273,79 @@ class OtaUpdaterTest {
         assertFalse(staleApk.exists())
         assertFalse(stalePart.exists())
         assertTrue(keepApk.exists())
+    }
+
+    @Test
+    fun legacySignatureFallbackAndAgeAwareCacheCleanupWorkCorrectly() {
+        val rawCert = "synthetic-x509-cert-bytes".toByteArray(Charsets.UTF_8)
+        val expected = sha256Bytes(rawCert)
+        val fromFallback = ApkInstaller.hashRawSignatures(
+            primary = emptyList(),
+            legacyFallback = listOf(rawCert)
+        )
+        assertEquals(setOf(expected), fromFallback)
+
+        // Default HTTP client must forbid HTTPS -> HTTP downgrade redirects
+        assertFalse(OtaUpdateClient.defaultHttpClient().followSslRedirects)
+
+        // Age-aware cleanup keeps fresh APK across Android 11+ unknown-sources process restart
+        val otaDir = File(tempFolder.root, "ota_age").apply { mkdirs() }
+        val freshApk = File(otaDir, "fresh.apk").apply { writeText("fresh") }
+        val oldApk = File(otaDir, "old.apk").apply {
+            writeText("old")
+            setLastModified(System.currentTimeMillis() - 48L * 60L * 60L * 1000L)
+        }
+        val stalePart = File(otaDir, "broken.apk.part").apply { writeText("part") }
+
+        ApkInstaller.cleanupStaleCache(otaDir, maxAgeMillis = 24L * 60L * 60L * 1000L)
+        assertTrue("Fresh APK must survive process restart", freshApk.exists())
+        assertFalse("Old APK must be pruned", oldApk.exists())
+        assertFalse("Partial .part file must always be removed", stalePart.exists())
+    }
+
+    @Test
+    fun downloadVerifiedApkCancelsBlockedOkHttpCallPromptlyAndDeletesPartFile() = runBlocking {
+        val largeBody = ByteArray(512 * 1024) { 0x41 }
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return MockResponse()
+                    .setResponseCode(200)
+                    .addHeader("Content-Type", "application/vnd.android.package-archive")
+                    .setBody(Buffer().write(largeBody))
+                    .throttleBody(1024, 5, TimeUnit.SECONDS)
+            }
+        }
+
+        val base = server.url("").toString().trimEnd('/')
+        val manifest = OtaManifest(
+            schemaVersion = 1,
+            versionCode = 6,
+            versionName = "1.1.0",
+            apkFile = "slow.apk",
+            sha256 = sha256Bytes(largeBody),
+            bytes = largeBody.size.toLong(),
+            mirrors = listOf(OtaMirrorEntry("slow", "Slow Mirror", "cn", "$base/slow.apk"))
+        )
+
+        val otaDir = File(tempFolder.root, "ota_cancel")
+        val client = OtaUpdateClient(
+            httpClient = OkHttpClient.Builder()
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(30, TimeUnit.SECONDS)
+                .build(),
+            allowInsecureForTest = true
+        )
+
+        val startMs = System.currentTimeMillis()
+        val job = launch {
+            client.downloadVerifiedApk(manifest, otaDir)
+        }
+        delay(200)
+        job.cancel()
+        job.join()
+        val elapsedMs = System.currentTimeMillis() - startMs
+
+        assertTrue("Cancel must abort OkHttp call promptly, took ${elapsedMs}ms", elapsedMs < 3_000L)
+        assertEquals(0, otaDir.listFiles()?.count { it.name.endsWith(".part") } ?: 0)
     }
 }

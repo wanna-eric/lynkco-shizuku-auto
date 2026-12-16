@@ -55,15 +55,27 @@ def _cnb_json_request(method: str, url: str, token: str, payload: dict | None = 
 
 
 def probe_anonymous_download(url: str, timeout: int = 20) -> bool:
-    """Verify the public download URL returns HTTP 200 without auth and is NOT an HTML login page."""
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT}, method="HEAD")
+    """Verify the public download URL serves APK/ZIP binary anonymously via GET Range (works across COS 302)."""
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Range": "bytes=0-31",
+        },
+        method="GET",
+    )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             status = getattr(resp, "status", 200)
             ct = str(resp.headers.get("Content-Type", "")).lower()
-            if status != 200:
+            if status not in (200, 206):
                 return False
             if "text/html" in ct:
+                return False
+            prefix = resp.read(32)
+            if not prefix or prefix.lstrip().startswith(b"<"):
+                return False
+            if not prefix.startswith(b"PK\x03\x04"):
                 return False
             return True
     except Exception:
