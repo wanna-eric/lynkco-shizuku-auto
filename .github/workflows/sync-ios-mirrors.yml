@@ -1,0 +1,144 @@
+name: Sync iOS Mirrors & Purge CDN
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - "ios/**"
+      - ".github/workflows/sync-ios-mirrors.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-ios-mirrors-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify iOS Bundles & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check dist & manifest sync
+        run: node ios/scripts/build.mjs --check
+
+      - name: Run iOS test suite
+        run: >
+          node --test
+          ios/tests/crypto_and_signature.test.mjs
+          ios/tests/state_and_redact.test.mjs
+          ios/tests/client_and_runner.test.mjs
+          ios/tests/hosts_and_capture.test.mjs
+          ios/tests/keyvault.test.mjs
+          ios/tests/dist_and_modules.test.mjs
+
+  sync-mirrors:
+    name: Mirror to Domestic Platforms & Purge jsDelivr
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history for mirror push
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Push mirror to Tencent CNB (cnb.cool)
+        continue-on-error: true
+        env:
+          MIRROR_URL: ${{ secrets.CNB_MIRROR_URL }}
+          MIRROR_USER: ${{ secrets.CNB_USERNAME }}
+          MIRROR_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MIRROR_URL" ] || [ -z "$MIRROR_TOKEN" ]; then
+            echo "[SKIP] CNB secrets not configured"
+            exit 0
+          fi
+          USER_VAL="${MIRROR_USER:-cnb}"
+          ASKPASS="$(mktemp)"
+          trap 'rm -f "$ASKPASS"' EXIT
+          cat <<'EOF' > "$ASKPASS"
+          #!/usr/bin/env sh
+          case "$1" in
+            *Username*|*username*) printf '%s\n' "$USER_VAL" ;;
+            *) printf '%s\n' "$MIRROR_TOKEN" ;;
+          esac
+          EOF
+          chmod 700 "$ASKPASS"
+          USER_VAL="$USER_VAL" GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$ASKPASS" git push --force "$MIRROR_URL" HEAD:refs/heads/master
+          echo "[OK] Synced master to Tencent CNB"
+
+      - name: Push mirror to GitCode (gitcode.com)
+        continue-on-error: true
+        env:
+          MIRROR_URL: ${{ secrets.GITCODE_MIRROR_URL }}
+          MIRROR_USER: ${{ secrets.GITCODE_USERNAME }}
+          MIRROR_TOKEN: ${{ secrets.GITCODE_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MIRROR_URL" ] || [ -z "$MIRROR_TOKEN" ]; then
+            echo "[SKIP] GitCode secrets not configured"
+            exit 0
+          fi
+          USER_VAL="${MIRROR_USER:-oauth2}"
+          ASKPASS="$(mktemp)"
+          trap 'rm -f "$ASKPASS"' EXIT
+          cat <<'EOF' > "$ASKPASS"
+          #!/usr/bin/env sh
+          case "$1" in
+            *Username*|*username*) printf '%s\n' "$USER_VAL" ;;
+            *) printf '%s\n' "$MIRROR_TOKEN" ;;
+          esac
+          EOF
+          chmod 700 "$ASKPASS"
+          USER_VAL="$USER_VAL" GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$ASKPASS" git push --force "$MIRROR_URL" HEAD:refs/heads/master
+          echo "[OK] Synced master to GitCode"
+
+      - name: Push mirror to Extra Custom Git Mirror
+        continue-on-error: true
+        env:
+          MIRROR_URL: ${{ secrets.EXTRA_MIRROR_URL }}
+          MIRROR_USER: ${{ secrets.EXTRA_MIRROR_USERNAME }}
+          MIRROR_TOKEN: ${{ secrets.EXTRA_MIRROR_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MIRROR_URL" ] || [ -z "$MIRROR_TOKEN" ]; then
+            echo "[SKIP] Extra mirror secrets not configured"
+            exit 0
+          fi
+          USER_VAL="${MIRROR_USER:-oauth2}"
+          ASKPASS="$(mktemp)"
+          trap 'rm -f "$ASKPASS"' EXIT
+          cat <<'EOF' > "$ASKPASS"
+          #!/usr/bin/env sh
+          case "$1" in
+            *Username*|*username*) printf '%s\n' "$USER_VAL" ;;
+            *) printf '%s\n' "$MIRROR_TOKEN" ;;
+          esac
+          EOF
+          chmod 700 "$ASKPASS"
+          USER_VAL="$USER_VAL" GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$ASKPASS" git push --force "$MIRROR_URL" HEAD:refs/heads/master
+          echo "[OK] Synced master to Extra Mirror"
+
+      - name: Purge jsDelivr CDN caches
+        continue-on-error: true
+        run: |
+          for file in \
+            "ios/dist/update-manifest.json" \
+            "ios/dist/lynkco-scriptable.js" \
+            "ios/dist/lynkco-proxy-task.js" \
+            "ios/dist/lynkco-proxy-capture.js"; do
+            echo "Purging jsDelivr: ${file}"
+            curl -fsSL --max-time 15 "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@master/${file}" || true
+            echo ""
+          done
