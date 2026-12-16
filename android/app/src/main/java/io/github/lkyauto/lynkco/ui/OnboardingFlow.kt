@@ -578,9 +578,12 @@ private fun ProtocolScheduleShareStep(
     viewModel: MainViewModel
 ) {
     val cfg = uiState.config
-    var hourText by remember { mutableStateOf(cfg.scheduleHour.toString().padStart(2, '0')) }
-    var minText by remember { mutableStateOf(cfg.scheduleMinute.toString().padStart(2, '0')) }
-    var barkInput by remember { mutableStateOf(cfg.barkKey) }
+    val syncedCfgRef = remember { object { var value = cfg } }
+    var draft by remember { mutableStateOf(SettingsFormDraft.fromConfig(cfg)) }
+    if (syncedCfgRef.value != cfg) {
+        draft = draft.syncFrom(syncedCfgRef.value, cfg)
+        syncedCfgRef.value = cfg
+    }
 
     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -595,16 +598,16 @@ private fun ProtocolScheduleShareStep(
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
-                    value = hourText,
-                    onValueChange = { s -> hourText = s.filter(Char::isDigit).take(2) },
+                    value = draft.hourStr,
+                    onValueChange = { s -> draft = draft.copy(hourStr = s.filter(Char::isDigit).take(2)) },
                     label = { Text("时 (0-23)") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1f),
                     singleLine = true
                 )
                 OutlinedTextField(
-                    value = minText,
-                    onValueChange = { s -> minText = s.filter(Char::isDigit).take(2) },
+                    value = draft.minStr,
+                    onValueChange = { s -> draft = draft.copy(minStr = s.filter(Char::isDigit).take(2)) },
                     label = { Text("分 (0-59)") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1f),
@@ -624,8 +627,8 @@ private fun ProtocolScheduleShareStep(
             }
 
             OutlinedTextField(
-                value = barkInput,
-                onValueChange = { barkInput = it },
+                value = draft.barkKey,
+                onValueChange = { draft = draft.copy(barkKey = it) },
                 label = { Text("可选：Bark Key（默认已开启本地系统通知，可留空）") },
                 visualTransformation = PasswordVisualTransformation(),
                 modifier = Modifier.fillMaxWidth(),
@@ -635,15 +638,8 @@ private fun ProtocolScheduleShareStep(
             Button(
                 modifier = Modifier.fillMaxWidth(),
                 onClick = {
-                    val h = hourText.toIntOrNull()?.coerceIn(0, 23) ?: cfg.scheduleHour
-                    val m = minText.toIntOrNull()?.coerceIn(0, 59) ?: cfg.scheduleMinute
-                    viewModel.updateConfig {
-                        it.copy(
-                            scheduleHour = h,
-                            scheduleMinute = m,
-                            barkKey = barkInput.trim()
-                        )
-                    }
+                    val snapshot = draft
+                    viewModel.updateConfig { snapshot.applyProtocolOnboardingTo(it) }
                     viewModel.setBanner("第 5 步配置已加密保存")
                 }
             ) {
@@ -660,25 +656,16 @@ private fun ShizukuScheduleUnlockShareStep(
     onOpenCalibration: () -> Unit
 ) {
     val cfg = uiState.config
-    var hourText by remember { mutableStateOf(cfg.scheduleHour.toString().padStart(2, '0')) }
-    var minText by remember { mutableStateOf(cfg.scheduleMinute.toString().padStart(2, '0')) }
-    var pinInput by remember { mutableStateOf(cfg.unlockPin) }
-    var targetChat by remember { mutableStateOf(cfg.wechatTargetChat) }
-    var barkInput by remember { mutableStateOf(cfg.barkKey) }
+    val syncedCfgRef = remember { object { var value = cfg } }
+    var draft by remember { mutableStateOf(SettingsFormDraft.fromConfig(cfg)) }
+    if (syncedCfgRef.value != cfg) {
+        draft = draft.syncFrom(syncedCfgRef.value, cfg)
+        syncedCfgRef.value = cfg
+    }
 
     fun persistStep5Inputs() {
-        val h = hourText.toIntOrNull()?.coerceIn(0, 23) ?: cfg.scheduleHour
-        val m = minText.toIntOrNull()?.coerceIn(0, 59) ?: cfg.scheduleMinute
-        viewModel.updateConfig {
-            it.copy(
-                scheduleHour = h,
-                scheduleMinute = m,
-                unlockPin = pinInput.filter(Char::isDigit).take(12),
-                pinCircuitBreakerTripped = false,
-                wechatTargetChat = targetChat.trim().ifEmpty { "文件传输助手" },
-                barkKey = barkInput.trim()
-            )
-        }
+        val snapshot = draft
+        viewModel.updateConfig { snapshot.applyShizukuOnboardingTo(it) }
     }
 
     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
@@ -694,16 +681,16 @@ private fun ShizukuScheduleUnlockShareStep(
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
-                    value = hourText,
-                    onValueChange = { s -> hourText = s.filter(Char::isDigit).take(2) },
+                    value = draft.hourStr,
+                    onValueChange = { s -> draft = draft.copy(hourStr = s.filter(Char::isDigit).take(2)) },
                     label = { Text("时 (0-23)") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1f),
                     singleLine = true
                 )
                 OutlinedTextField(
-                    value = minText,
-                    onValueChange = { s -> minText = s.filter(Char::isDigit).take(2) },
+                    value = draft.minStr,
+                    onValueChange = { s -> draft = draft.copy(minStr = s.filter(Char::isDigit).take(2)) },
                     label = { Text("分 (0-59)") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1f),
@@ -728,8 +715,8 @@ private fun ShizukuScheduleUnlockShareStep(
 
             if (cfg.unlockMode == UnlockMode.PIN) {
                 OutlinedTextField(
-                    value = pinInput,
-                    onValueChange = { s -> pinInput = s.filter(Char::isDigit).take(12) },
+                    value = draft.pinStr,
+                    onValueChange = { s -> draft = draft.copy(pinStr = s.filter(Char::isDigit).take(12)) },
                     label = { Text("数字锁屏 PIN（Keystore 本地加密保存）") },
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
@@ -781,8 +768,8 @@ private fun ShizukuScheduleUnlockShareStep(
 
             if (cfg.shareMode != ShareMode.SIGN_ONLY) {
                 OutlinedTextField(
-                    value = targetChat,
-                    onValueChange = { v -> targetChat = v },
+                    value = draft.chatStr,
+                    onValueChange = { v -> draft = draft.copy(chatStr = v) },
                     label = { Text("微信目标聊天名称（推荐置顶「文件传输助手」）") },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true
@@ -796,8 +783,8 @@ private fun ShizukuScheduleUnlockShareStep(
             }
 
             OutlinedTextField(
-                value = barkInput,
-                onValueChange = { v -> barkInput = v },
+                value = draft.barkKey,
+                onValueChange = { v -> draft = draft.copy(barkKey = v) },
                 label = { Text("可选：Bark Key（默认已开启本地系统通知，可留空）") },
                 visualTransformation = PasswordVisualTransformation(),
                 modifier = Modifier.fillMaxWidth(),

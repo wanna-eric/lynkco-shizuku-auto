@@ -219,6 +219,7 @@ class MainViewModel(
 
     fun declineUpgradeLegalConsent() {
         LegalConsentCoordinator.declineUpgrade(
+            configStore = container.configStore,
             cancelAlarms = { container.alarmScheduler.cancelAll() },
             stopKeepAlive = { AutomationForegroundService.syncKeepAlive(container.appContext, false) }
         )
@@ -507,8 +508,8 @@ class MainViewModel(
     }
 
     fun runWorkflowNow(forceRun: Boolean = false, signOnlyOverride: Boolean = false) {
-        if (_state.value.isRunning) {
-            setBanner("已有任务正在运行，请等待完成")
+        if (_state.value.isRunning || _state.value.protocolBusy) {
+            setBanner("已有任务或协议操作正在运行，请等待完成")
             return
         }
         viewModelScope.launch(Dispatchers.IO) {

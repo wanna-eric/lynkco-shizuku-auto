@@ -43,6 +43,7 @@ data class AppConfig(
     val executionMode: ExecutionMode = ExecutionMode.SHIZUKU_UI,
     val legalConsentVersion: Int = 0,
     val legalConsentAcceptedAtIso: String = "",
+    val upgradeConsentDeclined: Boolean = false,
     val scheduleEnabled: Boolean = true,
     val scheduleHour: Int = 6,
     val scheduleMinute: Int = 30,

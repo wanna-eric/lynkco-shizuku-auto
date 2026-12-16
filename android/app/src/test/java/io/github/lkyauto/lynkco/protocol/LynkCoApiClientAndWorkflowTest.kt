@@ -457,4 +457,184 @@ class LynkCoApiClientAndWorkflowTest {
         assertFalse(calledPaths.contains(LynkCoApiClient.EP_GET_SHARE_CODE))
         assertFalse(calledPaths.contains(LynkCoApiClient.EP_EXPLORE_SQUARE_INDEX))
     }
+
+    @Test
+    fun refreshHttp502GatewayErrorIsTransientAndDoesNotMarkAuthInvalid() = runTest {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.requestUrl?.encodedPath.orEmpty()
+                return when (path) {
+                    LynkCoApiClient.EP_REFRESH -> MockResponse()
+                        .setResponseCode(502)
+                        .setBody("<html><body>502 Bad Gateway</body></html>")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val cfgStore = EncryptedConfigStore(File(tempFolder.root, "cfg_502.json"), fakeCipher)
+        cfgStore.save(baseConfig())
+        val stateStore = ProtocolStateStore(File(tempFolder.root, "pstate_502.json"), fakeCipher)
+        val doneStore = DailyDoneStore(File(tempFolder.root, "done_502.json"))
+        val archiveStore = RunArchiveStore(File(tempFolder.root, "runs_502"))
+        val baseUrl = server.url("").toString().trimEnd('/')
+
+        val engine = ProtocolWorkflowEngine(
+            configStore = cfgStore,
+            protocolStateStore = stateStore,
+            dailyDoneStore = doneStore,
+            runArchiveStore = archiveStore,
+            notificationDispatcher = NotificationDispatcher(localSink = RecordingLocalSink()),
+            apiClientFactory = { secrets, deviceId, token, retries ->
+                LynkCoApiClient(
+                    httpClient = testClient(),
+                    secrets = secrets,
+                    deviceId = deviceId,
+                    token = token,
+                    baseUrl = baseUrl,
+                    nativeBaseUrl = baseUrl,
+                    retries = retries,
+                    retryDelayMs = 0L,
+                    sleepFn = {}
+                )
+            },
+            clockDate = { LocalDate.of(2026, 12, 16) },
+            delayFn = {}
+        )
+
+        val rec = engine.run(WorkflowRunOptions())
+        assertEquals("failed", rec.status)
+        assertFalse("HTTP 502 must NOT mark authInvalid", stateStore.load().authInvalid)
+        assertFalse("HTTP 502 must NOT report kickout: ${rec.error}", rec.error.contains("顶下线"))
+        assertFalse("HTTP 502 must NOT report auth expired: ${rec.error}", rec.error.contains("登录态已失效"))
+        assertFalse(
+            "HTTP 502 must stay retryable: ${rec.error}",
+            io.github.lkyauto.lynkco.scheduler.ServiceLifecyclePolicy.isNonRetryableError(rec.error)
+        )
+    }
+
+    @Test
+    fun queryStatusOnlyAcquiresExecutionMutexAndMarksAuthInvalidOnKickout() = runTest {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.requestUrl?.encodedPath.orEmpty()
+                return when (path) {
+                    LynkCoApiClient.EP_MY_ENERGY -> MockResponse()
+                        .setResponseCode(401)
+                        .setBody("""{"code":"401","message":"登录已失效"}""")
+                    LynkCoApiClient.EP_REFRESH -> MockResponse()
+                        .setBody("""{"code":"fail","message":"refreshToken invalid"}""")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val cfgStore = EncryptedConfigStore(File(tempFolder.root, "cfg_qs.json"), fakeCipher)
+        cfgStore.save(baseConfig())
+        val stateStore = ProtocolStateStore(File(tempFolder.root, "pstate_qs.json"), fakeCipher)
+        val nowMs = 1_797_400_000_000L
+        stateStore.save(
+            ProtocolRuntimeState(
+                token = "bearerCACHED_QS_TOK",
+                refreshToken = "bearerRT_INIT_001",
+                deviceId = "dev0011223344556",
+                tokenExpireAt = nowMs + 3_600_000L,
+                lastConfigRefreshTokenHash = ProtocolCrypto.sha256Hex("bearerRT_INIT_001"),
+                source = "login"
+            )
+        )
+        val sharedMutex = kotlinx.coroutines.sync.Mutex()
+        val baseUrl = server.url("").toString().trimEnd('/')
+        val engine = ProtocolWorkflowEngine(
+            configStore = cfgStore,
+            protocolStateStore = stateStore,
+            dailyDoneStore = DailyDoneStore(File(tempFolder.root, "done_qs.json")),
+            runArchiveStore = RunArchiveStore(File(tempFolder.root, "runs_qs")),
+            notificationDispatcher = NotificationDispatcher(localSink = RecordingLocalSink()),
+            executionMutex = sharedMutex,
+            apiClientFactory = { secrets, deviceId, token, retries ->
+                LynkCoApiClient(
+                    httpClient = testClient(),
+                    secrets = secrets,
+                    deviceId = deviceId,
+                    token = token,
+                    baseUrl = baseUrl,
+                    nativeBaseUrl = baseUrl,
+                    retries = retries,
+                    retryDelayMs = 0L,
+                    sleepFn = {}
+                )
+            },
+            clockDate = { LocalDate.of(2026, 12, 16) },
+            nowMillis = { nowMs },
+            delayFn = {}
+        )
+
+        // Part A: when executionMutex is held, queryStatusOnly must fail fast with 0 HTTP requests
+        sharedMutex.lock()
+        try {
+            var busyError: Throwable? = null
+            try {
+                engine.queryStatusOnly()
+            } catch (e: Throwable) {
+                busyError = e
+            }
+            assertTrue("Expected busy IllegalStateException, got $busyError", busyError is IllegalStateException)
+            assertEquals("Must not issue HTTP requests while mutex is locked", 0, server.requestCount)
+        } finally {
+            sharedMutex.unlock()
+        }
+
+        // Part B: when unlocked and kicked offline, queryStatusOnly must persist authInvalid = true
+        var authError: Throwable? = null
+        try {
+            engine.queryStatusOnly()
+        } catch (e: Throwable) {
+            authError = e
+        }
+        assertTrue("Expected ProtocolAuthExpiredException, got $authError", authError is ProtocolAuthExpiredException)
+        assertTrue("queryStatusOnly kickout must mark authInvalid=true", stateStore.load().authInvalid)
+    }
+
+    @Test
+    fun loginByMobileCodeWrongOtpThrowsIllegalStateInsteadOfKickoutAuthExpired() = runTest {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.requestUrl?.encodedPath.orEmpty()) {
+                    LynkCoApiClient.EP_MOBILE_CODE_LOGIN -> MockResponse()
+                        .setBody("""{"code":"fail","message":"验证码错误"}""")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val baseUrl = server.url("").toString().trimEnd('/')
+        val client = LynkCoApiClient(
+            httpClient = testClient(),
+            secrets = ResolvedProtocolSecrets(
+                nativeAppKey = "203900001",
+                nativeAppSecret = "SyntheticTestSecretKey32Chars123",
+                nativeAppCode = "",
+                loginAppCode = ""
+            ),
+            deviceId = "dev0011223344556",
+            baseUrl = baseUrl,
+            nativeBaseUrl = baseUrl,
+            retries = 0,
+            retryDelayMs = 0L,
+            sleepFn = {}
+        )
+
+        var caught: Throwable? = null
+        try {
+            client.loginByMobileCode("dev0011223344556", "13800138000", "000000")
+        } catch (e: Throwable) {
+            caught = e
+        }
+        assertTrue("Expected IllegalStateException, got $caught", caught is IllegalStateException)
+        assertFalse("Wrong SMS OTP must NOT be ProtocolAuthExpiredException", caught is ProtocolAuthExpiredException)
+        val msg = caught?.message.orEmpty()
+        assertTrue("Expected SMS login failure text: $msg", msg.contains("短信登录失败") && msg.contains("验证码错误"))
+        assertFalse("Wrong SMS OTP must NOT mention kickout: $msg", msg.contains("顶下线") || msg.contains("refreshToken"))
+    }
 }

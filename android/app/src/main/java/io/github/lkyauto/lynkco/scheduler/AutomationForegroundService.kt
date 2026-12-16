@@ -71,7 +71,9 @@ internal object ServiceLifecyclePolicy {
         "顶下线",
         "RefreshToken",
         "未配置",
-        "签名密钥"
+        "签名密钥",
+        "账号凭据",
+        "未找到有效"
     )
 }
 

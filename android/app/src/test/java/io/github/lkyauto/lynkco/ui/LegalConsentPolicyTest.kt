@@ -5,8 +5,11 @@ import io.github.lkyauto.lynkco.state.CURRENT_LEGAL_CONSENT_VERSION
 import io.github.lkyauto.lynkco.state.ExecutionMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.URLEncoder
 
 class LegalConsentPolicyTest {
 
@@ -65,5 +68,50 @@ class LegalConsentPolicyTest {
         assertEquals(1, LegalConsentContent.resolveVisibleTabOnModeSwitch(1, ExecutionMode.PROTOCOL_API))
         assertEquals(3, LegalConsentContent.resolveVisibleTabOnModeSwitch(3, ExecutionMode.PROTOCOL_API))
         assertEquals(2, LegalConsentContent.resolveVisibleTabOnModeSwitch(2, ExecutionMode.SHIZUKU_UI))
+    }
+
+    @Test
+    fun geetestCallbackUrlDecodesBase64PlusSlashEqualsAndPercentExactlyOnce() {
+        val rawJson = """{"lotNumber":"lot123","captchaOutput":"ab+cd/ef==100%","passToken":"tok+1/2=3%4","genTime":"1797400000","scene":"mobileLoginSendsms"}"""
+        val encoded = URLEncoder.encode(rawJson, "UTF-8").replace("+", "%20")
+        val callbackUrl = "lynkco-geetest://done?data=$encoded"
+
+        val parsed = extractGeetestPayloadFromCallbackUrl(callbackUrl)
+        assertNotNull("Expected parsed Geetest payload", parsed)
+        assertEquals("lot123", parsed!!.lotNumber)
+        assertEquals("ab+cd/ef==100%", parsed.captchaOutput)
+        assertEquals("tok+1/2=3%4", parsed.passToken)
+        assertEquals("1797400000", parsed.genTime)
+        assertEquals("mobileLoginSendsms", parsed.scene)
+
+        assertNull(extractGeetestPayloadFromCallbackUrl("https://captcha4.geely.com/?data=$encoded"))
+    }
+
+    @Test
+    fun settingsFormDraftSyncsAsyncImportedFieldsWithoutClobberingUnrelatedEdits() {
+        val initial = AppConfig()
+        val editedDraft = SettingsFormDraft.fromConfig(initial).copy(hourStr = "07")
+
+        val afterAsyncImport = initial.copy(
+            barkKey = "IMPORTED_BARK_KEY_99",
+            barkGroup = "imported_group",
+            feishuWebhook = "https://open.feishu.cn/open-apis/bot/v2/hook/imported123",
+            protocolEnergyDelaySec = 9,
+            protocolDoShare = false
+        )
+
+        val synced = editedDraft.syncFrom(initial, afterAsyncImport)
+        assertEquals("Unrelated user typing must be preserved", "07", synced.hourStr)
+        assertEquals("IMPORTED_BARK_KEY_99", synced.barkKey)
+        assertEquals("imported_group", synced.barkGroup)
+        assertEquals("https://open.feishu.cn/open-apis/bot/v2/hook/imported123", synced.feishuUrl)
+        assertEquals("9", synced.delaySecStr)
+
+        val persisted = synced.applyTo(afterAsyncImport)
+        assertEquals(7, persisted.scheduleHour)
+        assertEquals("IMPORTED_BARK_KEY_99", persisted.barkKey)
+        assertEquals("imported_group", persisted.barkGroup)
+        assertEquals("https://open.feishu.cn/open-apis/bot/v2/hook/imported123", persisted.feishuWebhook)
+        assertEquals(9, persisted.protocolEnergyDelaySec)
     }
 }

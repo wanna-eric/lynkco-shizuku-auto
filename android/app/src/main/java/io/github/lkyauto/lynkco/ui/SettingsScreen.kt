@@ -57,16 +57,12 @@ fun SettingsScreen(
     val isProtocol = cfg.executionMode == ExecutionMode.PROTOCOL_API
     val oemGuide = remember { OemGuideHelper.guideForManufacturer(Build.MANUFACTURER) }
 
-    var hourStr by remember { mutableStateOf(cfg.scheduleHour.toString().padStart(2, '0')) }
-    var minStr by remember { mutableStateOf(cfg.scheduleMinute.toString().padStart(2, '0')) }
-    var pinStr by remember { mutableStateOf(cfg.unlockPin) }
-    var chatStr by remember { mutableStateOf(cfg.wechatTargetChat) }
-    var delaySecStr by remember { mutableStateOf(cfg.protocolEnergyDelaySec.toString()) }
-    var barkKey by remember { mutableStateOf(cfg.barkKey) }
-    var barkGroup by remember { mutableStateOf(cfg.barkGroup) }
-    var feishuUrl by remember { mutableStateOf(cfg.feishuWebhook) }
-    var dingUrl by remember { mutableStateOf(cfg.dingtalkWebhook) }
-    var wecomUrl by remember { mutableStateOf(cfg.wecomWebhook) }
+    val syncedCfgRef = remember { object { var value = cfg } }
+    var draft by remember { mutableStateOf(SettingsFormDraft.fromConfig(cfg)) }
+    if (syncedCfgRef.value != cfg) {
+        draft = draft.syncFrom(syncedCfgRef.value, cfg)
+        syncedCfgRef.value = cfg
+    }
 
     var pendingSwitchToProtocol by remember { mutableStateOf(false) }
     var showGeetestDialog by remember { mutableStateOf(false) }
@@ -136,23 +132,8 @@ fun SettingsScreen(
     }
 
     fun saveTextInputs(showToast: Boolean = true) {
-        val h = hourStr.toIntOrNull()?.coerceIn(0, 23) ?: cfg.scheduleHour
-        val m = minStr.toIntOrNull()?.coerceIn(0, 59) ?: cfg.scheduleMinute
-        val dSec = delaySecStr.toIntOrNull()?.coerceIn(0, 30) ?: cfg.protocolEnergyDelaySec
-        viewModel.updateConfig {
-            it.copy(
-                scheduleHour = h,
-                scheduleMinute = m,
-                unlockPin = pinStr.filter(Char::isDigit).take(12),
-                wechatTargetChat = chatStr.trim().ifEmpty { "文件传输助手" },
-                protocolEnergyDelaySec = dSec,
-                barkKey = barkKey.trim(),
-                barkGroup = barkGroup.trim().ifEmpty { "lynkco" },
-                feishuWebhook = feishuUrl.trim(),
-                dingtalkWebhook = dingUrl.trim(),
-                wecomWebhook = wecomUrl.trim()
-            )
-        }
+        val snapshot = draft
+        viewModel.updateConfig { snapshot.applyTo(it) }
         if (showToast) {
             viewModel.setBanner("配置已保存并加密落盘")
         }
@@ -217,24 +198,24 @@ fun SettingsScreen(
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
-                        value = hourStr,
-                        onValueChange = { s -> hourStr = s.filter(Char::isDigit).take(2) },
+                        value = draft.hourStr,
+                        onValueChange = { s -> draft = draft.copy(hourStr = s.filter(Char::isDigit).take(2)) },
                         label = { Text("小时 (0-23)") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.weight(1f),
                         singleLine = true
                     )
                     OutlinedTextField(
-                        value = minStr,
-                        onValueChange = { s -> minStr = s.filter(Char::isDigit).take(2) },
+                        value = draft.minStr,
+                        onValueChange = { s -> draft = draft.copy(minStr = s.filter(Char::isDigit).take(2)) },
                         label = { Text("分钟 (0-59)") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.weight(1f),
                         singleLine = true
                     )
                 }
-                val parsedH = hourStr.toIntOrNull()
-                val parsedM = minStr.toIntOrNull()
+                val parsedH = draft.hourStr.toIntOrNull()
+                val parsedM = draft.minStr.toIntOrNull()
                 val scheduleDirty = (parsedH != null && parsedH != cfg.scheduleHour) ||
                     (parsedM != null && parsedM != cfg.scheduleMinute)
                 if (scheduleDirty) {
@@ -250,8 +231,10 @@ fun SettingsScreen(
                         enabled = parsedH in 0..23 && parsedM in 0..59,
                         onClick = {
                             if (parsedH != null && parsedM != null) {
-                                hourStr = parsedH.toString().padStart(2, '0')
-                                minStr = parsedM.toString().padStart(2, '0')
+                                draft = draft.copy(
+                                    hourStr = parsedH.toString().padStart(2, '0'),
+                                    minStr = parsedM.toString().padStart(2, '0')
+                                )
                                 viewModel.applyScheduleTime(parsedH, parsedM)
                             }
                         }
@@ -429,8 +412,8 @@ fun SettingsScreen(
                         )
                     }
                     OutlinedTextField(
-                        value = delaySecStr,
-                        onValueChange = { s -> delaySecStr = s.filter(Char::isDigit).take(2) },
+                        value = draft.delaySecStr,
+                        onValueChange = { s -> draft = draft.copy(delaySecStr = s.filter(Char::isDigit).take(2)) },
                         label = { Text("积分入账复查延迟秒数（0-30，默认 5）") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.fillMaxWidth(),
@@ -458,8 +441,8 @@ fun SettingsScreen(
                     }
                     if (cfg.unlockMode == UnlockMode.PIN) {
                         OutlinedTextField(
-                            value = pinStr,
-                            onValueChange = { s -> pinStr = s.filter(Char::isDigit).take(12) },
+                            value = draft.pinStr,
+                            onValueChange = { s -> draft = draft.copy(pinStr = s.filter(Char::isDigit).take(12)) },
                             label = { Text("锁屏数字 PIN（Keystore 加密保存）") },
                             visualTransformation = PasswordVisualTransformation(),
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
@@ -527,8 +510,8 @@ fun SettingsScreen(
                         }
                     }
                     OutlinedTextField(
-                        value = chatStr,
-                        onValueChange = { v -> chatStr = v },
+                        value = draft.chatStr,
+                        onValueChange = { v -> draft = draft.copy(chatStr = v) },
                         label = { Text("目标聊天名称") },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true
@@ -549,8 +532,8 @@ fun SettingsScreen(
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("多渠道推送通知（所有密钥本地加密）", fontWeight = FontWeight.Bold)
                 OutlinedTextField(
-                    value = barkKey,
-                    onValueChange = { v -> barkKey = v },
+                    value = draft.barkKey,
+                    onValueChange = { v -> draft = draft.copy(barkKey = v) },
                     label = { Text("Bark Key") },
                     visualTransformation = PasswordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth(),
@@ -558,8 +541,8 @@ fun SettingsScreen(
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
-                        value = barkGroup,
-                        onValueChange = { v -> barkGroup = v },
+                        value = draft.barkGroup,
+                        onValueChange = { v -> draft = draft.copy(barkGroup = v) },
                         label = { Text("Bark 分组") },
                         modifier = Modifier.weight(1f),
                         singleLine = true
@@ -578,17 +561,17 @@ fun SettingsScreen(
                     }
                 }
 
-                WebhookRow("飞书 Webhook", feishuUrl, { feishuUrl = it }) {
+                WebhookRow("飞书 Webhook", draft.feishuUrl, { draft = draft.copy(feishuUrl = it) }) {
                     saveTextInputs(showToast = false)
                     viewModel.testNotificationChannel("feishu")
                 }
 
-                WebhookRow("钉钉 Webhook", dingUrl, { dingUrl = it }) {
+                WebhookRow("钉钉 Webhook", draft.dingUrl, { draft = draft.copy(dingUrl = it) }) {
                     saveTextInputs(showToast = false)
                     viewModel.testNotificationChannel("dingtalk")
                 }
 
-                WebhookRow("企业微信 Webhook", wecomUrl, { wecomUrl = it }) {
+                WebhookRow("企业微信 Webhook", draft.wecomUrl, { draft = draft.copy(wecomUrl = it) }) {
                     saveTextInputs(showToast = false)
                     viewModel.testNotificationChannel("wecom")
                 }

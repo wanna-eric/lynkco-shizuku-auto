@@ -28,6 +28,11 @@ class ProtocolAuthExpiredException(message: String, cause: Throwable? = null) : 
 
 class ProtocolConfigMissingException(message: String) : RuntimeException(message)
 
+internal class ProtocolHttpStatusException(
+    val statusCode: Int,
+    message: String
+) : IllegalStateException(message)
+
 data class ApiJsonResponse(
     val httpStatus: Int,
     val json: JsonObject,
@@ -215,13 +220,17 @@ class LynkCoApiClient(
                     val statusCode = resp.code
                     val text = resp.body?.string().orEmpty()
                     if (expectStatus2xx && statusCode !in 200..299) {
-                        throw IllegalStateException("[$label] HTTP 状态码异常: $statusCode")
+                        throw ProtocolHttpStatusException(statusCode, "[$label] HTTP 状态码异常: $statusCode")
                     }
                     val parsed = runCatching {
                         json.parseToJsonElement(text).jsonObject
                     }.getOrElse {
                         val snippet = SecretMasker.redact(text.take(200))
-                        throw IllegalStateException("[$label] 接口未返回有效 JSON（HTTP $statusCode），响应前200字符: $snippet")
+                        val msg = "[$label] 接口未返回有效 JSON（HTTP $statusCode），响应前200字符: $snippet"
+                        if (statusCode !in 200..299) {
+                            throw ProtocolHttpStatusException(statusCode, msg)
+                        }
+                        throw IllegalStateException(msg)
                     }
                     return@withContext ApiJsonResponse(statusCode, parsed, text)
                 }
@@ -240,19 +249,33 @@ class LynkCoApiClient(
         throw lastIo ?: IOException("[$label] 网络请求失败")
     }
 
-    private fun parseRefreshPayload(resp: ApiJsonResponse, fallbackRefreshToken: String): RefreshTokenResult {
+    private fun parseRefreshPayload(
+        resp: ApiJsonResponse,
+        fallbackRefreshToken: String,
+        isLogin: Boolean = false
+    ): RefreshTokenResult {
         val dataObj = resp.json["data"] as? JsonObject
         val code = resp.codeStr
         if (!code.equals("success", ignoreCase = true)) {
             val safeMsg = SecretMasker.redact(resp.message.ifBlank { "code=$code" })
+            if (isLogin) {
+                throw IllegalStateException("短信登录失败：$safeMsg")
+            }
             throw ProtocolAuthExpiredException(
                 "refreshToken 续期被拒绝（$safeMsg），可能在其他设备或本机领克官方 App 登录被顶下线，或 RefreshToken 已过期"
             )
         }
         val dto = dataObj?.get("centerTokenDto") as? JsonObject
-            ?: throw ProtocolAuthExpiredException("refreshToken 续期响应异常，未找到 centerTokenDto")
+            ?: if (isLogin) {
+                throw IllegalStateException("短信登录响应异常，未找到 centerTokenDto")
+            } else {
+                throw ProtocolAuthExpiredException("refreshToken 续期响应异常，未找到 centerTokenDto")
+            }
         val newToken = dto["token"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         if (newToken.isEmpty()) {
+            if (isLogin) {
+                throw IllegalStateException("短信登录响应异常，未找到 centerTokenDto.token")
+            }
             throw ProtocolAuthExpiredException("refreshToken 续期响应异常，未找到 centerTokenDto.token")
         }
         val newRt = dto["refreshToken"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
@@ -269,6 +292,19 @@ class LynkCoApiClient(
 
     // ------------------------- Auth & Refresh -------------------------
 
+    private fun validateRefreshHttpStatus(label: String, resp: ApiJsonResponse) {
+        if (resp.httpStatus >= 500) {
+            throw ProtocolHttpStatusException(
+                resp.httpStatus,
+                "[$label] 网关服务暂时不可用（HTTP ${resp.httpStatus}）"
+            )
+        }
+        if (resp.httpStatus == 401 || resp.httpStatus == 403) {
+            val safeMsg = SecretMasker.redact(resp.message.ifBlank { "HTTP ${resp.httpStatus}" })
+            throw ProtocolAuthExpiredException("[$label] 鉴权被拒绝（$safeMsg）")
+        }
+    }
+
     suspend fun refreshTokenByAppCode(refreshTokenValue: String, devId: String = deviceId): RefreshTokenResult {
         val appCode = secrets.nativeAppCode.takeIf { it.isNotBlank() }
             ?: throw ProtocolConfigMissingException("未配置 nativeAppCode")
@@ -278,53 +314,69 @@ class LynkCoApiClient(
             "deviceType" to "IOS",
             "appVersion" to GatewaySigner.APP_VERSION
         )
-        val resp = sendJson(
-            targetBaseUrl = nativeBaseUrl,
-            method = "GET",
-            path = EP_REFRESH,
-            query = query,
-            expectStatus2xx = true,
-            label = "AppCode Refresh",
-            buildHeaders = {
-                linkedMapOf(
-                    "Authorization" to "APPCODE $appCode",
-                    "accept" to "application/json",
-                    "content-type" to "application/json; charset=UTF-8",
-                    "token" to "",
-                    "x-ca-version" to "1"
-                ) + GatewaySigner.buildNativeAppHeaders(deviceId = devId)
+        val resp = try {
+            sendJson(
+                targetBaseUrl = nativeBaseUrl,
+                method = "GET",
+                path = EP_REFRESH,
+                query = query,
+                expectStatus2xx = false,
+                label = "AppCode Refresh",
+                buildHeaders = {
+                    linkedMapOf(
+                        "Authorization" to "APPCODE $appCode",
+                        "accept" to "application/json",
+                        "content-type" to "application/json; charset=UTF-8",
+                        "token" to "",
+                        "x-ca-version" to "1"
+                    ) + GatewaySigner.buildNativeAppHeaders(deviceId = devId)
+                }
+            )
+        } catch (http: ProtocolHttpStatusException) {
+            if (http.statusCode == 401 || http.statusCode == 403) {
+                throw ProtocolAuthExpiredException("[AppCode Refresh] 鉴权被拒绝（HTTP ${http.statusCode}）", http)
             }
-        )
-        return parseRefreshPayload(resp, refreshTokenValue)
+            throw http
+        }
+        validateRefreshHttpStatus("AppCode Refresh", resp)
+        return parseRefreshPayload(resp, refreshTokenValue, isLogin = false)
     }
 
     suspend fun refreshTokenBySignature(refreshTokenValue: String, devId: String = deviceId): RefreshTokenResult {
         val appKey = requireAppKey()
         val appSecret = requireAppSecret()
         val query = linkedMapOf("deviceId" to devId, "refreshToken" to refreshTokenValue)
-        val resp = sendJson(
-            targetBaseUrl = nativeBaseUrl,
-            method = "GET",
-            path = EP_REFRESH,
-            query = query,
-            expectStatus2xx = true,
-            label = "HMAC Refresh",
-            buildHeaders = {
-                GatewaySigner.buildIosSignature(
-                    method = "GET",
-                    path = EP_REFRESH,
-                    appKey = appKey,
-                    appSecret = appSecret,
-                    token = "",
-                    query = query
-                ) + mapOf(
-                    "ca_version" to "1",
-                    "x-requiretoken" to "false",
-                    "oauth" to "false"
-                ) + GatewaySigner.buildNativeAppHeaders(deviceId = devId)
+        val resp = try {
+            sendJson(
+                targetBaseUrl = nativeBaseUrl,
+                method = "GET",
+                path = EP_REFRESH,
+                query = query,
+                expectStatus2xx = false,
+                label = "HMAC Refresh",
+                buildHeaders = {
+                    GatewaySigner.buildIosSignature(
+                        method = "GET",
+                        path = EP_REFRESH,
+                        appKey = appKey,
+                        appSecret = appSecret,
+                        token = "",
+                        query = query
+                    ) + mapOf(
+                        "ca_version" to "1",
+                        "x-requiretoken" to "false",
+                        "oauth" to "false"
+                    ) + GatewaySigner.buildNativeAppHeaders(deviceId = devId)
+                }
+            )
+        } catch (http: ProtocolHttpStatusException) {
+            if (http.statusCode == 401 || http.statusCode == 403) {
+                throw ProtocolAuthExpiredException("[HMAC Refresh] 鉴权被拒绝（HTTP ${http.statusCode}）", http)
             }
-        )
-        return parseRefreshPayload(resp, refreshTokenValue)
+            throw http
+        }
+        validateRefreshHttpStatus("HMAC Refresh", resp)
+        return parseRefreshPayload(resp, refreshTokenValue, isLogin = false)
     }
 
     suspend fun refreshToken(refreshTokenValue: String, devId: String = deviceId): RefreshTokenResult {
@@ -343,13 +395,17 @@ class LynkCoApiClient(
             throw io
         } catch (auth: ProtocolAuthExpiredException) {
             throw auth
+        } catch (cfg: ProtocolConfigMissingException) {
+            throw cfg
         } catch (e: Throwable) {
-            val m1 = appCodeErr?.let { SecretMasker.redact(it.message ?: it.toString()) } ?: "未配置 nativeAppCode"
             val m2 = SecretMasker.redact(e.message ?: e.toString())
-            throw ProtocolAuthExpiredException(
-                "refreshToken 续期失败（方案一 AppCode: $m1 | 方案二 HMAC: $m2）",
-                e
-            )
+            val detail = if (appCodeErr != null) {
+                val m1 = SecretMasker.redact(appCodeErr.message ?: appCodeErr.toString())
+                "AppCode: $m1 | HMAC: $m2"
+            } else {
+                "HMAC: $m2"
+            }
+            throw IllegalStateException("登录凭据续期遇到网关临时异常（$detail）", e)
         }
     }
 
@@ -527,7 +583,7 @@ class LynkCoApiClient(
                 ) + GatewaySigner.buildNativeAppHeaders(deviceId = devId)
             }
         )
-        return parseRefreshPayload(resp, "").copy(deviceId = devId)
+        return parseRefreshPayload(resp, "", isLogin = true).copy(deviceId = devId)
     }
 
     // ------------------------- Sign & Status Endpoints -------------------------

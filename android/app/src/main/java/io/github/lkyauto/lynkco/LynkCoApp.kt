@@ -6,6 +6,7 @@ import io.github.lkyauto.lynkco.scheduler.AutomationForegroundService
 import io.github.lkyauto.lynkco.scheduler.AutomationServiceHooks
 import io.github.lkyauto.lynkco.scheduler.DailyAlarmScheduler
 import io.github.lkyauto.lynkco.scheduler.KeepAliveStatus
+import io.github.lkyauto.lynkco.state.LegalConsentCoordinator
 import io.github.lkyauto.lynkco.ui.OemGuideHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -41,17 +42,21 @@ class LynkCoApp : Application() {
             c.executionDispatcher.run(options = options, onStageProgress = onProgress)
         }
         AutomationServiceHooks.onAlarmStartedReschedule = {
-            c.alarmScheduler.scheduleNextDaily(c.configStore.load())
+            val cfg = c.configStore.load()
+            if (LegalConsentCoordinator.shouldArmBackgroundScheduling(cfg) && cfg.scheduleEnabled) {
+                c.alarmScheduler.scheduleNextDaily(cfg)
+            }
         }
         AutomationServiceHooks.onTransientFailureRetry = { _, _, _ ->
             val cfg = c.configStore.load()
-            if (cfg.retryOnceOnTransientError) {
+            if (LegalConsentCoordinator.shouldArmBackgroundScheduling(cfg) && cfg.retryOnceOnTransientError) {
                 c.alarmScheduler.scheduleTransientRetry(cfg)
             }
         }
         AutomationServiceHooks.getKeepAliveStatus = {
             val cfg = c.configStore.load()
-            val summary = if (cfg.scheduleEnabled) {
+            val allowed = LegalConsentCoordinator.shouldArmBackgroundScheduling(cfg)
+            val summary = if (allowed && cfg.scheduleEnabled) {
                 val triggerAt = DailyAlarmScheduler.computeNextTriggerMillis(
                     cfg.scheduleHour,
                     cfg.scheduleMinute,
@@ -62,24 +67,30 @@ class LynkCoApp : Application() {
             } else {
                 "每日定时未开启（仅保持后台常驻）"
             }
-            KeepAliveStatus(enabled = cfg.keepAliveEnabled, scheduleSummary = summary)
+            KeepAliveStatus(enabled = allowed && cfg.keepAliveEnabled, scheduleSummary = summary)
         }
         AutomationServiceHooks.onSystemReschedule = {
             val cfg = c.configStore.load()
-            if (cfg.scheduleEnabled) {
-                c.alarmScheduler.scheduleNextDaily(cfg)
+            if (LegalConsentCoordinator.shouldArmBackgroundScheduling(cfg)) {
+                if (cfg.scheduleEnabled) {
+                    c.alarmScheduler.scheduleNextDaily(cfg)
+                }
+                AutomationForegroundService.syncKeepAlive(this, cfg.keepAliveEnabled)
+            } else {
+                AutomationForegroundService.syncKeepAlive(this, false)
             }
-            AutomationForegroundService.syncKeepAlive(this, cfg.keepAliveEnabled)
             runCatching { c.accessibilityGuard.recoverPendingCleanupIfNeeded() }
         }
 
         appScope.launch {
             val cfg = c.configStore.load()
-            if (cfg.onboardingCompleted && cfg.scheduleEnabled) {
-                c.alarmScheduler.scheduleNextDaily(cfg)
-            }
-            if (cfg.keepAliveEnabled) {
-                AutomationForegroundService.syncKeepAlive(this@LynkCoApp, true)
+            if (LegalConsentCoordinator.shouldAutoArmOnAppLaunch(cfg)) {
+                if (cfg.scheduleEnabled) {
+                    c.alarmScheduler.scheduleNextDaily(cfg)
+                }
+                if (cfg.keepAliveEnabled) {
+                    AutomationForegroundService.syncKeepAlive(this@LynkCoApp, true)
+                }
             }
             runCatching { c.accessibilityGuard.recoverPendingCleanupIfNeeded() }
         }

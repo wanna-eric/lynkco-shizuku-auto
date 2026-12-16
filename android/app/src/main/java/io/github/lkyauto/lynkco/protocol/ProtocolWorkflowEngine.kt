@@ -68,37 +68,59 @@ class ProtocolWorkflowEngine(
     }
 
     suspend fun queryStatusOnly(): ProtocolStatusSnapshot {
-        val config = configStore.load()
-        val secrets = protocolStateStore.resolveSecrets(config)
-        if (!secrets.hasRequiredSignSecrets()) {
-            throw ProtocolConfigMissingException("未配置签名密钥，请先一键提取或手动粘贴 LYNKCO_APP_SECRETS")
+        if (!executionMutex.tryLock()) {
+            throw IllegalStateException("已有自动化任务正在执行，请稍后再试")
         }
-        var session = loadOrRefreshToken(config, secrets, forceRefresh = false) {}
-        val client = apiClientFactory(secrets, session.deviceId, session.token, config.protocolRetries)
+        try {
+            val config = configStore.load()
+            val secrets = protocolStateStore.resolveSecrets(config)
+            if (!secrets.hasRequiredSignSecrets()) {
+                throw ProtocolConfigMissingException("未配置签名密钥，请先一键提取或手动粘贴 LYNKCO_APP_SECRETS")
+            }
+            var session = loadOrRefreshToken(config, secrets, forceRefresh = false) {}
+            val client = apiClientFactory(secrets, session.deviceId, session.token, config.protocolRetries)
 
-        val (energyResp, s1) = callReadBaselineWithKickoutProbe(config, session, client, "myEnergy") { it.getMyEnergy() }
-        session = s1
-        val (dayInfoResp, _) = callReadBaselineWithKickoutProbe(config, session, client, "signDayInfo") { it.getSignDayInfo() }
+            val (energyResp, s1) = callReadBaselineWithKickoutProbe(config, session, client, "myEnergy") { it.getMyEnergy() }
+            session = s1
+            val (dayInfoResp, _) = callReadBaselineWithKickoutProbe(config, session, client, "signDayInfo") { it.getSignDayInfo() }
 
-        val continueResp = runCatching { client.getContinueDays() }.getOrNull()
-        val growthResp = runCatching { client.getGrowth() }.getOrNull()
-        val tasksResp = runCatching { client.getTaskList() }.getOrNull()
+            if (protocolStateStore.load().authInvalid) {
+                protocolStateStore.update { st ->
+                    st.copy(authInvalid = false, authInvalidReason = "")
+                }
+            }
 
-        val alreadySigned = extractSignStatus(dayInfoResp) == 1
-        val point = extractPoint(energyResp)
-        val (level, growth) = extractGrowth(growthResp)
-        val continueDays = extractContinueDays(continueResp)
-        val tasks = extractTaskSummaries(tasksResp)
+            val continueResp = runCatching { client.getContinueDays() }.getOrNull()
+            val growthResp = runCatching { client.getGrowth() }.getOrNull()
+            val tasksResp = runCatching { client.getTaskList() }.getOrNull()
 
-        return ProtocolStatusSnapshot(
-            tokenSource = session.source,
-            alreadySigned = alreadySigned,
-            coPoints = point,
-            growthLevel = level,
-            growthValue = growth,
-            continueDays = continueDays,
-            tasksSummary = tasks
-        )
+            val alreadySigned = extractSignStatus(dayInfoResp) == 1
+            val point = extractPoint(energyResp)
+            val (level, growth) = extractGrowth(growthResp)
+            val continueDays = extractContinueDays(continueResp)
+            val tasks = extractTaskSummaries(tasksResp)
+
+            return ProtocolStatusSnapshot(
+                tokenSource = session.source,
+                alreadySigned = alreadySigned,
+                coPoints = point,
+                growthLevel = level,
+                growthValue = growth,
+                continueDays = continueDays,
+                tasksSummary = tasks
+            )
+        } catch (auth: ProtocolAuthExpiredException) {
+            val detail = SecretMasker.redact(auth.message ?: "登录态已失效")
+            val reason = if (detail.contains("登录态已失效") && detail.contains("顶下线")) {
+                detail
+            } else {
+                "登录态已失效（可能在其他设备或本机领克官方 App 登录被顶下线，或 RefreshToken 已过期），请重新登录或切换为 Shizuku 控屏模式。详情：$detail"
+            }
+            protocolStateStore.markAuthInvalid(reason, nowIso = nowIso())
+            throw auth
+        } finally {
+            executionMutex.unlock()
+        }
     }
 
     private suspend fun runLocked(options: WorkflowRunOptions): RunRecord {
@@ -247,6 +269,8 @@ class ProtocolWorkflowEngine(
 
             protocolStateStore.update { st ->
                 st.copy(
+                    authInvalid = false,
+                    authInvalidReason = "",
                     lastContinueDays = continueDays ?: st.lastContinueDays,
                     lastPointAfter = pointAfter.takeIf { it != "?" } ?: st.lastPointAfter,
                     lastGrowthAfter = growthAfter.takeIf { it != "?" } ?: st.lastGrowthAfter,

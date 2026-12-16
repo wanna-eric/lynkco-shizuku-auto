@@ -3,6 +3,12 @@ package io.github.lkyauto.lynkco.state
 import java.time.OffsetDateTime
 
 object LegalConsentCoordinator {
+    fun shouldArmBackgroundScheduling(config: AppConfig): Boolean =
+        config.onboardingCompleted && !config.upgradeConsentDeclined
+
+    fun shouldAutoArmOnAppLaunch(config: AppConfig): Boolean =
+        shouldArmBackgroundScheduling(config) && config.legalConsentVersion >= CURRENT_LEGAL_CONSENT_VERSION
+
     fun acceptConsent(
         configStore: EncryptedConfigStore,
         nowIso: String = OffsetDateTime.now().toString(),
@@ -12,22 +18,27 @@ object LegalConsentCoordinator {
         val updated = configStore.update {
             it.copy(
                 legalConsentVersion = CURRENT_LEGAL_CONSENT_VERSION,
-                legalConsentAcceptedAtIso = nowIso
+                legalConsentAcceptedAtIso = nowIso,
+                upgradeConsentDeclined = false
             )
         }
-        if (updated.onboardingCompleted && updated.scheduleEnabled) {
+        if (shouldArmBackgroundScheduling(updated) && updated.scheduleEnabled) {
             scheduleAlarms(updated)
         }
-        if (updated.keepAliveEnabled) {
+        if (shouldArmBackgroundScheduling(updated) && updated.keepAliveEnabled) {
             syncKeepAlive(true)
         }
         return updated
     }
 
     fun declineUpgrade(
+        configStore: EncryptedConfigStore,
         cancelAlarms: () -> Unit,
         stopKeepAlive: () -> Unit
     ) {
+        runCatching {
+            configStore.update { it.copy(upgradeConsentDeclined = true) }
+        }
         runCatching { cancelAlarms() }
         runCatching { stopKeepAlive() }
     }

@@ -1,7 +1,6 @@
 package io.github.lkyauto.lynkco.ui
 
 import android.annotation.SuppressLint
-import android.net.Uri
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -11,7 +10,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -27,6 +28,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -43,7 +45,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import java.net.URLDecoder
+import java.io.ByteArrayOutputStream
 
 data class GeetestLoginStepResult(
     val deviceId: String,
@@ -75,14 +77,15 @@ fun GeetestLoginDialog(
     val scope = rememberCoroutineScope()
     val json = remember { Json { ignoreUnknownKeys = true } }
 
-    var step by remember { mutableStateOf(LoginDialogStep.PHONE_INPUT) }
-    var mobile by remember { mutableStateOf("") }
-    var smsCode by remember { mutableStateOf("") }
-    var deviceId by remember { mutableStateOf("") }
-    var geetestHtml by remember { mutableStateOf("") }
+    var stepName by rememberSaveable { mutableStateOf(LoginDialogStep.PHONE_INPUT.name) }
+    val step = runCatching { LoginDialogStep.valueOf(stepName) }.getOrDefault(LoginDialogStep.PHONE_INPUT)
+    var mobile by rememberSaveable { mutableStateOf("") }
+    var smsCode by rememberSaveable { mutableStateOf("") }
+    var deviceId by rememberSaveable { mutableStateOf("") }
+    var geetestHtml by rememberSaveable { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
-    var statusText by remember { mutableStateOf("") }
-    var errorText by remember { mutableStateOf("") }
+    var statusText by rememberSaveable { mutableStateOf("") }
+    var errorText by rememberSaveable { mutableStateOf("") }
 
     Dialog(
         onDismissRequest = { if (!busy) onDismiss() },
@@ -96,7 +99,9 @@ fun GeetestLoginDialog(
             tonalElevation = 6.dp
         ) {
             Column(
-                modifier = Modifier.padding(16.dp),
+                modifier = Modifier
+                    .padding(16.dp)
+                    .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Row(
@@ -165,7 +170,7 @@ fun GeetestLoginDialog(
                                             captchaId = stepRes.config.captchaId
                                         )
                                         statusText = "请拖动完成下方滑块验证，通过后将自动发短信"
-                                        step = LoginDialogStep.GEETEST_SLIDER
+                                        stepName = LoginDialogStep.GEETEST_SLIDER.name
                                     }.onFailure { err ->
                                         statusText = ""
                                         errorText = err.message ?: "获取极验配置失败"
@@ -198,14 +203,10 @@ fun GeetestLoginDialog(
                                             }
                                             if (handledCallback) return true
                                             handledCallback = true
-                                            val rawData = Uri.parse(urlStr).getQueryParameter("data").orEmpty()
-                                            val decoded = runCatching {
-                                                URLDecoder.decode(rawData, "UTF-8")
-                                            }.getOrDefault(rawData)
-                                            val payload = parseGeetestPayload(json, decoded)
+                                            val payload = extractGeetestPayloadFromCallbackUrl(urlStr, json)
                                             if (payload == null) {
                                                 errorText = "解析滑块验证结果失败，请重试"
-                                                step = LoginDialogStep.PHONE_INPUT
+                                                stepName = LoginDialogStep.PHONE_INPUT.name
                                                 return true
                                             }
                                             busy = true
@@ -216,16 +217,17 @@ fun GeetestLoginDialog(
                                                 busy = false
                                                 sendRes.onSuccess {
                                                     statusText = "短信验证码已发送，请查收并输入"
-                                                    step = LoginDialogStep.SMS_INPUT
+                                                    stepName = LoginDialogStep.SMS_INPUT.name
                                                 }.onFailure { err ->
                                                     statusText = ""
                                                     errorText = err.message ?: "发送短信失败"
-                                                    step = LoginDialogStep.PHONE_INPUT
+                                                    stepName = LoginDialogStep.PHONE_INPUT.name
                                                 }
                                             }
                                             return true
                                         }
                                     }
+                                    clearCache(true)
                                     loadDataWithBaseURL(
                                         "https://captcha4.geely.com/",
                                         geetestHtml,
@@ -234,6 +236,10 @@ fun GeetestLoginDialog(
                                         null
                                     )
                                 }
+                            },
+                            onRelease = { webView ->
+                                webView.stopLoading()
+                                webView.destroy()
                             }
                         )
                         OutlinedButton(
@@ -242,7 +248,7 @@ fun GeetestLoginDialog(
                             onClick = {
                                 errorText = ""
                                 statusText = ""
-                                step = LoginDialogStep.PHONE_INPUT
+                                stepName = LoginDialogStep.PHONE_INPUT.name
                             }
                         ) {
                             Text("返回修改手机号")
@@ -269,7 +275,7 @@ fun GeetestLoginDialog(
                                 onClick = {
                                     smsCode = ""
                                     errorText = ""
-                                    step = LoginDialogStep.PHONE_INPUT
+                                    stepName = LoginDialogStep.PHONE_INPUT.name
                                 }
                             ) {
                                 Text("重新获取")
@@ -301,6 +307,50 @@ fun GeetestLoginDialog(
             }
         }
     }
+}
+
+internal fun extractGeetestPayloadFromCallbackUrl(
+    urlStr: String,
+    json: Json = Json { ignoreUnknownKeys = true }
+): GeetestValidatePayload? {
+    if (!urlStr.startsWith("lynkco-geetest://done")) return null
+    val queryStart = urlStr.indexOf('?')
+    if (queryStart < 0 || queryStart >= urlStr.lastIndex) return null
+    val queryPart = urlStr.substring(queryStart + 1).substringBefore('#')
+    val rawEncodedData = queryPart
+        .split('&')
+        .firstNotNullOfOrNull { pair ->
+            val eqIdx = pair.indexOf('=')
+            if (eqIdx > 0 && pair.substring(0, eqIdx) == "data") {
+                pair.substring(eqIdx + 1)
+            } else {
+                null
+            }
+        }
+        ?: return null
+    val decoded = decodePercentEncodingUtf8(rawEncodedData) ?: return null
+    return parseGeetestPayload(json, decoded)
+}
+
+private fun decodePercentEncodingUtf8(encoded: String): String? {
+    val out = ByteArrayOutputStream(encoded.length)
+    var i = 0
+    while (i < encoded.length) {
+        val ch = encoded[i]
+        if (ch == '%') {
+            if (i + 2 >= encoded.length) return null
+            val hi = Character.digit(encoded[i + 1], 16)
+            val lo = Character.digit(encoded[i + 2], 16)
+            if (hi < 0 || lo < 0) return null
+            out.write((hi shl 4) or lo)
+            i += 3
+        } else {
+            val bytes = ch.toString().toByteArray(Charsets.UTF_8)
+            out.write(bytes)
+            i += 1
+        }
+    }
+    return String(out.toByteArray(), Charsets.UTF_8)
 }
 
 private fun parseGeetestPayload(json: Json, raw: String): GeetestValidatePayload? {

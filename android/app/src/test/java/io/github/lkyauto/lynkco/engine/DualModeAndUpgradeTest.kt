@@ -89,6 +89,7 @@ class DualModeAndUpgradeTest {
         assertTrue(ServiceLifecyclePolicy.isNonRetryableError("可能被官方 App 顶下线"))
         assertTrue(ServiceLifecyclePolicy.isNonRetryableError("RefreshToken 已过期"))
         assertTrue(ServiceLifecyclePolicy.isNonRetryableError("未配置签名密钥"))
+        assertTrue(ServiceLifecyclePolicy.isNonRetryableError("未找到有效领克账号凭据，请先在应用内完成「滑块 + 短信登录」或导入迁移 JSON"))
         assertTrue(ServiceLifecyclePolicy.isNonRetryableError("Shizuku 未运行或未授权"))
         assertTrue(ServiceLifecyclePolicy.isNonRetryableError("PIN 自动解锁熔断"))
         assertFalse(ServiceLifecyclePolicy.isNonRetryableError("SocketTimeoutException: connect timed out"))
@@ -123,18 +124,29 @@ class DualModeAndUpgradeTest {
 
         var alarmsCancelled = false
         var keepAliveStopped = false
+        // Before user opens new UI, untouched v1.0.4 upgrade keeps pre-existing schedule across reboot/replace
+        // but does NOT auto-arm on cold UI launch while upgrade gate is pending
+        assertTrue(LegalConsentCoordinator.shouldArmBackgroundScheduling(cfgStore.load()))
+        assertFalse(LegalConsentCoordinator.shouldAutoArmOnAppLaunch(cfgStore.load()))
+        assertFalse(LegalConsentCoordinator.shouldArmBackgroundScheduling(AppConfig()))
+        assertFalse(LegalConsentCoordinator.shouldAutoArmOnAppLaunch(AppConfig()))
+
         LegalConsentCoordinator.declineUpgrade(
+            configStore = cfgStore,
             cancelAlarms = { alarmsCancelled = true },
             stopKeepAlive = { keepAliveStopped = true }
         )
         assertTrue(alarmsCancelled)
         assertTrue(keepAliveStopped)
-        // Original user config MUST remain intact on decline
+        // Original user config MUST remain intact on decline, while background scheduling stays blocked
         val afterDecline = cfgStore.load()
         assertTrue(afterDecline.scheduleEnabled)
         assertTrue(afterDecline.keepAliveEnabled)
         assertEquals("123456", afterDecline.unlockPin)
         assertEquals(0, afterDecline.legalConsentVersion)
+        assertTrue(afterDecline.upgradeConsentDeclined)
+        assertFalse(LegalConsentCoordinator.shouldArmBackgroundScheduling(afterDecline))
+        assertFalse(LegalConsentCoordinator.shouldAutoArmOnAppLaunch(afterDecline))
 
         // Later re-open and accept -> restores schedule & keep-alive cleanly
         var scheduledCfg: AppConfig? = null
@@ -147,6 +159,9 @@ class DualModeAndUpgradeTest {
         )
         assertEquals(CURRENT_LEGAL_CONSENT_VERSION, accepted.legalConsentVersion)
         assertEquals("2026-12-16T21:30:00+08:00", accepted.legalConsentAcceptedAtIso)
+        assertFalse(accepted.upgradeConsentDeclined)
+        assertTrue(LegalConsentCoordinator.shouldArmBackgroundScheduling(accepted))
+        assertTrue(LegalConsentCoordinator.shouldAutoArmOnAppLaunch(accepted))
         assertEquals(6, scheduledCfg?.scheduleHour)
         assertEquals(true, syncedKeepAlive)
     }
