@@ -117,6 +117,9 @@ jobs:
             | python -c 'import re,sys; m=re.search(r"SHA-256 digest:\s*([0-9A-Fa-f]{64})", sys.stdin.read()); assert m, "No SHA-256 cert digest from apksigner"; print(m.group(1).lower())')
 
           NOTES="$INPUT_NOTES"
+          if [ -z "$NOTES" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            NOTES=$(git tag -l --format='%(contents)' "$TAG" || true)
+          fi
           if [ -z "$NOTES" ]; then
             NOTES="Android 正式版 ${TAG}（Release 签名全量包，支持应用内多镜像 OTA 升级）。"
           fi
