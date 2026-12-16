@@ -1,0 +1,256 @@
+name: Build & Publish Android Release OTA
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "!ios-*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag name (e.g. v1.1.0)"
+        required: true
+        type: string
+      release_notes:
+        description: "Optional Chinese release notes shown in OTA update dialog"
+        required: false
+        default: ""
+        type: string
+      prerelease:
+        description: "Mark as pre-release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-android-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-android:
+    name: Test, Sign Release APK & Publish Multi-Mirror OTA
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (full history for mirror sync)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run OTA release script tests
+        run: python -m unittest tests/test_ota_scripts.py -v
+
+      - name: Run Android JVM unit test suite
+        working-directory: android
+        run: ./gradlew testDebugUnitTest
+
+      - name: Decode permanent Release Keystore
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RELEASE_KEYSTORE_BASE64" ]; then
+            echo "::error::Missing RELEASE_KEYSTORE_BASE64 secret"
+            exit 1
+          fi
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "${RUNNER_TEMP}/lynkco-release.jks"
+          chmod 600 "${RUNNER_TEMP}/lynkco-release.jks"
+
+      - name: Build signed Release APK (arm64-v8a)
+        working-directory: android
+        env:
+          RELEASE_STORE_FILE: ${{ runner.temp }}/lynkco-release.jks
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: ./gradlew assembleRelease
+
+      - name: Verify APK signature & extract metadata
+        id: apk
+        env:
+          INPUT_TAG: ${{ inputs.tag_name }}
+          INPUT_NOTES: ${{ inputs.release_notes }}
+          INPUT_PRE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          APK_SRC="android/app/build/outputs/apk/release/app-release.apk"
+          META_JSON="android/app/build/outputs/apk/release/output-metadata.json"
+          if [ ! -f "$APK_SRC" ]; then
+            echo "::error::Signed Release APK not found at $APK_SRC"
+            exit 1
+          fi
+
+          VERSION_CODE=$(python -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["elements"][0]["versionCode"])' "$META_JSON")
+          VERSION_NAME=$(python -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["elements"][0]["versionName"])' "$META_JSON")
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          if [ -z "$TAG" ] || [ "$TAG" = "master" ]; then
+            TAG="v${VERSION_NAME}"
+          fi
+          APK_NAME="lynkco-shizuku-auto-${TAG}-arm64.apk"
+          APK_OUT="${RUNNER_TEMP}/${APK_NAME}"
+          cp "$APK_SRC" "$APK_OUT"
+
+          CERT_SHA256=$(keytool -J-Duser.language=en -J-Duser.region=US -printcert -jarfile "$APK_OUT" \
+            | python -c 'import re,sys; m=re.search(r"SHA256:\s*([0-9A-Fa-f:]+)", sys.stdin.read()); assert m, "No SHA256 cert"; print(m.group(1).replace(":","").lower())')
+
+          NOTES="$INPUT_NOTES"
+          if [ -z "$NOTES" ]; then
+            NOTES="Android 正式版 ${TAG}（Release 签名全量包，支持应用内多镜像 OTA 升级）。"
+          fi
+
+          {
+            echo "tag=${TAG}"
+            echo "version_code=${VERSION_CODE}"
+            echo "version_name=${VERSION_NAME}"
+            echo "apk_name=${APK_NAME}"
+            echo "apk_path=${APK_OUT}"
+            echo "cert_sha256=${CERT_SHA256}"
+            echo "prerelease=${INPUT_PRE:-false}"
+            echo "notes<<EOF_NOTES"
+            echo "${NOTES}"
+            echo "EOF_NOTES"
+          } >> "$GITHUB_OUTPUT"
+          echo "[OK] Verified Release APK: ${APK_NAME} (code=${VERSION_CODE}, ver=${VERSION_NAME}, cert=${CERT_SHA256})"
+
+      - name: Publish GitHub Release & upload APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.apk.outputs.tag }}"
+          APK_PATH="${{ steps.apk.outputs.apk_path }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_PATH" --clobber
+          else
+            PRE_FLAG=""
+            if [ "${{ steps.apk.outputs.prerelease }}" = "true" ]; then
+              PRE_FLAG="--prerelease"
+            fi
+            gh release create "$TAG" "$APK_PATH" \
+              --title "$TAG" \
+              --notes "${{ steps.apk.outputs.notes }}" \
+              $PRE_FLAG
+          fi
+
+      - name: Pre-sync current commit to CNB mirror before creating CNB Release
+        continue-on-error: true
+        env:
+          MIRROR_URL: ${{ secrets.CNB_MIRROR_URL }}
+          MIRROR_USER: ${{ secrets.CNB_USERNAME }}
+          MIRROR_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MIRROR_URL" ] || [ -z "$MIRROR_TOKEN" ]; then
+            echo "[SKIP] CNB mirror secrets not configured"
+            exit 0
+          fi
+          USER_VAL="${MIRROR_USER:-cnb}"
+          ASKPASS="$(mktemp)"
+          trap 'rm -f "$ASKPASS"' EXIT
+          cat <<'EOF' > "$ASKPASS"
+          #!/usr/bin/env sh
+          case "$1" in
+            *Username*|*username*) printf '%s\n' "$USER_VAL" ;;
+            *) printf '%s\n' "$MIRROR_TOKEN" ;;
+          esac
+          EOF
+          chmod 700 "$ASKPASS"
+          USER_VAL="$USER_VAL" GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$ASKPASS" git push --force "$MIRROR_URL" HEAD:refs/heads/master
+          echo "[OK] Pre-synced release commit to Tencent CNB"
+
+      - name: Publish CNB Release attachment & probe anonymous download
+        continue-on-error: true
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: |
+          set -euo pipefail
+          PRE_ARG=""
+          if [ "${{ steps.apk.outputs.prerelease }}" = "true" ]; then
+            PRE_ARG="--prerelease"
+          fi
+          python scripts/android/publish_cnb_release.py \
+            --repo "${GITHUB_REPOSITORY}" \
+            --tag "${{ steps.apk.outputs.tag }}" \
+            --commitish "${GITHUB_SHA}" \
+            --title "${{ steps.apk.outputs.tag }}" \
+            --body "${{ steps.apk.outputs.notes }}" \
+            --apk "${{ steps.apk.outputs.apk_path }}" \
+            --output-url-file "${RUNNER_TEMP}/cnb_url.txt" \
+            $PRE_ARG
+
+      - name: Generate android/update-manifest.json
+        run: |
+          set -euo pipefail
+          GITHUB_APK_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${{ steps.apk.outputs.tag }}/${{ steps.apk.outputs.apk_name }}"
+          python scripts/android/generate_ota_manifest.py \
+            --apk "${{ steps.apk.outputs.apk_path }}" \
+            --version-code "${{ steps.apk.outputs.version_code }}" \
+            --version-name "${{ steps.apk.outputs.version_name }}" \
+            --min-sdk 29 \
+            --release-notes "${{ steps.apk.outputs.notes }}" \
+            --github-url "$GITHUB_APK_URL" \
+            --cnb-url-file "${RUNNER_TEMP}/cnb_url.txt" \
+            --cert-sha256 "${{ steps.apk.outputs.cert_sha256 }}" \
+            --output "android/update-manifest.json"
+          cat android/update-manifest.json
+
+      - name: Commit updated android/update-manifest.json to master
+        if: steps.apk.outputs.prerelease != 'true'
+        run: |
+          set -euo pipefail
+          cp android/update-manifest.json "${RUNNER_TEMP}/update-manifest.json"
+          git fetch origin master
+          git checkout -B master origin/master
+          cp "${RUNNER_TEMP}/update-manifest.json" android/update-manifest.json
+          if git diff --quiet android/update-manifest.json; then
+            echo "[INFO] android/update-manifest.json unchanged; skipping commit"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add android/update-manifest.json
+          git commit -m "chore(android): update OTA manifest for ${{ steps.apk.outputs.tag }} [skip ci]"
+          git push origin master
+
+      - name: Sync master to CNB mirror & purge jsDelivr manifest cache
+        if: steps.apk.outputs.prerelease != 'true'
+        continue-on-error: true
+        env:
+          MIRROR_URL: ${{ secrets.CNB_MIRROR_URL }}
+          MIRROR_USER: ${{ secrets.CNB_USERNAME }}
+          MIRROR_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "$MIRROR_URL" ] && [ -n "$MIRROR_TOKEN" ]; then
+            USER_VAL="${MIRROR_USER:-cnb}"
+            ASKPASS="$(mktemp)"
+            trap 'rm -f "$ASKPASS"' EXIT
+            cat <<'EOF' > "$ASKPASS"
+            #!/usr/bin/env sh
+            case "$1" in
+              *Username*|*username*) printf '%s\n' "$USER_VAL" ;;
+              *) printf '%s\n' "$MIRROR_TOKEN" ;;
+            esac
+            EOF
+            chmod 700 "$ASKPASS"
+            USER_VAL="$USER_VAL" GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$ASKPASS" git push --force "$MIRROR_URL" HEAD:refs/heads/master
+            echo "[OK] Synced master (with android/update-manifest.json) to Tencent CNB"
+          fi
+          curl -fsSL --max-time 15 "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@master/android/update-manifest.json" || true
+          echo ""
