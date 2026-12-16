@@ -12,6 +12,7 @@ import io.github.lkyauto.lynkco.engine.WeChatShareExecutor
 import io.github.lkyauto.lynkco.notify.AndroidLocalNotifier
 import io.github.lkyauto.lynkco.notify.NotificationDispatcher
 import io.github.lkyauto.lynkco.ocr.MlKitChineseOcrEngine
+import io.github.lkyauto.lynkco.ota.OtaUpdateClient
 import io.github.lkyauto.lynkco.protocol.KeyVaultExtractor
 import io.github.lkyauto.lynkco.protocol.LynkCoApiClient
 import io.github.lkyauto.lynkco.protocol.ProtocolStateStore
@@ -41,6 +42,12 @@ class AppContainer(context: Context) {
     )
 
     val protocolHttpClient = LynkCoApiClient.defaultHttpClient(timeoutSec = 30)
+
+    val otaCacheDir: File = File(appContext.cacheDir, "ota")
+
+    val otaUpdateClient = OtaUpdateClient(
+        httpClient = OtaUpdateClient.defaultHttpClient()
+    )
 
     val keyVaultExtractor = KeyVaultExtractor.fromContext(
         context = appContext,

@@ -4,4 +4,5 @@
     <files-path name="exports" path="exports/" />
     <files-path name="calibration" path="calibration/" />
     <cache-path name="share_cache" path="exports/" />
+    <cache-path name="ota_apks" path="ota/" />
 </paths>

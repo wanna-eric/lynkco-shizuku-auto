@@ -39,6 +39,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import io.github.lkyauto.lynkco.BuildConfig
 import io.github.lkyauto.lynkco.state.BarkMethod
 import io.github.lkyauto.lynkco.state.BouncerTrigger
 import io.github.lkyauto.lynkco.state.ExecutionMode
@@ -589,6 +590,25 @@ fun SettingsScreen(
         ElevatedCard(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("维护、合规与帮助", fontWeight = FontWeight.Bold)
+                Text(
+                    "当前版本：v${BuildConfig.VERSION_NAME}（code ${BuildConfig.VERSION_CODE}）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        enabled = !uiState.otaState.checking && !uiState.otaState.downloading,
+                        onClick = { viewModel.checkForUpdate(manual = true) }
+                    ) {
+                        Text(if (uiState.otaState.checking) "检查更新中..." else "检查在线更新")
+                    }
+                    if (uiState.otaState.availableUpdate != null) {
+                        OutlinedButton(onClick = { viewModel.openOtaDialog() }) {
+                            Text("下载 v${uiState.otaState.availableUpdate.versionName}")
+                        }
+                    }
+                }
                 Text("机型保活指引：${oemGuide.brandTitle}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
                 if (!isProtocol) {
                     Text(oemGuide.shizukuTips, style = MaterialTheme.typography.bodySmall)

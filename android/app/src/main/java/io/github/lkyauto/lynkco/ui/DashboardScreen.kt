@@ -1,5 +1,6 @@
 package io.github.lkyauto.lynkco.ui
 
+import android.os.Build
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -26,7 +27,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.github.lkyauto.lynkco.BuildConfig
+import io.github.lkyauto.lynkco.ota.OtaUpdatePolicy
 import io.github.lkyauto.lynkco.state.ExecutionMode
 import io.github.lkyauto.lynkco.state.ShareMode
 
@@ -126,6 +130,43 @@ fun DashboardScreen(
                 }
                 OutlinedButton(onClick = { showSwitchConfirm = true }) {
                     Text("切换模式")
+                }
+            }
+        }
+
+        // Optional OTA update card
+        val pendingUpdate = uiState.otaState.availableUpdate
+        if (pendingUpdate != null && OtaUpdatePolicy.shouldShowDashboardBanner(
+                manifest = pendingUpdate,
+                currentVersionCode = BuildConfig.VERSION_CODE,
+                deviceSdkInt = Build.VERSION.SDK_INT,
+                dismissedVersionCode = uiState.config.dismissedOtaVersionCode
+            )
+        ) {
+            ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "发现新版本 v${pendingUpdate.versionName}（当前 v${BuildConfig.VERSION_NAME}）",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    if (pendingUpdate.releaseNotes.isNotBlank()) {
+                        Text(
+                            text = pendingUpdate.releaseNotes,
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { viewModel.openOtaDialog() }) {
+                            Text("立即更新")
+                        }
+                        TextButton(onClick = { viewModel.dismissOtaBanner(pendingUpdate.versionCode) }) {
+                            Text("忽略此版")
+                        }
+                    }
                 }
             }
         }

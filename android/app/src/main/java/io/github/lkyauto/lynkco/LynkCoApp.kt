@@ -2,6 +2,7 @@ package io.github.lkyauto.lynkco
 
 import android.app.Application
 import io.github.lkyauto.lynkco.calibration.WeChatCalibrationSession
+import io.github.lkyauto.lynkco.ota.ApkInstaller
 import io.github.lkyauto.lynkco.scheduler.AutomationForegroundService
 import io.github.lkyauto.lynkco.scheduler.AutomationServiceHooks
 import io.github.lkyauto.lynkco.scheduler.DailyAlarmScheduler
@@ -80,6 +81,7 @@ class LynkCoApp : Application() {
                 AutomationForegroundService.syncKeepAlive(this, false)
             }
             runCatching { c.accessibilityGuard.recoverPendingCleanupIfNeeded() }
+            runCatching { ApkInstaller.cleanupStaleCache(c.otaCacheDir) }
         }
 
         appScope.launch {
@@ -93,6 +95,7 @@ class LynkCoApp : Application() {
                 }
             }
             runCatching { c.accessibilityGuard.recoverPendingCleanupIfNeeded() }
+            runCatching { ApkInstaller.cleanupStaleCache(c.otaCacheDir) }
         }
     }
 }

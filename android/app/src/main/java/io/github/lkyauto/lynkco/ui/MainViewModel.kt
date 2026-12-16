@@ -13,11 +13,17 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import io.github.lkyauto.lynkco.AppContainer
+import io.github.lkyauto.lynkco.BuildConfig
 import io.github.lkyauto.lynkco.a11y.LynkCoAccessibilityService
 import io.github.lkyauto.lynkco.calibration.CalibrationPoint
 import io.github.lkyauto.lynkco.calibration.CalibrationProfile
 import io.github.lkyauto.lynkco.calibration.WeChatStep
 import io.github.lkyauto.lynkco.engine.WorkflowRunOptions
+import io.github.lkyauto.lynkco.ota.ApkInstaller
+import io.github.lkyauto.lynkco.ota.ApkVerifyStatus
+import io.github.lkyauto.lynkco.ota.OtaDownloadProgress
+import io.github.lkyauto.lynkco.ota.OtaManifest
+import io.github.lkyauto.lynkco.ota.OtaUpdatePolicy
 import io.github.lkyauto.lynkco.protocol.GeetestValidatePayload
 import io.github.lkyauto.lynkco.protocol.ProtocolConfigImporter
 import io.github.lkyauto.lynkco.protocol.ProtocolCrypto
@@ -34,7 +40,9 @@ import io.github.lkyauto.lynkco.state.LynkCoClock
 import io.github.lkyauto.lynkco.state.RunRecord
 import io.github.lkyauto.lynkco.state.SecretMasker
 import io.github.lkyauto.lynkco.state.ShareMode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -50,6 +58,22 @@ import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.atomic.AtomicBoolean
+
+data class OtaUiState(
+    val checking: Boolean = false,
+    val showDialog: Boolean = false,
+    val availableUpdate: OtaManifest? = null,
+    val sourceMirrorName: String = "",
+    val downloading: Boolean = false,
+    val progress: OtaDownloadProgress? = null,
+    val readyApkFile: File? = null,
+    val preDownloadSignatureHint: Boolean = false,
+    val signatureMismatch: Boolean = false,
+    val canInstallUnknownApps: Boolean = true,
+    val statusMessage: String = "",
+    val errorMessage: String = ""
+)
 
 data class UiState(
     val config: AppConfig = AppConfig(),
@@ -82,7 +106,8 @@ data class UiState(
     val hasRulesOverride: Boolean = false,
     val rulesWarnings: List<String> = emptyList(),
     val statusBanner: String = "",
-    val showOnboardingOverride: Boolean = false
+    val showOnboardingOverride: Boolean = false,
+    val otaState: OtaUiState = OtaUiState()
 )
 
 class MainViewModel(
@@ -90,6 +115,8 @@ class MainViewModel(
 ) : ViewModel() {
 
     private val configMutex = Mutex()
+    private val autoOtaCheckTriggered = AtomicBoolean(false)
+    private var otaDownloadJob: Job? = null
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
 
@@ -149,6 +176,7 @@ class MainViewModel(
 
             val hasProtoCreds = (protoCreds.refreshToken.isNotBlank() && protoCreds.deviceId.isNotBlank()) ||
                 protoCreds.token.isNotBlank()
+            val canInstallUnknownApps = ApkInstaller.canRequestPackageInstalls(ctx)
 
             _state.update {
                 it.copy(
@@ -172,10 +200,228 @@ class MainViewModel(
                     calibrationCaptureFiles = captureMap,
                     activeRulesRaw = rulesRaw,
                     hasRulesOverride = container.rulesRepository.hasOverride(),
-                    rulesWarnings = rulesParsed?.warnings.orEmpty()
+                    rulesWarnings = rulesParsed?.warnings.orEmpty(),
+                    otaState = it.otaState.copy(canInstallUnknownApps = canInstallUnknownApps)
                 )
             }
+
+            if (OtaUpdatePolicy.shouldAutoCheck(cfg, System.currentTimeMillis()) &&
+                autoOtaCheckTriggered.compareAndSet(false, true)
+            ) {
+                checkForUpdate(manual = false)
+            }
         }
+    }
+
+    fun checkForUpdate(manual: Boolean) {
+        if (_state.value.otaState.checking || _state.value.otaState.downloading) {
+            if (manual) setBanner("正在检查或下载更新，请稍候")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update {
+                it.copy(
+                    otaState = it.otaState.copy(
+                        checking = true,
+                        errorMessage = "",
+                        statusMessage = if (manual) "正在从多镜像检查新版本..." else it.otaState.statusMessage
+                    )
+                )
+            }
+            val nowMs = System.currentTimeMillis()
+            val result = runCatching { container.otaUpdateClient.fetchManifest() }
+            result.onSuccess { fetched ->
+                configMutex.withLock {
+                    container.configStore.update { it.copy(lastOtaCheckAtMillis = nowMs) }
+                }
+                val manifest = fetched.manifest
+                val available = OtaUpdatePolicy.isUpdateAvailable(
+                    manifest = manifest,
+                    currentVersionCode = BuildConfig.VERSION_CODE,
+                    deviceSdkInt = Build.VERSION.SDK_INT
+                )
+                val installedCerts = ApkInstaller.getInstalledSigningCerts(container.appContext)
+                val sigHint = ApkInstaller.isCertFingerprintMismatchHint(installedCerts, manifest.certSha256)
+                val canInstall = ApkInstaller.canRequestPackageInstalls(container.appContext)
+                if (available) {
+                    _state.update { cur ->
+                        val sameManifest = cur.otaState.availableUpdate?.versionCode == manifest.versionCode &&
+                            cur.otaState.availableUpdate?.sha256 == manifest.sha256
+                        cur.copy(
+                            config = cur.config.copy(lastOtaCheckAtMillis = nowMs),
+                            otaState = cur.otaState.copy(
+                                checking = false,
+                                availableUpdate = manifest,
+                                sourceMirrorName = fetched.sourceMirror.name.ifBlank { fetched.sourceMirror.id },
+                                preDownloadSignatureHint = sigHint,
+                                signatureMismatch = if (sameManifest) cur.otaState.signatureMismatch else false,
+                                readyApkFile = if (sameManifest) cur.otaState.readyApkFile else null,
+                                canInstallUnknownApps = canInstall,
+                                showDialog = if (manual) true else cur.otaState.showDialog,
+                                statusMessage = "",
+                                errorMessage = ""
+                            )
+                        )
+                    }
+                } else {
+                    _state.update { cur ->
+                        cur.copy(
+                            config = cur.config.copy(lastOtaCheckAtMillis = nowMs),
+                            otaState = cur.otaState.copy(
+                                checking = false,
+                                availableUpdate = null,
+                                readyApkFile = null,
+                                showDialog = false,
+                                statusMessage = "",
+                                errorMessage = ""
+                            )
+                        )
+                    }
+                    if (manual) {
+                        setBanner("当前已是最新版本（v${BuildConfig.VERSION_NAME}）")
+                    }
+                }
+            }.onFailure { err ->
+                _state.update { cur ->
+                    cur.copy(
+                        otaState = cur.otaState.copy(
+                            checking = false,
+                            statusMessage = ""
+                        )
+                    )
+                }
+                if (manual) {
+                    setBanner("检查更新失败：${SecretMasker.redact(err.message ?: err.toString())}")
+                }
+            }
+        }
+    }
+
+    fun openOtaDialog() {
+        val canInstall = ApkInstaller.canRequestPackageInstalls(container.appContext)
+        _state.update {
+            it.copy(
+                otaState = it.otaState.copy(
+                    showDialog = true,
+                    canInstallUnknownApps = canInstall,
+                    errorMessage = ""
+                )
+            )
+        }
+    }
+
+    fun closeOtaDialog() {
+        _state.update {
+            it.copy(otaState = it.otaState.copy(showDialog = false))
+        }
+    }
+
+    fun dismissOtaBanner(versionCode: Int) {
+        updateConfig { it.copy(dismissedOtaVersionCode = versionCode) }
+    }
+
+    fun startOtaDownload(manifest: OtaManifest) {
+        if (_state.value.otaState.downloading) return
+        otaDownloadJob?.cancel()
+        otaDownloadJob = viewModelScope.launch(Dispatchers.IO) {
+            _state.update {
+                it.copy(
+                    otaState = it.otaState.copy(
+                        showDialog = true,
+                        downloading = true,
+                        progress = null,
+                        readyApkFile = null,
+                        signatureMismatch = false,
+                        statusMessage = "正在连接更新镜像...",
+                        errorMessage = ""
+                    )
+                )
+            }
+            try {
+                val dl = container.otaUpdateClient.downloadVerifiedApk(
+                    manifest = manifest,
+                    cacheDir = container.otaCacheDir,
+                    onProgress = { prog ->
+                        _state.update { cur ->
+                            cur.copy(otaState = cur.otaState.copy(progress = prog))
+                        }
+                    }
+                )
+                ApkInstaller.cleanupStaleCache(container.otaCacheDir, keepFileName = dl.apkFile.name)
+                val verify = ApkInstaller.verifyDownloadedApk(container.appContext, dl.apkFile)
+                val canInstall = ApkInstaller.canRequestPackageInstalls(container.appContext)
+                when (verify) {
+                    is ApkVerifyStatus.Matched -> {
+                        val sourceDesc = if (dl.reusedCache) "本地已校验缓存" else dl.sourceMirror.name.ifBlank { dl.sourceMirror.id }
+                        _state.update { cur ->
+                            cur.copy(
+                                otaState = cur.otaState.copy(
+                                    downloading = false,
+                                    readyApkFile = dl.apkFile,
+                                    signatureMismatch = false,
+                                    canInstallUnknownApps = canInstall,
+                                    statusMessage = "下载并校验完成（来源：$sourceDesc，SHA-256 与签名一致）",
+                                    errorMessage = ""
+                                )
+                            )
+                        }
+                    }
+                    is ApkVerifyStatus.SignatureMismatch -> {
+                        runCatching { dl.apkFile.delete() }
+                        _state.update { cur ->
+                            cur.copy(
+                                otaState = cur.otaState.copy(
+                                    downloading = false,
+                                    readyApkFile = null,
+                                    signatureMismatch = true,
+                                    statusMessage = "",
+                                    errorMessage = "当前已装版本与新版 Release 签名证书不一致，Android 不允许直接覆盖安装。请先备份配置并卸载旧版，再前往 Releases 页面安装新版。"
+                                )
+                            )
+                        }
+                    }
+                    is ApkVerifyStatus.InvalidApk -> {
+                        runCatching { dl.apkFile.delete() }
+                        _state.update { cur ->
+                            cur.copy(
+                                otaState = cur.otaState.copy(
+                                    downloading = false,
+                                    readyApkFile = null,
+                                    statusMessage = "",
+                                    errorMessage = "安装包安全校验未通过：${verify.reason}"
+                                )
+                            )
+                        }
+                    }
+                }
+            } catch (_: CancellationException) {
+                _state.update { cur ->
+                    cur.copy(
+                        otaState = cur.otaState.copy(
+                            downloading = false,
+                            progress = null,
+                            statusMessage = "已取消下载"
+                        )
+                    )
+                }
+            } catch (e: Throwable) {
+                _state.update { cur ->
+                    cur.copy(
+                        otaState = cur.otaState.copy(
+                            downloading = false,
+                            progress = null,
+                            statusMessage = "",
+                            errorMessage = "下载更新失败：${SecretMasker.redact(e.message ?: e.toString())}"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelOtaDownload() {
+        otaDownloadJob?.cancel()
+        otaDownloadJob = null
     }
 
     fun clearBanner() {

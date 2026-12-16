@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -38,10 +39,13 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.lkyauto.lynkco.LynkCoApp
 import io.github.lkyauto.lynkco.calibration.WeChatStep
+import io.github.lkyauto.lynkco.ota.ApkInstaller
+import io.github.lkyauto.lynkco.ota.OtaMirrorRegistry
 import io.github.lkyauto.lynkco.shizuku.ShizukuBridge
 import io.github.lkyauto.lynkco.state.ExecutionMode
 import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
+import java.io.File
 
 class MainActivity : ComponentActivity() {
 
@@ -97,6 +101,29 @@ class MainActivity : ComponentActivity() {
                         shareDiagnosticZip(runId)
                     },
                     onReadClipboard = { readClipboardText() },
+                    onOpenUnknownSourcesSettings = {
+                        runCatching {
+                            startActivity(ApkInstaller.buildUnknownSourcesSettingsIntent(this@MainActivity))
+                        }.onFailure { e ->
+                            viewModel.setBanner("打开授权设置失败：${e.message}")
+                        }
+                    },
+                    onInstallApk = { apkFile ->
+                        runCatching {
+                            startActivity(ApkInstaller.buildInstallApkIntent(this@MainActivity, apkFile))
+                        }.onFailure { e ->
+                            viewModel.setBanner("唤起系统安装器失败：${e.message}")
+                        }
+                    },
+                    onOpenReleasesPage = {
+                        runCatching {
+                            startActivity(
+                                Intent(Intent.ACTION_VIEW, Uri.parse(OtaMirrorRegistry.RELEASES_PAGE_URL))
+                            )
+                        }.onFailure { e ->
+                            viewModel.setBanner("打开浏览器失败：${e.message}")
+                        }
+                    },
                     onExitApp = { finishAffinity() }
                 )
             }
@@ -151,6 +178,9 @@ private fun MainRoot(
     onPickImageForStep: (WeChatStep) -> Unit,
     onShareZipFile: (String) -> Unit,
     onReadClipboard: () -> String,
+    onOpenUnknownSourcesSettings: () -> Unit,
+    onInstallApk: (File) -> Unit,
+    onOpenReleasesPage: () -> Unit,
     onExitApp: () -> Unit
 ) {
     val uiState by viewModel.state.collectAsStateWithLifecycle()
@@ -180,6 +210,20 @@ private fun MainRoot(
     val showOnboarding = LegalConsentContent.needsOnboarding(uiState.config, uiState.showOnboardingOverride)
     val showFullScreenOverlay = uiState.showLegalViewer || showUpgradeLegalGate || showOnboarding || showRulesEditor
     val isShizukuMode = uiState.config.executionMode == ExecutionMode.SHIZUKU_UI
+
+    val dialogManifest = uiState.otaState.availableUpdate
+    if (uiState.otaState.showDialog && dialogManifest != null && !showUpgradeLegalGate && !showOnboarding) {
+        OtaUpdateDialog(
+            otaState = uiState.otaState,
+            manifest = dialogManifest,
+            onDismiss = { viewModel.closeOtaDialog() },
+            onStartDownload = { viewModel.startOtaDownload(it) },
+            onCancelDownload = { viewModel.cancelOtaDownload() },
+            onOpenUnknownSourcesSettings = onOpenUnknownSourcesSettings,
+            onInstallApk = onInstallApk,
+            onOpenReleasesPage = onOpenReleasesPage
+        )
+    }
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
