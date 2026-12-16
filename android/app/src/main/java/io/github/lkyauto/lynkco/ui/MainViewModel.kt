@@ -18,12 +18,21 @@ import io.github.lkyauto.lynkco.calibration.CalibrationPoint
 import io.github.lkyauto.lynkco.calibration.CalibrationProfile
 import io.github.lkyauto.lynkco.calibration.WeChatStep
 import io.github.lkyauto.lynkco.engine.WorkflowRunOptions
+import io.github.lkyauto.lynkco.protocol.GeetestValidatePayload
+import io.github.lkyauto.lynkco.protocol.ProtocolConfigImporter
+import io.github.lkyauto.lynkco.protocol.ProtocolCrypto
+import io.github.lkyauto.lynkco.protocol.ProtocolRuntimeState
+import io.github.lkyauto.lynkco.protocol.ProtocolStatusSnapshot
 import io.github.lkyauto.lynkco.scheduler.AutomationForegroundService
 import io.github.lkyauto.lynkco.scheduler.DailyAlarmScheduler
 import io.github.lkyauto.lynkco.shizuku.ShizukuCapabilityProbe
 import io.github.lkyauto.lynkco.state.AppConfig
 import io.github.lkyauto.lynkco.state.DailyDoneCheck
+import io.github.lkyauto.lynkco.state.ExecutionMode
+import io.github.lkyauto.lynkco.state.LegalConsentCoordinator
+import io.github.lkyauto.lynkco.state.LynkCoClock
 import io.github.lkyauto.lynkco.state.RunRecord
+import io.github.lkyauto.lynkco.state.SecretMasker
 import io.github.lkyauto.lynkco.state.ShareMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -37,7 +46,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.Instant
-import java.time.LocalDate
 import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -45,7 +53,13 @@ import java.time.format.DateTimeFormatter
 
 data class UiState(
     val config: AppConfig = AppConfig(),
-    val todayDone: DailyDoneCheck = DailyDoneCheck(false, LocalDate.now().toString()),
+    val todayDone: DailyDoneCheck = DailyDoneCheck(false, LynkCoClock.today().toString()),
+    val protocolState: ProtocolRuntimeState = ProtocolRuntimeState(),
+    val protocolHasSignSecrets: Boolean = false,
+    val protocolHasCredentials: Boolean = false,
+    val protocolBusy: Boolean = false,
+    val protocolStatusSnapshot: ProtocolStatusSnapshot? = null,
+    val showLegalViewer: Boolean = false,
     val shizukuInstalled: Boolean = false,
     val shizukuRunning: Boolean = false,
     val shizukuGranted: Boolean = false,
@@ -87,8 +101,15 @@ class MainViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             val ctx = container.appContext
             val cfg = container.configStore.load()
-            val requireShare = cfg.shareMode != ShareMode.SIGN_ONLY
-            val todayCheck = container.dailyDoneStore.isDoneToday(LocalDate.now(), requireShare)
+            val protoState = container.protocolStateStore.load()
+            val protoSecrets = container.protocolStateStore.resolveSecrets(cfg)
+            val protoCreds = container.protocolStateStore.resolveCredentials(cfg, protoState)
+            val requireShare = if (cfg.executionMode == ExecutionMode.PROTOCOL_API) {
+                cfg.protocolDoShare
+            } else {
+                cfg.shareMode != ShareMode.SIGN_ONLY
+            }
+            val todayCheck = container.dailyDoneStore.isDoneToday(LynkCoClock.today(), requireShare)
             val recent = container.runArchiveStore.listRecent()
             val cal = container.calibrationStore.load()
             val rulesRaw = container.rulesRepository.readActiveRawJson()
@@ -126,10 +147,16 @@ class MainViewModel(
                 step.index to (if (f.exists()) f.lastModified() else 0L)
             }
 
+            val hasProtoCreds = (protoCreds.refreshToken.isNotBlank() && protoCreds.deviceId.isNotBlank()) ||
+                protoCreds.token.isNotBlank()
+
             _state.update {
                 it.copy(
                     config = cfg,
                     todayDone = todayCheck,
+                    protocolState = protoState,
+                    protocolHasSignSecrets = protoSecrets.hasRequiredSignSecrets(),
+                    protocolHasCredentials = hasProtoCreds,
                     shizukuInstalled = shizukuInstalled,
                     shizukuRunning = shizukuRunning,
                     shizukuGranted = shizukuGranted,
@@ -156,7 +183,7 @@ class MainViewModel(
     }
 
     fun setBanner(msg: String) {
-        _state.update { it.copy(statusBanner = msg) }
+        _state.update { it.copy(statusBanner = SecretMasker.redact(msg)) }
     }
 
     fun openOnboarding() {
@@ -166,6 +193,228 @@ class MainViewModel(
     fun finishOnboarding() {
         updateConfig { it.copy(onboardingCompleted = true) }
         _state.update { it.copy(showOnboardingOverride = false) }
+    }
+
+    fun openLegalViewer() {
+        _state.update { it.copy(showLegalViewer = true) }
+    }
+
+    fun closeLegalViewer() {
+        _state.update { it.copy(showLegalViewer = false) }
+    }
+
+    fun acceptLegalConsent() {
+        viewModelScope.launch(Dispatchers.IO) {
+            configMutex.withLock {
+                LegalConsentCoordinator.acceptConsent(
+                    configStore = container.configStore,
+                    nowIso = OffsetDateTime.now().toString(),
+                    scheduleAlarms = { cfg -> container.alarmScheduler.scheduleNextDaily(cfg) },
+                    syncKeepAlive = { enabled -> AutomationForegroundService.syncKeepAlive(container.appContext, enabled) }
+                )
+            }
+            refreshAll()
+        }
+    }
+
+    fun declineUpgradeLegalConsent() {
+        LegalConsentCoordinator.declineUpgrade(
+            cancelAlarms = { container.alarmScheduler.cancelAll() },
+            stopKeepAlive = { AutomationForegroundService.syncKeepAlive(container.appContext, false) }
+        )
+    }
+
+    fun switchExecutionMode(mode: ExecutionMode, showToast: Boolean = true) {
+        viewModelScope.launch(Dispatchers.IO) {
+            configMutex.withLock {
+                container.configStore.update { it.copy(executionMode = mode) }
+            }
+            if (showToast) {
+                val label = if (mode == ExecutionMode.PROTOCOL_API) {
+                    "已切换至「直连协议模式」（免 Shizuku / 免微信；原 Shizuku 配置已保留）"
+                } else {
+                    "已切换至「Shizuku 控屏模式」（不踢官方 App；原协议凭据已保留）"
+                }
+                setBanner(label)
+            }
+            refreshAll()
+        }
+    }
+
+    fun fetchProtocolAppSecrets() {
+        if (_state.value.protocolBusy) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(protocolBusy = true, statusBanner = "正在提取领克签名密钥...") }
+            try {
+                val res = container.keyVaultExtractor.fetchAppSecrets()
+                configMutex.withLock {
+                    container.configStore.update {
+                        it.copy(
+                            protocolNativeAppKey = res.nativeAppKey,
+                            protocolNativeAppSecret = res.nativeAppSecret
+                        )
+                    }
+                }
+                val srcLabel = if (res.source == "local_apk") {
+                    "本机已装领克 APK（零流量）"
+                } else {
+                    val kb = maxOf(1L, (res.downloadedBytes + 512L) / 1024L)
+                    "官方 CDN v${res.apkVersion} 切片（约 ${kb} KB）"
+                }
+                setBanner("签名密钥提取成功（来源：$srcLabel，已加密保存）")
+            } catch (e: Throwable) {
+                setBanner("提取签名密钥失败：${SecretMasker.redact(e.message ?: e.toString())}")
+            } finally {
+                _state.update { it.copy(protocolBusy = false) }
+                refreshAll()
+            }
+        }
+    }
+
+    suspend fun prepareGeetestForLogin(mobile: String): Result<GeetestLoginStepResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            var cfg = container.configStore.load()
+            var secrets = container.protocolStateStore.resolveSecrets(cfg)
+            if (!secrets.hasRequiredSignSecrets()) {
+                val extracted = container.keyVaultExtractor.fetchAppSecrets()
+                cfg = configMutex.withLock {
+                    container.configStore.update {
+                        it.copy(
+                            protocolNativeAppKey = extracted.nativeAppKey,
+                            protocolNativeAppSecret = extracted.nativeAppSecret
+                        )
+                    }
+                }
+                secrets = container.protocolStateStore.resolveSecrets(cfg)
+            }
+            val currentState = container.protocolStateStore.load()
+            val devId = currentState.deviceId
+                .ifBlank { cfg.protocolManualDeviceId }
+                .ifBlank { ProtocolCrypto.randomDeviceId16() }
+            val client = container.createProtocolApiClient(secrets, deviceId = devId)
+            val geetestCfg = client.getSecurityConfig(devId)
+            refreshAll()
+            GeetestLoginStepResult(deviceId = devId, config = geetestCfg)
+        }.onFailure { err ->
+            setBanner("初始化滑块失败：${SecretMasker.redact(err.message ?: err.toString())}")
+        }
+    }
+
+    suspend fun validateGeetestAndSendSms(
+        deviceId: String,
+        mobile: String,
+        payload: GeetestValidatePayload
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cfg = container.configStore.load()
+            val secrets = container.protocolStateStore.resolveSecrets(cfg)
+            val client = container.createProtocolApiClient(secrets, deviceId = deviceId)
+            val certifyId = client.validateGeetest(deviceId, payload)
+            client.sendLoginSms(deviceId, mobile, certifyId)
+        }
+    }
+
+    suspend fun completeSmsLogin(
+        deviceId: String,
+        mobile: String,
+        smsCode: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cfg = container.configStore.load()
+            val secrets = container.protocolStateStore.resolveSecrets(cfg)
+            val client = container.createProtocolApiClient(secrets, deviceId = deviceId)
+            val res = client.loginByMobileCode(deviceId, mobile, smsCode)
+            val nextState = container.protocolStateStore.applyLoginCredentials(
+                rawState = container.protocolStateStore.load(),
+                token = res.token,
+                refreshToken = res.refreshToken,
+                expireAt = res.expireAt,
+                refreshExpireAt = res.refreshExpireAt,
+                deviceId = deviceId,
+                configManualRefreshToken = cfg.protocolManualRefreshToken,
+                source = "android_login",
+                nowIso = OffsetDateTime.now().toString()
+            )
+            container.protocolStateStore.save(nextState)
+            configMutex.withLock {
+                container.configStore.update {
+                    it.copy(
+                        protocolManualDeviceId = it.protocolManualDeviceId.ifBlank { deviceId },
+                        protocolManualToken = ""
+                    )
+                }
+            }
+            val msg = "协议登录成功（${SecretMasker.maskMobile(mobile)}，30 天 RefreshToken 已加密保存；同账号官方 App 将退出登录）"
+            setBanner(msg)
+            refreshAll()
+            msg
+        }
+    }
+
+    fun importProtocolJson(rawJson: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                configMutex.withLock {
+                    val curCfg = container.configStore.load()
+                    val curState = container.protocolStateStore.load()
+                    val outcome = ProtocolConfigImporter.importJson(
+                        rawJson = rawJson,
+                        currentConfig = curCfg,
+                        currentState = curState,
+                        nowIso = OffsetDateTime.now().toString()
+                    )
+                    container.configStore.save(outcome.updatedConfig)
+                    container.protocolStateStore.save(outcome.updatedState)
+                    setBanner("导入成功（已加密保存）：${outcome.updatedLabels.joinToString("、")}")
+                }
+            }.onFailure { err ->
+                setBanner("导入失败：${SecretMasker.redact(err.message ?: err.toString())}")
+            }
+            refreshAll()
+        }
+    }
+
+    fun clearProtocolSecrets() {
+        viewModelScope.launch(Dispatchers.IO) {
+            configMutex.withLock {
+                container.configStore.update {
+                    it.copy(
+                        protocolNativeAppKey = "",
+                        protocolNativeAppSecret = "",
+                        protocolNativeAppCode = "",
+                        protocolLoginAppCode = "",
+                        protocolManualRefreshToken = "",
+                        protocolManualDeviceId = "",
+                        protocolManualToken = ""
+                    )
+                }
+                container.protocolStateStore.clearAll()
+            }
+            _state.update { it.copy(protocolStatusSnapshot = null) }
+            setBanner("已彻底清除全部协议签名密钥与账号凭据（Shizuku 配置与通知配置不受影响）")
+            refreshAll()
+        }
+    }
+
+    fun queryProtocolStatusOnly() {
+        if (_state.value.protocolBusy || _state.value.isRunning) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(protocolBusy = true, statusBanner = "正在只读查验领克线上状态...") }
+            try {
+                val snap = container.createProtocolEngine().queryStatusOnly()
+                _state.update {
+                    it.copy(
+                        protocolStatusSnapshot = snap,
+                        statusBanner = "查验成功：${if (snap.alreadySigned) "今日已签到" else "今日待签到"} · Co积分 ${snap.coPoints} · 能量体 ${snap.growthValue}"
+                    )
+                }
+            } catch (e: Throwable) {
+                setBanner("查验失败：${SecretMasker.redact(e.message ?: e.toString())}")
+            } finally {
+                _state.update { it.copy(protocolBusy = false) }
+                refreshAll()
+            }
+        }
     }
 
     fun requestShizukuPermission() {
@@ -231,7 +480,6 @@ class MainViewModel(
 
     fun testUnlockIn5Seconds() {
         viewModelScope.launch(Dispatchers.IO) {
-            val cfg = container.configStore.load()
             if (!container.shizukuBridge.isShizukuAliveAndAuthorized()) {
                 setBanner("请先启动并授权 Shizuku 后再进行解锁实测")
                 return@launch
@@ -266,25 +514,25 @@ class MainViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             _state.update { it.copy(isRunning = true, liveStage = "INIT", statusBanner = "任务已启动...") }
             try {
-                val engine = container.createWorkflowEngine { stage ->
-                    _state.update { it.copy(liveStage = stage) }
-                }
-                val record = engine.run(
-                    WorkflowRunOptions(
+                val record = container.executionDispatcher.run(
+                    options = WorkflowRunOptions(
                         forceRun = forceRun,
                         signOnlyOverride = signOnlyOverride,
                         sendNotifications = true,
                         triggeredByAlarm = false
-                    )
+                    ),
+                    onStageProgress = { stage ->
+                        _state.update { it.copy(liveStage = stage) }
+                    }
                 )
                 val summary = when (record.status) {
                     "success" -> "执行成功：签到(${record.signStatus}) / 分享(${record.shareStatus})"
                     "skipped" -> "今日已完成，已按当日锁跳过"
                     else -> "执行失败：${record.error}"
                 }
-                _state.update { it.copy(lastRunResult = record, statusBanner = summary) }
+                _state.update { it.copy(lastRunResult = record, statusBanner = SecretMasker.redact(summary)) }
             } catch (e: Throwable) {
-                _state.update { it.copy(statusBanner = "运行异常：${e.message}") }
+                _state.update { it.copy(statusBanner = "运行异常：${SecretMasker.redact(e.message ?: e.toString())}") }
             } finally {
                 _state.update { it.copy(isRunning = false, liveStage = "") }
                 refreshAll()

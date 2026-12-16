@@ -1,6 +1,8 @@
 package io.github.lkyauto.lynkco.ui
 
 import android.Manifest
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -37,6 +39,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.lkyauto.lynkco.LynkCoApp
 import io.github.lkyauto.lynkco.calibration.WeChatStep
 import io.github.lkyauto.lynkco.shizuku.ShizukuBridge
+import io.github.lkyauto.lynkco.state.ExecutionMode
 import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
 
@@ -92,7 +95,9 @@ class MainActivity : ComponentActivity() {
                     },
                     onShareZipFile = { runId ->
                         shareDiagnosticZip(runId)
-                    }
+                    },
+                    onReadClipboard = { readClipboardText() },
+                    onExitApp = { finishAffinity() }
                 )
             }
         }
@@ -106,6 +111,13 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         runCatching { Shizuku.removeRequestPermissionResultListener(shizukuPermListener) }
         super.onDestroy()
+    }
+
+    private fun readClipboardText(): String {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return ""
+        val clip = cm.primaryClip ?: return ""
+        if (clip.itemCount <= 0) return ""
+        return clip.getItemAt(0).coerceToText(this)?.toString().orEmpty()
     }
 
     private fun shareDiagnosticZip(runId: String) {
@@ -137,7 +149,9 @@ private fun MainRoot(
     viewModel: MainViewModel,
     onRequestNotificationPermission: () -> Unit,
     onPickImageForStep: (WeChatStep) -> Unit,
-    onShareZipFile: (String) -> Unit
+    onShareZipFile: (String) -> Unit,
+    onReadClipboard: () -> String,
+    onExitApp: () -> Unit
 ) {
     val uiState by viewModel.state.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -145,6 +159,13 @@ private fun MainRoot(
 
     var currentTab by remember { mutableIntStateOf(0) }
     var showRulesEditor by remember { mutableStateOf(false) }
+
+    LaunchedEffect(uiState.config.executionMode) {
+        currentTab = LegalConsentContent.resolveVisibleTabOnModeSwitch(
+            currentTab = currentTab,
+            mode = uiState.config.executionMode
+        )
+    }
 
     LaunchedEffect(uiState.statusBanner) {
         if (uiState.statusBanner.isNotBlank()) {
@@ -155,12 +176,15 @@ private fun MainRoot(
         }
     }
 
-    val showOnboarding = !uiState.config.onboardingCompleted || uiState.showOnboardingOverride
+    val showUpgradeLegalGate = LegalConsentContent.needsUpgradeLegalGate(uiState.config)
+    val showOnboarding = LegalConsentContent.needsOnboarding(uiState.config, uiState.showOnboardingOverride)
+    val showFullScreenOverlay = uiState.showLegalViewer || showUpgradeLegalGate || showOnboarding || showRulesEditor
+    val isShizukuMode = uiState.config.executionMode == ExecutionMode.SHIZUKU_UI
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
-            if (!showOnboarding && !showRulesEditor) {
+            if (!showFullScreenOverlay) {
                 NavigationBar {
                     NavigationBarItem(
                         selected = currentTab == 0,
@@ -174,12 +198,14 @@ private fun MainRoot(
                         icon = { Icon(Icons.Default.History, contentDescription = "记录") },
                         label = { Text("记录") }
                     )
-                    NavigationBarItem(
-                        selected = currentTab == 2,
-                        onClick = { currentTab = 2 },
-                        icon = { Icon(Icons.Default.CropFree, contentDescription = "标定") },
-                        label = { Text("标定") }
-                    )
+                    if (isShizukuMode) {
+                        NavigationBarItem(
+                            selected = currentTab == 2,
+                            onClick = { currentTab = 2 },
+                            icon = { Icon(Icons.Default.CropFree, contentDescription = "标定") },
+                            label = { Text("标定") }
+                        )
+                    }
                     NavigationBarItem(
                         selected = currentTab == 3,
                         onClick = { currentTab = 3 },
@@ -192,6 +218,21 @@ private fun MainRoot(
     ) { padding ->
         Box(modifier = Modifier.padding(padding)) {
             when {
+                uiState.showLegalViewer -> LegalConsentScreen(
+                    isUpgradeGate = false,
+                    readOnly = true,
+                    acceptedAtIso = uiState.config.legalConsentAcceptedAtIso,
+                    onCloseReadOnly = { viewModel.closeLegalViewer() }
+                )
+                showUpgradeLegalGate -> LegalConsentScreen(
+                    isUpgradeGate = true,
+                    readOnly = false,
+                    onAccept = { viewModel.acceptLegalConsent() },
+                    onDeclineExit = {
+                        viewModel.declineUpgradeLegalConsent()
+                        onExitApp()
+                    }
+                )
                 showOnboarding -> OnboardingFlow(
                     uiState = uiState,
                     viewModel = viewModel,
@@ -200,6 +241,8 @@ private fun MainRoot(
                         viewModel.finishOnboarding()
                         currentTab = 2
                     },
+                    onReadClipboard = onReadClipboard,
+                    onExitApp = onExitApp,
                     onCompleted = { viewModel.finishOnboarding() }
                 )
                 showRulesEditor -> RulesEditorScreen(
@@ -211,14 +254,15 @@ private fun MainRoot(
                     uiState = uiState,
                     viewModel = viewModel,
                     onNavigateCalibration = { currentTab = 2 },
-                    onNavigateHistory = { currentTab = 1 }
+                    onNavigateHistory = { currentTab = 1 },
+                    onNavigateSettings = { currentTab = 3 }
                 )
                 currentTab == 1 -> RunHistoryScreen(
                     uiState = uiState,
                     viewModel = viewModel,
                     onExportDiagnosticZip = onShareZipFile
                 )
-                currentTab == 2 -> CalibrationScreen(
+                currentTab == 2 && isShizukuMode -> CalibrationScreen(
                     uiState = uiState,
                     viewModel = viewModel,
                     onPickImageForStep = onPickImageForStep
@@ -226,7 +270,8 @@ private fun MainRoot(
                 else -> SettingsScreen(
                     uiState = uiState,
                     viewModel = viewModel,
-                    onOpenRulesEditor = { showRulesEditor = true }
+                    onOpenRulesEditor = { showRulesEditor = true },
+                    onReadClipboard = onReadClipboard
                 )
             }
         }

@@ -91,8 +91,13 @@ private fun RunHistoryCard(
     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                val modeTag = if (record.engineMode == io.github.lkyauto.lynkco.state.ExecutionMode.PROTOCOL_API.name) {
+                    "[协议]"
+                } else {
+                    "[Shizuku]"
+                }
                 Text(
-                    record.startedAtIso.take(19).replace('T', ' '),
+                    "$modeTag ${record.startedAtIso.take(19).replace('T', ' ')}",
                     fontWeight = FontWeight.Bold
                 )
                 Text(
