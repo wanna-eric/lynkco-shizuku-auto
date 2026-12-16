@@ -84,5 +84,7 @@ data class AppConfig(
     val protocolLoginAppCode: String = "",
     val protocolManualRefreshToken: String = "",
     val protocolManualDeviceId: String = "",
-    val protocolManualToken: String = ""
+    val protocolManualToken: String = "",
+    val lastOtaCheckAtMillis: Long = 0L,
+    val dismissedOtaVersionCode: Int = 0
 )
