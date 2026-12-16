@@ -6,11 +6,17 @@ import io.github.lkyauto.lynkco.calibration.CalibrationStore
 import io.github.lkyauto.lynkco.calibration.WeChatCalibrationSession
 import io.github.lkyauto.lynkco.engine.DailyWorkflowEngine
 import io.github.lkyauto.lynkco.engine.DeviceController
+import io.github.lkyauto.lynkco.engine.ExecutionDispatcher
 import io.github.lkyauto.lynkco.engine.UnlockController
 import io.github.lkyauto.lynkco.engine.WeChatShareExecutor
 import io.github.lkyauto.lynkco.notify.AndroidLocalNotifier
 import io.github.lkyauto.lynkco.notify.NotificationDispatcher
 import io.github.lkyauto.lynkco.ocr.MlKitChineseOcrEngine
+import io.github.lkyauto.lynkco.protocol.KeyVaultExtractor
+import io.github.lkyauto.lynkco.protocol.LynkCoApiClient
+import io.github.lkyauto.lynkco.protocol.ProtocolStateStore
+import io.github.lkyauto.lynkco.protocol.ProtocolWorkflowEngine
+import io.github.lkyauto.lynkco.protocol.ResolvedProtocolSecrets
 import io.github.lkyauto.lynkco.rules.RulesRepository
 import io.github.lkyauto.lynkco.scheduler.DailyAlarmScheduler
 import io.github.lkyauto.lynkco.shizuku.AccessibilityGuard
@@ -27,6 +33,18 @@ class AppContainer(context: Context) {
     val configStore = EncryptedConfigStore(
         file = File(appContext.filesDir, "config.json"),
         cipher = AndroidKeystoreCipher()
+    )
+
+    val protocolStateStore = ProtocolStateStore(
+        file = File(appContext.filesDir, "protocol_state.json"),
+        cipher = AndroidKeystoreCipher()
+    )
+
+    val protocolHttpClient = LynkCoApiClient.defaultHttpClient(timeoutSec = 30)
+
+    val keyVaultExtractor = KeyVaultExtractor.fromContext(
+        context = appContext,
+        client = protocolHttpClient
     )
 
     val dailyDoneStore = DailyDoneStore(
@@ -96,6 +114,46 @@ class AppContainer(context: Context) {
     )
 
     val workflowMutex = kotlinx.coroutines.sync.Mutex()
+
+    val executionDispatcher = ExecutionDispatcher(
+        configStore = configStore,
+        runShizuku = { options, onProgress ->
+            createWorkflowEngine(onStageProgress = onProgress).run(options)
+        },
+        runProtocol = { options, onProgress ->
+            createProtocolEngine(onStageProgress = onProgress).run(options)
+        }
+    )
+
+    fun createProtocolApiClient(
+        secrets: ResolvedProtocolSecrets,
+        deviceId: String = "",
+        token: String = "",
+        retries: Int = 2
+    ): LynkCoApiClient {
+        return LynkCoApiClient(
+            httpClient = protocolHttpClient,
+            secrets = secrets,
+            deviceId = deviceId,
+            token = token,
+            retries = retries
+        )
+    }
+
+    fun createProtocolEngine(onStageProgress: (String) -> Unit = {}): ProtocolWorkflowEngine {
+        return ProtocolWorkflowEngine(
+            configStore = configStore,
+            protocolStateStore = protocolStateStore,
+            dailyDoneStore = dailyDoneStore,
+            runArchiveStore = runArchiveStore,
+            notificationDispatcher = notificationDispatcher,
+            apiClientFactory = { secrets, deviceId, token, retries ->
+                createProtocolApiClient(secrets, deviceId, token, retries)
+            },
+            onStageProgress = onStageProgress,
+            executionMutex = workflowMutex
+        )
+    }
 
     fun createWorkflowEngine(onStageProgress: (String) -> Unit = {}): DailyWorkflowEngine {
         return DailyWorkflowEngine(

@@ -59,7 +59,7 @@ class NotificationDispatcher(
     suspend fun testChannel(config: AppConfig, channel: String): ChannelDispatchResult {
         registerConfigSecrets(config)
         val title = "领克自动签到推送测试"
-        val body = "这是一条来自领克自动签到（Shizuku 版）的渠道连通性测试消息。"
+        val body = "这是一条来自领克自动签到（Android 版）的渠道连通性测试消息。"
         return when (channel.lowercase()) {
             "local" -> runCatching {
                 localSink.post(title, body, NotifyPriority.NORMAL)
@@ -224,6 +224,11 @@ class NotificationDispatcher(
         SecretMasker.register(config.feishuWebhook)
         SecretMasker.register(config.dingtalkWebhook)
         SecretMasker.register(config.wecomWebhook)
+        SecretMasker.register(config.protocolNativeAppSecret)
+        SecretMasker.register(config.protocolNativeAppCode)
+        SecretMasker.register(config.protocolLoginAppCode)
+        SecretMasker.register(config.protocolManualRefreshToken)
+        SecretMasker.register(config.protocolManualToken)
     }
 
     companion object {

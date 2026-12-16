@@ -38,7 +38,7 @@ class LynkCoApp : Application() {
         WeChatCalibrationSession.activeSessionProvider = { c.calibrationSession }
 
         AutomationServiceHooks.runWorkflow = { _, options, onProgress ->
-            c.createWorkflowEngine(onStageProgress = onProgress).run(options)
+            c.executionDispatcher.run(options = options, onStageProgress = onProgress)
         }
         AutomationServiceHooks.onAlarmStartedReschedule = {
             c.alarmScheduler.scheduleNextDaily(c.configStore.load())

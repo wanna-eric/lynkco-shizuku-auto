@@ -14,6 +14,8 @@ import io.github.lkyauto.lynkco.shizuku.AccessibilityGuard
 import io.github.lkyauto.lynkco.shizuku.AccessibilitySession
 import io.github.lkyauto.lynkco.state.DailyDoneStore
 import io.github.lkyauto.lynkco.state.EncryptedConfigStore
+import io.github.lkyauto.lynkco.state.ExecutionMode
+import io.github.lkyauto.lynkco.state.LynkCoClock
 import io.github.lkyauto.lynkco.state.RunArchiveStore
 import io.github.lkyauto.lynkco.state.RunRecord
 import io.github.lkyauto.lynkco.state.SecretMasker
@@ -42,7 +44,7 @@ class DailyWorkflowEngine(
     private val dailyDoneStore: DailyDoneStore,
     private val runArchiveStore: RunArchiveStore,
     private val notificationDispatcher: NotificationDispatcher,
-    private val clockDate: () -> LocalDate = { LocalDate.now() },
+    private val clockDate: () -> LocalDate = { LynkCoClock.today() },
     private val nowIso: () -> String = { OffsetDateTime.now().toString() },
     private val delayFn: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) },
     private val onStageProgress: (String) -> Unit = {},

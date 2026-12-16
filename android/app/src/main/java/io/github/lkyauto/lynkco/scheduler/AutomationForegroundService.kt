@@ -56,6 +56,23 @@ internal object ServiceLifecyclePolicy {
 
     fun startStickyMode(keepAliveEnabled: Boolean): Int =
         if (keepAliveEnabled) Service.START_STICKY else Service.START_NOT_STICKY
+
+    fun isNonRetryableError(error: String): Boolean {
+        if (error.isBlank()) return false
+        return NON_RETRYABLE_KEYWORDS.any { error.contains(it, ignoreCase = true) }
+    }
+
+    private val NON_RETRYABLE_KEYWORDS = listOf(
+        "Shizuku",
+        "锁屏",
+        "熔断",
+        "PIN",
+        "登录态已失效",
+        "顶下线",
+        "RefreshToken",
+        "未配置",
+        "签名密钥"
+    )
 }
 
 object AutomationServiceHooks {
@@ -143,10 +160,7 @@ class AutomationForegroundService : Service() {
                     updateNotification("当前阶段：$stage")
                 }
                 if (record != null && record.status == "failed" && triggeredByAlarm && !isRetry) {
-                    val nonRetryable = record.error.contains("Shizuku") ||
-                        record.error.contains("锁屏") ||
-                        record.error.contains("熔断") ||
-                        record.error.contains("PIN")
+                    val nonRetryable = ServiceLifecyclePolicy.isNonRetryableError(record.error)
                     if (!nonRetryable) {
                         runCatching {
                             AutomationServiceHooks.onTransientFailureRetry?.invoke(applicationContext, options, record)
