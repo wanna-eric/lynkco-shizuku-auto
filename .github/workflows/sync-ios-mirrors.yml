@@ -29,6 +29,14 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Setup Python for cross-language parity test
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install minimal Python parity dependencies
+        run: python -m pip install --quiet python-dotenv loguru requests
+
       - name: Check dist & manifest sync
         run: node ios/scripts/build.mjs --check
 
