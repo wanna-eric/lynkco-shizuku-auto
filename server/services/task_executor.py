@@ -1,0 +1,1279 @@
+# -*- coding: utf-8 -*-
+"""
+单账号异步任务执行器与协议错误分类模块：
+- 内存按 `(event_loop, account_id)` 维护互斥 `asyncio.Lock`，杜绝定时/手动并发双刷 `refreshToken`；
+- `refresh_token` 续期成功后立即在 `BEGIN IMMEDIATE` 事务中原子回写加密凭据（AAD: `accounts:<id>:<col>`）；
+- 严格区分上游网关/网络异常（`gateway_error`）与单用户 HTTP 200 业务鉴权失效（`per_user_auth_invalid`，且对缓存 token 补试 1 次强刷）；
+- 仅当签到与已启用的分享全部成功时才落 `last_success_date = biz_date`；部分失败或网关异常按东八区日期安排单次 30 分钟重试，重试耗尽后推送脱敏报告；
+- `run_logs` 每账号滚动保留最近 30 条，所有摘要、`auth_invalid_reason` 与通知文本全量经 `redact_text` 脱敏；
+- 所有同步 `requests` 调用经 `asyncio.to_thread(...)` 执行，不阻塞事件循环。
+"""
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime
+import json
+import sqlite3
+import threading
+from typing import Any, Callable
+import weakref
+
+import requests
+
+from server.config import ServerConfig, now_shanghai, today_shanghai_str
+from server.crypto import CryptoBox
+from server.db import Database
+from server.services.app_secrets import AppSecretsService
+from server.services.errors import (
+    NOTIFY_CONFIG_COLUMN,
+    NOTIFY_CONFIG_TABLE,
+    ServiceError,
+)
+from src.lynkco import login as lynkco_login
+from src.lynkco.common import mask_sensitive, redact_text, register_secret_value
+from src.lynkco.daily_tasks import run_daily_tasks, run_status_only
+from src.lynkco.notify import (
+    _extract_growth,
+    _extract_point,
+    _extract_tasks,
+    build_markdown_report,
+    send_notifications_for_account,
+)
+
+_RUN_LOGS_RETENTION = 30
+_RETRY_DELAY_SEC = 1800
+_NOTIFY_SECRET_KEYS = ("barkKey", "feishuWebhook", "dingtalkWebhook", "wecomWebhook")
+
+_GATEWAY_KEYWORDS = (
+    "invalidsignature",
+    "invalidappkey",
+    "invalidappcode",
+    "invalidtimestamp",
+    "expiredtimestamp",
+    "invalid signature",
+    "invalid appkey",
+    "signature does not match",
+    "waf",
+    "too many requests",
+    "throttl",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "gateway error",
+    "forbidden",
+    "接口未返回有效 json",
+    "not json",
+    "expecting value",
+    "缺少必需的签名密钥",
+    "签名失败",
+    "签名错误",
+    "签名无效",
+    "签名校验",
+    "网关错误",
+    "网关异常",
+    "限流",
+    "系统繁忙",
+    "服务不可用",
+)
+
+_AUTH_INVALID_CODES = frozenset(
+    {
+        "401",
+        "10001",
+        "10002",
+        "40001",
+        "token_invalid",
+        "token_expired",
+        "unauthorized",
+        "auth_invalid",
+        "invalid_token",
+        "not_login",
+        "session_expired",
+        "kick_out",
+        "relogin",
+    }
+)
+
+_AUTH_INVALID_KEYWORDS = (
+    "token",
+    "refresh",
+    "unauthorized",
+    "not login",
+    "expired",
+    "kick",
+    "relogin",
+    "session",
+    "credential",
+    "过期",
+    "失效",
+    "无效",
+    "未登录",
+    "重新登录",
+    "顶下线",
+    "其他设备",
+    "异地",
+    "被踢",
+    "下线",
+    "鉴权",
+    "认证失败",
+    "凭据",
+)
+
+
+class _GatewayHttpError(requests.HTTPError):
+    """上游 HTTP 状态码异常（403/429/5xx 或 API 网关错误头）。"""
+
+
+class _ObservedSession:
+    """透传 `requests.Session` 并在 HTTP 403/429/5xx 或网关错误头时立即抛出 `_GatewayHttpError`。"""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    @staticmethod
+    def _inspect_response(resp: Any) -> Any:
+        headers = getattr(resp, "headers", None)
+        if isinstance(headers, Mapping):
+            ca_err = str(
+                headers.get("X-Ca-Error-Message") or headers.get("x-ca-error-message") or ""
+            ).strip()
+            if ca_err and _has_gateway_keyword(ca_err):
+                raise _GatewayHttpError(f"网关错误头 X-Ca-Error-Message: {ca_err}", response=resp)
+
+        status = getattr(resp, "status_code", None)
+        if isinstance(status, int) and (status in (403, 429) or status >= 500):
+            raise _GatewayHttpError(f"上游网关返回 HTTP {status}", response=resp)
+        return resp
+
+    def request(self, method: str, url: str, *args: Any, **kwargs: Any) -> Any:
+        resp = self._inner.request(method, url, *args, **kwargs)
+        return self._inspect_response(resp)
+
+    def get(self, url: str, *args: Any, **kwargs: Any) -> Any:
+        resp = self._inner.get(url, *args, **kwargs)
+        return self._inspect_response(resp)
+
+    def post(self, url: str, *args: Any, **kwargs: Any) -> Any:
+        resp = self._inner.post(url, *args, **kwargs)
+        return self._inspect_response(resp)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+@dataclass
+class ExecutionOutcome:
+    """单账号单次任务执行结果。"""
+
+    outcome_kind: str
+    sign_ok: bool
+    share_ok: bool | None
+    point_before: str
+    point_after: str
+    continue_days: int | None
+    growth_level: str
+    growth_value: str
+    summary: str
+    biz_date: str
+    notify_result: dict[str, Any] | None = None
+
+
+def _has_gateway_keyword(text: str) -> bool:
+    lowered = str(text or "").lower()
+    return any(kw in lowered for kw in _GATEWAY_KEYWORDS)
+
+
+def _has_auth_invalid_signal(code_str: str, msg_str: str) -> bool:
+    code_lower = code_str.strip().lower()
+    if code_lower in _AUTH_INVALID_CODES:
+        return True
+    msg_lower = msg_str.strip().lower()
+    return any(kw in msg_lower for kw in _AUTH_INVALID_KEYWORDS)
+
+
+def _is_response_ok(payload: Mapping[str, Any]) -> bool:
+    if payload.get("success") is True:
+        return True
+    code = payload.get("code")
+    if code is not None and str(code).strip().lower() in ("success", "200", "0"):
+        return True
+    return False
+
+
+def _safe_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _redact_obj(value: Any, extra_secrets: tuple[str, ...]) -> Any:
+    """递归对 dict/list/tuple 中全部字符串与敏感键执行脱敏。"""
+    masked = mask_sensitive(value)
+    if isinstance(masked, dict):
+        return {k: _redact_obj(v, extra_secrets) for k, v in masked.items()}
+    if isinstance(masked, list):
+        return [_redact_obj(item, extra_secrets) for item in masked]
+    if isinstance(masked, tuple):
+        return tuple(_redact_obj(item, extra_secrets) for item in masked)
+    if isinstance(masked, str):
+        return redact_text(masked, extra_secrets=extra_secrets)
+    return masked
+
+
+def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        cur = stack.pop(0)
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        chain.append(cur)
+        if cur.__cause__ is not None:
+            stack.append(cur.__cause__)
+        if cur.__context__ is not None:
+            stack.append(cur.__context__)
+    return chain
+
+
+def _classify_exception(exc: BaseException, extra_secrets: tuple[str, ...]) -> tuple[str, str]:
+    """将协议/网络异常分类为 `gateway_error` 或 `per_user_auth_invalid`，并脱敏返回说明。"""
+    chain = _iter_exception_chain(exc)
+    raw_combined = " | ".join(str(item) for item in chain if str(item))
+    safe_msg = redact_text(raw_combined or exc.__class__.__name__, extra_secrets=extra_secrets)
+
+    for item in chain:
+        if isinstance(item, requests.exceptions.RequestException):
+            return "gateway_error", safe_msg
+        if isinstance(item, (json.JSONDecodeError, ValueError)):
+            return "gateway_error", safe_msg
+
+    if _has_gateway_keyword(raw_combined):
+        return "gateway_error", safe_msg
+
+    lowered = raw_combined.lower()
+    if any(
+        marker in lowered
+        for marker in (
+            "refreshtoken 续期失败",
+            "refreshtoken 已过期",
+            "refresh token",
+            "已过期",
+            "重新登录",
+            "失效",
+            "顶下线",
+            "unauthorized",
+            "token",
+        )
+    ):
+        return "per_user_auth_invalid", safe_msg
+
+    return "gateway_error", safe_msg
+
+
+def _classify_payload_dict(
+    payload: Any,
+    extra_secrets: tuple[str, ...],
+    *,
+    allow_already_signed_msg: bool = False,
+) -> tuple[str | None, str]:
+    """检查 HTTP 200 JSON 业务载荷是否含网关错误或单用户鉴权失效。"""
+    if not isinstance(payload, Mapping):
+        return "gateway_error", "接口返回非对象 JSON 响应"
+    if _is_response_ok(payload):
+        return None, ""
+
+    code_raw = payload.get("code") or payload.get("errCode") or payload.get("errorCode") or ""
+    msg_raw = (
+        payload.get("message")
+        or payload.get("msg")
+        or payload.get("errMsg")
+        or payload.get("error")
+        or ""
+    )
+    code_str = str(code_raw).strip()
+    msg_str = str(msg_raw).strip()
+    if allow_already_signed_msg and "已签" in msg_str:
+        return None, ""
+
+    combined = f"{code_str} {msg_str}".strip()
+    safe_reason = redact_text(combined or "业务接口返回失败", extra_secrets=extra_secrets)
+
+    if _has_gateway_keyword(combined) or code_str in ("403", "429", "500", "502", "503", "504"):
+        return "gateway_error", safe_reason
+    if _has_auth_invalid_signal(code_str, msg_str):
+        return "per_user_auth_invalid", safe_reason
+    return "business_error", safe_reason
+
+
+def _collect_account_secrets(
+    secrets: Mapping[str, str] | None,
+    *,
+    token: str = "",
+    refresh_token: str = "",
+    notify_cfg: Mapping[str, Any] | None = None,
+) -> tuple[str, ...]:
+    items: list[str] = []
+    if secrets:
+        for key in ("nativeAppSecret", "nativeAppCode", "loginAppCode"):
+            val = str(secrets.get(key) or "").strip()
+            if val:
+                register_secret_value(val)
+                items.append(val)
+    for val in (token, refresh_token):
+        cleaned = str(val or "").strip()
+        if cleaned:
+            register_secret_value(cleaned)
+            items.append(cleaned)
+    if notify_cfg:
+        for key in _NOTIFY_SECRET_KEYS:
+            val = str(notify_cfg.get(key) or "").strip()
+            if val:
+                register_secret_value(val)
+                items.append(val)
+    return tuple(dict.fromkeys(items))
+
+
+class TaskExecutor:
+    """单账号协议执行器：互斥锁、防回退原子续期、错误分类、日志修剪与脱敏推送。"""
+
+    def __init__(
+        self,
+        config: ServerConfig,
+        db: Database,
+        crypto: CryptoBox,
+        secrets_svc: AppSecretsService,
+        *,
+        clock: Callable[[], datetime | float | int] | None = None,
+        session_factory: Callable[[], requests.Session] | None = None,
+    ) -> None:
+        self.config = config
+        self.db = db
+        self.crypto = crypto
+        self.secrets_svc = secrets_svc
+        self.clock = clock
+        self._session_factory = session_factory
+        self._locks_guard = threading.Lock()
+        self._loop_locks: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, dict[str, asyncio.Lock]
+        ] = weakref.WeakKeyDictionary()
+
+    def _get_account_lock(self, account_id: str) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        with self._locks_guard:
+            per_loop = self._loop_locks.get(loop)
+            if per_loop is None:
+                per_loop = {}
+                self._loop_locks[loop] = per_loop
+            lock = per_loop.get(account_id)
+            if lock is None:
+                lock = asyncio.Lock()
+                per_loop[account_id] = lock
+            return lock
+
+    def _now_dt(self) -> datetime:
+        return now_shanghai(self.clock)
+
+    def _load_account_row(self, account_id: str) -> dict[str, Any] | None:
+        with self.db.connect() as conn:
+            row = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+            return dict(row) if row is not None else None
+
+    def _decrypt_account_fields(
+        self, account_id: str, row: Mapping[str, Any]
+    ) -> tuple[str, str, str, dict[str, Any]]:
+        token = self.crypto.decrypt_field(
+            str(row.get("token_enc") or ""),
+            table="accounts",
+            record_id=account_id,
+            column="token_enc",
+        )
+        refresh_tok = self.crypto.decrypt_field(
+            str(row.get("refresh_token_enc") or ""),
+            table="accounts",
+            record_id=account_id,
+            column="refresh_token_enc",
+        )
+        device_id = self.crypto.decrypt_field(
+            str(row.get("device_id_enc") or ""),
+            table="accounts",
+            record_id=account_id,
+            column="device_id_enc",
+        )
+        notify_cfg: dict[str, Any] = {}
+        raw_notify_enc = str(row.get("notify_config_enc") or "")
+        if raw_notify_enc:
+            plaintext = self.crypto.decrypt_field(
+                raw_notify_enc,
+                table=NOTIFY_CONFIG_TABLE,
+                record_id=account_id,
+                column=NOTIFY_CONFIG_COLUMN,
+            )
+            if plaintext:
+                try:
+                    parsed = json.loads(plaintext)
+                    if isinstance(parsed, dict):
+                        notify_cfg = dict(parsed)
+                except json.JSONDecodeError:
+                    notify_cfg = {}
+        return token, refresh_tok, device_id, notify_cfg
+
+    def _persist_refreshed_tokens(
+        self,
+        account_id: str,
+        *,
+        new_token: str,
+        new_refresh_token: str,
+        token_expire_at: Any,
+        refresh_expire_at: Any,
+    ) -> None:
+        """续期成功后立即在独占事务内原子回写加密后的新 Token 与 RefreshToken。"""
+        token_enc = self.crypto.encrypt_field(
+            new_token,
+            table="accounts",
+            record_id=account_id,
+            column="token_enc",
+        )
+        rt_enc = self.crypto.encrypt_field(
+            new_refresh_token,
+            table="accounts",
+            record_id=account_id,
+            column="refresh_token_enc",
+        )
+        now_iso = self._now_dt().isoformat()
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE accounts
+                SET token_enc = ?,
+                    refresh_token_enc = ?,
+                    token_expire_at = ?,
+                    refresh_expire_at = COALESCE(?, refresh_expire_at),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    token_enc,
+                    rt_enc,
+                    token_expire_at,
+                    refresh_expire_at,
+                    now_iso,
+                    account_id,
+                ),
+            )
+
+    def _call_with_session(self, fn: Callable[[Any], Any], *, observe_gateway: bool) -> Any:
+        created = self._session_factory is None
+        raw_sess = self._session_factory() if self._session_factory is not None else requests.Session()
+        try:
+            sess = _ObservedSession(raw_sess) if observe_gateway else raw_sess
+            return fn(sess)
+        finally:
+            if created:
+                try:
+                    raw_sess.close()
+                except Exception:
+                    pass
+
+    async def _refresh_and_persist(
+        self,
+        account_id: str,
+        refresh_tok: str,
+        device_id: str,
+        *,
+        secrets: Mapping[str, str],
+    ) -> dict[str, Any]:
+        refreshed = await asyncio.to_thread(
+            lambda: self._call_with_session(
+                lambda sess: lynkco_login.refresh_token(
+                    refresh_tok,
+                    device_id,
+                    session=sess,
+                    secrets=secrets,
+                ),
+                observe_gateway=True,
+            )
+        )
+        new_token = str(refreshed.get("token") or "").strip()
+        new_rt = str(refreshed.get("refreshToken") or refresh_tok).strip()
+        if not new_token:
+            raise RuntimeError("refreshToken 续期响应异常，未找到 token 字段")
+        register_secret_value(new_token)
+        register_secret_value(new_rt)
+        self._persist_refreshed_tokens(
+            account_id,
+            new_token=new_token,
+            new_refresh_token=new_rt,
+            token_expire_at=refreshed.get("expireAt"),
+            refresh_expire_at=refreshed.get("refreshExpireAt"),
+        )
+        return {"token": new_token, "refreshToken": new_rt}
+
+    async def _send_account_notify(
+        self,
+        title: str,
+        markdown_body: str,
+        notify_cfg: Mapping[str, Any],
+        *,
+        level: str = "active",
+        extra_secrets: tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        safe_title = redact_text(title, extra_secrets=extra_secrets)
+        safe_body = redact_text(markdown_body, extra_secrets=extra_secrets)
+        raw_res = await asyncio.to_thread(
+            lambda: self._call_with_session(
+                lambda sess: send_notifications_for_account(
+                    safe_title,
+                    safe_body,
+                    notify_cfg,
+                    bark_base_url=self.config.self_hosted_bark_base_url or None,
+                    level=level,
+                    session=sess,
+                ),
+                observe_gateway=False,
+            )
+        )
+        return _redact_obj(raw_res, extra_secrets)
+
+    def _insert_run_log_and_prune(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        account_id: str,
+        biz_date: str,
+        trigger_source: str,
+        db_status: str,
+        sign_ok: bool,
+        share_ok: bool | None,
+        point_before: str,
+        point_after: str,
+        continue_days: int | None,
+        safe_summary: str,
+        created_at: str,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO run_logs (
+                account_id, biz_date, trigger_source, status,
+                sign_ok, share_ok, point_before, point_after,
+                continue_days, summary, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                account_id,
+                biz_date,
+                trigger_source,
+                db_status,
+                1 if sign_ok else 0,
+                1 if share_ok else 0,
+                point_before,
+                point_after,
+                continue_days,
+                safe_summary,
+                created_at,
+            ),
+        )
+        conn.execute(
+            """
+            DELETE FROM run_logs
+            WHERE account_id = ?
+              AND id NOT IN (
+                  SELECT id FROM run_logs
+                  WHERE account_id = ?
+                  ORDER BY id DESC
+                  LIMIT ?
+              )
+            """,
+            (account_id, account_id, _RUN_LOGS_RETENTION),
+        )
+
+    @staticmethod
+    def _inspect_daily_payload_error(
+        result: Mapping[str, Any], extra_secrets: tuple[str, ...]
+    ) -> tuple[str | None, str]:
+        for key, allow_signed_msg in (
+            ("energy_before", False),
+            ("day_info", False),
+            ("sign_result", True),
+            ("energy_after", False),
+        ):
+            val = result.get(key)
+            if val is None:
+                continue
+            err_kind, reason = _classify_payload_dict(
+                val, extra_secrets, allow_already_signed_msg=allow_signed_msg
+            )
+            if err_kind in ("gateway_error", "per_user_auth_invalid"):
+                return err_kind, reason
+        return None, ""
+
+    async def status_check(self, account_id: str) -> dict[str, Any]:
+        """
+        只读查验线上签到状态、积分、成长值与任务进度：
+        - 同一账号受 `asyncio.Lock` 保护，缓存 token 过期时自动续期并原子回写密文；
+        - 绝不写 `last_success_date`，绝不写 `run_logs`，绝不发推送通知。
+        """
+        async with self._get_account_lock(account_id):
+            row = self._load_account_row(account_id)
+            if row is None:
+                raise ServiceError(404, "account_not_found", "账号不存在或已销毁")
+
+            secrets = self.secrets_svc.get_secrets()
+            if not secrets:
+                raise ServiceError(
+                    503,
+                    "system_secrets_not_configured",
+                    "服务端尚未初始化领克应用签名密钥，请联系管理员配置",
+                )
+
+            now_dt = self._now_dt()
+            now_ts = now_dt.timestamp()
+            biz_date = today_shanghai_str(self.clock)
+
+            cached_token, refresh_tok, device_id, notify_cfg = self._decrypt_account_fields(
+                account_id, row
+            )
+            extra_secrets = _collect_account_secrets(
+                secrets, token=cached_token, refresh_token=refresh_tok, notify_cfg=notify_cfg
+            )
+
+            valid_cached = lynkco_login._cached_token_valid(
+                cached_token, row.get("token_expire_at"), now_ms=now_ts * 1000.0
+            )
+            used_cached = bool(valid_cached)
+            active_token = valid_cached
+
+            if not active_token:
+                if not refresh_tok or not device_id:
+                    raise ServiceError(401, "auth_invalid", "缺少有效凭据，请重新登录")
+                try:
+                    refreshed = await self._refresh_and_persist(
+                        account_id, refresh_tok, device_id, secrets=secrets
+                    )
+                except Exception as exc:
+                    err_kind, safe_msg = _classify_exception(exc, extra_secrets)
+                    if err_kind == "gateway_error":
+                        raise ServiceError(502, "gateway_error", safe_msg) from None
+                    raise ServiceError(401, "auth_invalid", safe_msg) from None
+                active_token = refreshed["token"]
+                extra_secrets = _collect_account_secrets(
+                    secrets,
+                    token=active_token,
+                    refresh_token=refreshed["refreshToken"],
+                    notify_cfg=notify_cfg,
+                )
+
+            async def _fetch_status(tok: str) -> dict[str, Any]:
+                return await asyncio.to_thread(
+                    lambda: self._call_with_session(
+                        lambda sess: run_status_only(
+                            tok, session=sess, device_id=device_id, secrets=secrets
+                        ),
+                        observe_gateway=True,
+                    )
+                )
+
+            try:
+                status_res = await _fetch_status(active_token)
+            except Exception as exc:
+                err_kind, safe_msg = _classify_exception(exc, extra_secrets)
+                if err_kind == "gateway_error":
+                    raise ServiceError(502, "gateway_error", safe_msg) from None
+                raise ServiceError(401, "auth_invalid", safe_msg) from None
+
+            for key in ("energy", "day_info"):
+                err_kind, safe_msg = _classify_payload_dict(status_res.get(key), extra_secrets)
+                if err_kind == "gateway_error":
+                    raise ServiceError(502, "gateway_error", safe_msg)
+                if err_kind == "per_user_auth_invalid":
+                    if used_cached and refresh_tok and device_id:
+                        try:
+                            refreshed = await self._refresh_and_persist(
+                                account_id, refresh_tok, device_id, secrets=secrets
+                            )
+                        except Exception as exc:
+                            r_kind, r_msg = _classify_exception(exc, extra_secrets)
+                            if r_kind == "gateway_error":
+                                raise ServiceError(502, "gateway_error", r_msg) from None
+                            raise ServiceError(401, "auth_invalid", r_msg) from None
+                        active_token = refreshed["token"]
+                        extra_secrets = _collect_account_secrets(
+                            secrets,
+                            token=active_token,
+                            refresh_token=refreshed["refreshToken"],
+                            notify_cfg=notify_cfg,
+                        )
+                        try:
+                            status_res = await _fetch_status(active_token)
+                        except Exception as exc:
+                            s_kind, s_msg = _classify_exception(exc, extra_secrets)
+                            if s_kind == "gateway_error":
+                                raise ServiceError(502, "gateway_error", s_msg) from None
+                            raise ServiceError(401, "auth_invalid", s_msg) from None
+                        for recheck_key in ("energy", "day_info"):
+                            rk, rm = _classify_payload_dict(
+                                status_res.get(recheck_key), extra_secrets
+                            )
+                            if rk == "gateway_error":
+                                raise ServiceError(502, "gateway_error", rm)
+                            if rk == "per_user_auth_invalid":
+                                raise ServiceError(401, "auth_invalid", rm)
+                        break
+                    raise ServiceError(401, "auth_invalid", safe_msg)
+
+            point = _extract_point(status_res.get("energy") or {})
+            growth_level, growth_value = _extract_growth(status_res.get("growth") or {})
+            continue_data = (status_res.get("continue_info") or {}).get("data") or {}
+            continue_days = _safe_int(continue_data.get("continueDays"))
+            sign_card_number = _safe_int(continue_data.get("signCardNumber"))
+            tasks = _redact_obj(_extract_tasks(status_res.get("tasks") or {}), extra_secrets)
+
+            return {
+                "account_id": account_id,
+                "biz_date": biz_date,
+                "already_signed": bool(status_res.get("already_signed")),
+                "point": redact_text(point, extra_secrets=extra_secrets),
+                "growth_level": redact_text(growth_level, extra_secrets=extra_secrets),
+                "growth_value": redact_text(growth_value, extra_secrets=extra_secrets),
+                "continue_days": continue_days,
+                "sign_card_number": sign_card_number,
+                "tasks": tasks,
+            }
+
+    async def execute_account(
+        self,
+        account_id: str,
+        *,
+        trigger_source: str = "scheduled",
+        force: bool = False,
+    ) -> ExecutionOutcome:
+        """执行单账号每日签到/分享编排、错误分类、防回退续期与脱敏持久化/通知。"""
+        async with self._get_account_lock(account_id):
+            now_dt = self._now_dt()
+            now_ts = int(now_dt.timestamp())
+            now_iso = now_dt.isoformat()
+            biz_date = today_shanghai_str(self.clock)
+
+            def _skipped(reason: str, current_row: Mapping[str, Any] | None = None) -> ExecutionOutcome:
+                r = current_row or {}
+                return ExecutionOutcome(
+                    outcome_kind="skipped",
+                    sign_ok=bool(r.get("last_success_date") == biz_date),
+                    share_ok=bool(r["do_share"]) if r.get("last_success_date") == biz_date else None,
+                    point_before=str(r.get("last_point") or "?"),
+                    point_after=str(r.get("last_point") or "?"),
+                    continue_days=_safe_int(r.get("last_continue_days")),
+                    growth_level=str(r.get("last_growth_level") or "?"),
+                    growth_value=str(r.get("last_growth_value") or "?"),
+                    summary=redact_text(reason),
+                    biz_date=biz_date,
+                    notify_result=None,
+                )
+
+            row = self._load_account_row(account_id)
+            if row is None:
+                if trigger_source == "manual":
+                    raise ServiceError(404, "account_not_found", "账号不存在或已销毁")
+                return _skipped("账号不存在或已销毁")
+
+            acct_status = str(row.get("status") or "")
+            if acct_status != "active":
+                if trigger_source == "manual":
+                    if acct_status in ("auth_invalid", "disabled_by_admin") or not force:
+                        raise ServiceError(
+                            409,
+                            "account_not_active",
+                            f"账号当前状态为 {acct_status}，无法执行",
+                        )
+                else:
+                    return _skipped(f"账号状态为 {acct_status}，已跳过", row)
+
+            if not force and row.get("last_success_date") == biz_date:
+                return _skipped(f"{biz_date} 今日已完成，跳过重复执行", row)
+
+            secrets = self.secrets_svc.get_secrets()
+            if not secrets:
+                if trigger_source == "manual":
+                    raise ServiceError(
+                        503,
+                        "system_secrets_not_configured",
+                        "服务端尚未初始化领克应用签名密钥，请联系管理员配置",
+                    )
+                return _skipped("系统签名密钥尚未配置，跳过执行", row)
+
+            cached_token, refresh_tok, device_id, notify_cfg = self._decrypt_account_fields(
+                account_id, row
+            )
+            extra_secrets = _collect_account_secrets(
+                secrets, token=cached_token, refresh_token=refresh_tok, notify_cfg=notify_cfg
+            )
+
+            do_share_enabled = bool(int(row.get("do_share") or 0))
+            energy_delay = float(row.get("energy_delay_sec") or 0)
+            prev_retry_date = str(row.get("retry_date") or "")
+            retries_exhausted = (trigger_source == "retry") or (prev_retry_date == biz_date)
+
+            async def _handle_auth_invalid(raw_reason: str) -> ExecutionOutcome:
+                safe_reason = redact_text(raw_reason, extra_secrets=extra_secrets)[:300]
+                already_notified = int(row.get("auth_invalid_notified") or 0) == 1
+                notify_res: dict[str, Any] | None = None
+                notified_flag = 1 if already_notified else 0
+
+                if not already_notified:
+                    body = (
+                        f"### 登录态失效告警\n"
+                        f"- 账号：`{row.get('display_label') or account_id}`\n"
+                        f"- 日期：{biz_date}\n"
+                        f"- 原因：{safe_reason}\n"
+                        f"- 处理建议：请访问网页控制台重新完成短信验证或导入最新迁移 JSON。"
+                    )
+                    notify_res = await self._send_account_notify(
+                        "领克签到 · 登录态失效告警",
+                        body,
+                        notify_cfg,
+                        level="timeSensitive",
+                        extra_secrets=extra_secrets,
+                    )
+                    notified_flag = 1
+
+                summary = redact_text(f"登录态失效: {safe_reason}", extra_secrets=extra_secrets)
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        """
+                        UPDATE accounts
+                        SET status = 'auth_invalid',
+                            auth_invalid_reason = ?,
+                            auth_invalid_notified = ?,
+                            retry_after_ts = NULL,
+                            last_run_at = ?,
+                            last_run_status = 'auth_invalid',
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (safe_reason, notified_flag, now_iso, now_iso, account_id),
+                    )
+                    self._insert_run_log_and_prune(
+                        conn,
+                        account_id=account_id,
+                        biz_date=biz_date,
+                        trigger_source=trigger_source,
+                        db_status="auth_invalid",
+                        sign_ok=False,
+                        share_ok=False if do_share_enabled else None,
+                        point_before=str(row.get("last_point") or "?"),
+                        point_after=str(row.get("last_point") or "?"),
+                        continue_days=_safe_int(row.get("last_continue_days")),
+                        safe_summary=summary,
+                        created_at=now_iso,
+                    )
+
+                return ExecutionOutcome(
+                    outcome_kind="auth_invalid",
+                    sign_ok=False,
+                    share_ok=False if do_share_enabled else None,
+                    point_before=str(row.get("last_point") or "?"),
+                    point_after=str(row.get("last_point") or "?"),
+                    continue_days=_safe_int(row.get("last_continue_days")),
+                    growth_level=str(row.get("last_growth_level") or "?"),
+                    growth_value=str(row.get("last_growth_value") or "?"),
+                    summary=summary,
+                    biz_date=biz_date,
+                    notify_result=notify_res,
+                )
+
+            async def _handle_retryable_failure(
+                outcome_kind: str,
+                *,
+                db_status: str,
+                sign_ok: bool,
+                share_ok: bool | None,
+                point_before: str,
+                point_after: str,
+                continue_days: int | None,
+                growth_level: str,
+                growth_value: str,
+                safe_summary: str,
+                report_title: str,
+                report_body: str,
+            ) -> ExecutionOutcome:
+                notify_res: dict[str, Any] | None = None
+                if retries_exhausted:
+                    new_retry_after = None
+                    new_retry_date = biz_date
+                    notify_res = await self._send_account_notify(
+                        report_title,
+                        report_body,
+                        notify_cfg,
+                        level="active",
+                        extra_secrets=extra_secrets,
+                    )
+                else:
+                    new_retry_after = now_ts + _RETRY_DELAY_SEC
+                    new_retry_date = biz_date
+                    notify_res = {"skipped": True, "reason": "retry_scheduled"}
+
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        """
+                        UPDATE accounts
+                        SET retry_after_ts = ?,
+                            retry_date = ?,
+                            last_point = CASE WHEN ? != '?' THEN ? ELSE last_point END,
+                            last_growth_level = CASE WHEN ? != '?' THEN ? ELSE last_growth_level END,
+                            last_growth_value = CASE WHEN ? != '?' THEN ? ELSE last_growth_value END,
+                            last_continue_days = COALESCE(?, last_continue_days),
+                            last_run_at = ?,
+                            last_run_status = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            new_retry_after,
+                            new_retry_date,
+                            point_after,
+                            point_after,
+                            growth_level,
+                            growth_level,
+                            growth_value,
+                            growth_value,
+                            continue_days,
+                            now_iso,
+                            db_status,
+                            now_iso,
+                            account_id,
+                        ),
+                    )
+                    self._insert_run_log_and_prune(
+                        conn,
+                        account_id=account_id,
+                        biz_date=biz_date,
+                        trigger_source=trigger_source,
+                        db_status=db_status,
+                        sign_ok=sign_ok,
+                        share_ok=share_ok,
+                        point_before=point_before,
+                        point_after=point_after,
+                        continue_days=continue_days,
+                        safe_summary=safe_summary,
+                        created_at=now_iso,
+                    )
+
+                return ExecutionOutcome(
+                    outcome_kind=outcome_kind,
+                    sign_ok=sign_ok,
+                    share_ok=share_ok,
+                    point_before=point_before,
+                    point_after=point_after,
+                    continue_days=continue_days,
+                    growth_level=growth_level,
+                    growth_value=growth_value,
+                    summary=safe_summary,
+                    biz_date=biz_date,
+                    notify_result=notify_res,
+                )
+
+            async def _handle_gateway_error(raw_err: str) -> ExecutionOutcome:
+                safe_err = redact_text(raw_err, extra_secrets=extra_secrets)[:300]
+                summary = redact_text(f"网关/网络异常: {safe_err}", extra_secrets=extra_secrets)
+                body = (
+                    f"### 每日任务执行异常\n"
+                    f"- 业务日期：{biz_date}\n"
+                    f"- 异常类型：网关或网络异常（登录态仍保持有效，明日将自动继续执行）\n"
+                    f"- 脱敏详情：{safe_err}"
+                )
+                return await _handle_retryable_failure(
+                    "gateway_error",
+                    db_status="failed",
+                    sign_ok=False,
+                    share_ok=False if do_share_enabled else None,
+                    point_before=str(row.get("last_point") or "?"),
+                    point_after=str(row.get("last_point") or "?"),
+                    continue_days=_safe_int(row.get("last_continue_days")),
+                    growth_level=str(row.get("last_growth_level") or "?"),
+                    growth_value=str(row.get("last_growth_value") or "?"),
+                    safe_summary=summary,
+                    report_title="领克App · 每日任务异常",
+                    report_body=body,
+                )
+
+            # 1. 解析可用 token：优先有效缓存（剩余 > 60s），否则先刷新并原子落库
+            valid_cached = lynkco_login._cached_token_valid(
+                cached_token, row.get("token_expire_at"), now_ms=now_ts * 1000.0
+            )
+            used_cached_token = bool(valid_cached)
+            active_token = valid_cached
+
+            if not active_token:
+                if not refresh_tok or not device_id:
+                    return await _handle_auth_invalid("缺少有效的 refreshToken 或 deviceId")
+                try:
+                    refreshed = await self._refresh_and_persist(
+                        account_id, refresh_tok, device_id, secrets=secrets
+                    )
+                except Exception as exc:
+                    err_kind, safe_msg = _classify_exception(exc, extra_secrets)
+                    if err_kind == "gateway_error":
+                        return await _handle_gateway_error(safe_msg)
+                    return await _handle_auth_invalid(safe_msg)
+                active_token = refreshed["token"]
+                refresh_tok = refreshed["refreshToken"]
+                extra_secrets = _collect_account_secrets(
+                    secrets,
+                    token=active_token,
+                    refresh_token=refresh_tok,
+                    notify_cfg=notify_cfg,
+                )
+
+            # 2. 在线程中执行同步协议任务
+            async def _run_sync_tasks(tok: str) -> dict[str, Any]:
+                return await asyncio.to_thread(
+                    lambda: self._call_with_session(
+                        lambda sess: run_daily_tasks(
+                            tok,
+                            do_share=do_share_enabled,
+                            session=sess,
+                            device_id=device_id,
+                            secrets=secrets,
+                            energy_delay=energy_delay,
+                        ),
+                        observe_gateway=True,
+                    )
+                )
+
+            try:
+                raw_result = await _run_sync_tasks(active_token)
+            except Exception as exc:
+                err_kind, safe_msg = _classify_exception(exc, extra_secrets)
+                if err_kind == "per_user_auth_invalid" and used_cached_token and refresh_tok and device_id:
+                    try:
+                        refreshed = await self._refresh_and_persist(
+                            account_id, refresh_tok, device_id, secrets=secrets
+                        )
+                    except Exception as r_exc:
+                        r_kind, r_msg = _classify_exception(r_exc, extra_secrets)
+                        if r_kind == "gateway_error":
+                            return await _handle_gateway_error(r_msg)
+                        return await _handle_auth_invalid(r_msg)
+                    active_token = refreshed["token"]
+                    refresh_tok = refreshed["refreshToken"]
+                    extra_secrets = _collect_account_secrets(
+                        secrets,
+                        token=active_token,
+                        refresh_token=refresh_tok,
+                        notify_cfg=notify_cfg,
+                    )
+                    used_cached_token = False
+                    try:
+                        raw_result = await _run_sync_tasks(active_token)
+                    except Exception as retry_exc:
+                        rk, rm = _classify_exception(retry_exc, extra_secrets)
+                        if rk == "gateway_error":
+                            return await _handle_gateway_error(rm)
+                        return await _handle_auth_invalid(rm)
+                elif err_kind == "gateway_error":
+                    return await _handle_gateway_error(safe_msg)
+                else:
+                    return await _handle_auth_invalid(safe_msg)
+
+            # 3. 检查 HTTP 200 JSON 业务鉴权/网关错误（若用缓存 token 遇业务鉴权失败则补试强刷一次）
+            payload_err_kind, payload_err_reason = self._inspect_daily_payload_error(
+                raw_result, extra_secrets
+            )
+            if payload_err_kind == "gateway_error":
+                return await _handle_gateway_error(payload_err_reason)
+
+            if payload_err_kind == "per_user_auth_invalid":
+                if used_cached_token and refresh_tok and device_id:
+                    try:
+                        refreshed = await self._refresh_and_persist(
+                            account_id, refresh_tok, device_id, secrets=secrets
+                        )
+                    except Exception as r_exc:
+                        r_kind, r_msg = _classify_exception(r_exc, extra_secrets)
+                        if r_kind == "gateway_error":
+                            return await _handle_gateway_error(r_msg)
+                        return await _handle_auth_invalid(r_msg)
+                    active_token = refreshed["token"]
+                    refresh_tok = refreshed["refreshToken"]
+                    extra_secrets = _collect_account_secrets(
+                        secrets,
+                        token=active_token,
+                        refresh_token=refresh_tok,
+                        notify_cfg=notify_cfg,
+                    )
+                    used_cached_token = False
+                    try:
+                        raw_result = await _run_sync_tasks(active_token)
+                    except Exception as retry_exc:
+                        rk, rm = _classify_exception(retry_exc, extra_secrets)
+                        if rk == "gateway_error":
+                            return await _handle_gateway_error(rm)
+                        return await _handle_auth_invalid(rm)
+                    payload_err_kind, payload_err_reason = self._inspect_daily_payload_error(
+                        raw_result, extra_secrets
+                    )
+                    if payload_err_kind == "gateway_error":
+                        return await _handle_gateway_error(payload_err_reason)
+                    if payload_err_kind == "per_user_auth_invalid":
+                        return await _handle_auth_invalid(payload_err_reason)
+                else:
+                    return await _handle_auth_invalid(payload_err_reason)
+
+            # 4. 全面脱敏结果结构（覆盖 share_result["detail"]["message"] 等任意错误文本）
+            safe_result = _redact_obj(raw_result, extra_secrets)
+            already_signed = bool(safe_result.get("already_signed"))
+            sign_res = safe_result.get("sign_result")
+            if already_signed:
+                sign_ok = True
+            elif isinstance(sign_res, Mapping) and _is_response_ok(sign_res):
+                sign_ok = True
+            elif isinstance(sign_res, Mapping) and "已签" in str(sign_res.get("message") or ""):
+                sign_ok = True
+            else:
+                sign_ok = False
+
+            share_res = safe_result.get("share_result")
+            share_ok: bool | None
+            if not do_share_enabled:
+                share_ok = None
+            else:
+                share_ok = bool(isinstance(share_res, Mapping) and share_res.get("ok"))
+
+            point_before = redact_text(
+                _extract_point(safe_result.get("energy_before") or {}),
+                extra_secrets=extra_secrets,
+            )
+            point_after = redact_text(
+                _extract_point(safe_result.get("energy_after") or {}),
+                extra_secrets=extra_secrets,
+            )
+            continue_data = (safe_result.get("continue_info") or {}).get("data") or {}
+            continue_days = _safe_int(continue_data.get("continueDays"))
+            growth_level, growth_value = _extract_growth(
+                safe_result.get("growth_after") or safe_result.get("growth_before") or {}
+            )
+            growth_level = redact_text(growth_level, extra_secrets=extra_secrets)
+            growth_value = redact_text(growth_value, extra_secrets=extra_secrets)
+
+            markdown_body = redact_text(
+                build_markdown_report(safe_result), extra_secrets=extra_secrets
+            )
+
+            # 5. 判断完全成功 vs 部分失败
+            if sign_ok and (not do_share_enabled or bool(share_ok)):
+                outcome_kind = "already_done" if already_signed else "success"
+                sign_desc = "今日已签" if already_signed else "签到成功"
+                share_desc = "未启用分享" if share_ok is None else "分享成功"
+                summary = redact_text(
+                    f"{sign_desc}，{share_desc}，积分 {point_before}->{point_after}",
+                    extra_secrets=extra_secrets,
+                )
+
+                notify_res = await self._send_account_notify(
+                    "领克App · 每日任务",
+                    markdown_body,
+                    notify_cfg,
+                    level="active",
+                    extra_secrets=extra_secrets,
+                )
+
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        """
+                        UPDATE accounts
+                        SET last_success_date = ?,
+                            retry_after_ts = NULL,
+                            retry_date = NULL,
+                            last_point = CASE WHEN ? != '?' THEN ? ELSE last_point END,
+                            last_growth_level = CASE WHEN ? != '?' THEN ? ELSE last_growth_level END,
+                            last_growth_value = CASE WHEN ? != '?' THEN ? ELSE last_growth_value END,
+                            last_continue_days = COALESCE(?, last_continue_days),
+                            last_run_at = ?,
+                            last_run_status = ?,
+                            auth_invalid_reason = '',
+                            auth_invalid_notified = 0,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            biz_date,
+                            point_after,
+                            point_after,
+                            growth_level,
+                            growth_level,
+                            growth_value,
+                            growth_value,
+                            continue_days,
+                            now_iso,
+                            outcome_kind,
+                            now_iso,
+                            account_id,
+                        ),
+                    )
+                    self._insert_run_log_and_prune(
+                        conn,
+                        account_id=account_id,
+                        biz_date=biz_date,
+                        trigger_source=trigger_source,
+                        db_status=outcome_kind,
+                        sign_ok=True,
+                        share_ok=share_ok,
+                        point_before=point_before,
+                        point_after=point_after,
+                        continue_days=continue_days,
+                        safe_summary=summary,
+                        created_at=now_iso,
+                    )
+
+                return ExecutionOutcome(
+                    outcome_kind=outcome_kind,
+                    sign_ok=True,
+                    share_ok=share_ok,
+                    point_before=point_before,
+                    point_after=point_after,
+                    continue_days=continue_days,
+                    growth_level=growth_level,
+                    growth_value=growth_value,
+                    summary=summary,
+                    biz_date=biz_date,
+                    notify_result=notify_res,
+                )
+
+            # 部分失败（如签到成功但分享失败，或非鉴权类业务失败）
+            sign_label = "签到成功" if sign_ok else "签到失败"
+            if share_ok is None:
+                share_label = "未启用分享"
+            elif share_ok:
+                share_label = "分享成功"
+            else:
+                detail_msg = ""
+                if isinstance(share_res, Mapping):
+                    detail = share_res.get("detail")
+                    if isinstance(detail, Mapping):
+                        detail_msg = str(detail.get("message") or "").strip()
+                share_label = f"分享失败({detail_msg})" if detail_msg else "分享失败"
+
+            summary = redact_text(
+                f"部分失败: {sign_label}，{share_label}",
+                extra_secrets=extra_secrets,
+            )[:300]
+            return await _handle_retryable_failure(
+                "partial_failed",
+                db_status="partial_failed",
+                sign_ok=sign_ok,
+                share_ok=share_ok,
+                point_before=point_before,
+                point_after=point_after,
+                continue_days=continue_days,
+                growth_level=growth_level,
+                growth_value=growth_value,
+                safe_summary=summary,
+                report_title="领克App · 每日任务（部分失败）",
+                report_body=markdown_body,
+            )
