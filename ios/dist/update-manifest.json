@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
-  "version": "1.0.0-beta.1",
+  "version": "1.0.0",
   "scriptFile": "lynkco-scriptable.js",
-  "sha256": "248d4159f2eff2d28720be8dd4039dcda8edafda534d5b443a58142714c08cfe",
-  "bytes": 198600,
+  "sha256": "0441a878e1d87fa8b178bae7e627649a9d9bac0c576b4526a1fa76ee765f4366",
+  "bytes": 198593,
   "mirrors": [
     {
       "id": "cnb-cn",

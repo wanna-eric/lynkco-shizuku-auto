@@ -1,5 +1,5 @@
 /**
- * Lynk & Co iOS Auto (代理客户端通用任务 & 内置 Web 控制台 v1.0.0-beta.1)
+ * Lynk & Co iOS Auto (代理客户端通用任务 & 内置 Web 控制台 v1.0.0)
  * 兼容 Loon / Surge / Stash / Quantumult X / Shadowrocket · 零外部依赖
  * Source: https://github.com/zimiaonei/lynkco-shizuku-auto
  */

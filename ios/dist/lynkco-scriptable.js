@@ -2,7 +2,7 @@
 // These must be at the very top of the file. Do not edit.
 // icon-color: deep-blue; icon-glyph: car;
 /**
- * Lynk & Co iOS Auto (Scriptable 全功能独立版 v1.0.0-beta.1)
+ * Lynk & Co iOS Auto (Scriptable 全功能独立版 v1.0.0)
  * 零外部依赖 · 密钥存 iOS Keychain · 支持桌面小组件 + 快捷指令每日自动运行 + 内置滑块短信登录
  * Source: https://github.com/zimiaonei/lynkco-shizuku-auto
  */

@@ -1,25 +1,25 @@
-# Lynk & Co iOS Auto（领克 iOS 零编译自动签到套件 · Beta）
+# Lynk & Co iOS Auto（领克 iOS 零编译自动签到套件 · v1.0.0）
 
 > [!CAUTION]
 > **仅限个人学习、技术研究与自用设备自动化测试使用**，与领克（Lynk & Co）及吉利汽车官方无任何关联。严禁商用、代签牟利或提交个人真实凭据至公开仓库，使用风险自担。
 
 > [!NOTE]
-> 当前处于 **Beta 公开测试阶段**，对应 Release：[**`ios-v1.0.0-beta.1`（Pre-release）**](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/ios-v1.0.0-beta.1)。遇到任何问题或机型/客户端兼容差异，欢迎在 GitHub Issue 中反馈。
+> 当前正式版本：[**`ios-v1.0.0`（正式版）**](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/ios-v1.0.0)。遇到任何问题或机型/客户端兼容差异，欢迎在 GitHub Issue 中反馈。
 
 无需 **Mac**、无需 **苹果开发者账号（99 美元/年）**、无需 **7 天掉签重装侧载 IPA**，也无需越狱或挂电脑——一套**零外部依赖的纯 JavaScript 协议引擎**，完整覆盖全部主流 iOS 运行宿主，锁屏后台即可每天静默完成 **领克每日签到、帖子分享上报、Co 积分与能量体变动统计及多渠道通知推送**。
 
-### 快速获取与远程订阅直链（Beta）
+### 快速获取与远程订阅直链（`ios-v1.0.0`）
 
 | 客户端 / 宿主 | 远程直链 / 下载地址 | 说明 |
 | :--- | :--- | :--- |
-| **Scriptable（免费主推）** | [`lynkco-scriptable.js`（Release 下载）](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/ios-v1.0.0-beta.1/lynkco-scriptable.js) · [`Raw 直链`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/dist/lynkco-scriptable.js) | 不占 VPN、内置 Keychain 加密与桌面小组件 |
+| **Scriptable（免费主推）** | [`lynkco-scriptable.js`（Release 下载）](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/ios-v1.0.0/lynkco-scriptable.js) · [`CNB 国内直连`](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/git/raw/master/ios/dist/lynkco-scriptable.js) · [`Raw 直链`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/dist/lynkco-scriptable.js) | 不占 VPN、内置 Keychain 加密、桌面小组件与 8 路国内自更 |
 | **Shadowrocket（小火箭）** | `https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto-shadowrocket.sgmodule` | 内置 `http://lynkco.auto/` 面板 + 快捷指令定时 |
 | **Loon** | `https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto.plugin` | 原生 `cron` + `[Argument]` 可视化参数 |
 | **Surge** | `https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto.sgmodule` | 原生 `cron` + 内置 `http://lynkco.auto/` 面板 |
 | **Stash** | `https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto.stoverride` | 原生 `cron` + 覆写脚本提供者 |
 | **Quantumult X** | `https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto.qx.conf` | `[task_local]` + `[rewrite_local]` 配置片段 |
 | **BoxJS 订阅** | `https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco.boxjs.json` | 可选（不装 BoxJS 也可直接用 `http://lynkco.auto/`） |
-| **完整离线打包** | [`lynkco-ios-v1.0.0-beta.1.zip`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/ios-v1.0.0-beta.1/lynkco-ios-v1.0.0-beta.1.zip) | 包含全量 `dist/`、`modules/` 与使用文档 |
+| **完整离线打包** | [`lynkco-ios-v1.0.0.zip`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/ios-v1.0.0/lynkco-ios-v1.0.0.zip) | 包含全量 `dist/`、`modules/` 与使用文档 |
 
 ---
 
@@ -61,8 +61,8 @@
 
 ### 1. 导入脚本
 1. 在 iPhone App Store 免费安装 **Scriptable**。
-2. 打开单文件零依赖脚本地址并全选复制内容（或直接从 Beta Release 下载 `.js` 用 Scriptable 打开）：
-   - Release 下载：[`lynkco-scriptable.js`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/ios-v1.0.0-beta.1/lynkco-scriptable.js)
+2. 打开单文件零依赖脚本地址并全选复制内容（或直接从 Release 下载 `.js` 用 Scriptable 打开）：
+   - Release 下载：[`lynkco-scriptable.js`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/ios-v1.0.0/lynkco-scriptable.js)
    - Raw 直链：`https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/dist/lynkco-scriptable.js`（仓库文件：[`ios/dist/lynkco-scriptable.js`](dist/lynkco-scriptable.js)）
 3. 打开 **Scriptable** → 点击右上角 `+` → 粘贴代码 → 点击顶部标题改名为 **`领克自动签到`** → 点击「完成」。
 

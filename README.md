@@ -5,7 +5,7 @@
 > 1. **单设备互斥登录风险**：领克官方同一手机号账号仅允许**单设备在线**。使用 **直连协议方案**（Android 直连协议模式 / 全部 iOS 方案）完成短信登录或 Token 续期后，会**顶掉**本机或其他设备上已登录的领克官方 App（影响远程控车、蓝牙钥匙、数字钥匙）；反之在官方 App 重新登录也会导致协议端失效。**主力控车安卓机请优先选择「Shizuku 控屏模式」（绝不互踢）**。
 > 2. **合规与责任边界**：本项目仅用于个人学习、移动端自动化技术研究与自用设备日常效率体验，与领克（Lynk & Co）及任何相关官方均无关联，严禁商用、代签牟利或闭源收费分发。**使用前请完整阅读文末[风险提示、免责声明、用户协议与开源声明](#风险提示免责声明用户协议与开源声明)**。
 
-领克 App 每日签到与帖子分享自动化开源工具集，全面覆盖 **Android 独立双模式正式签名 APK（`v1.1.0` · Shizuku 控屏 + 直连协议 + 多镜像在线 OTA）**、**iOS 零编译跨宿主全生态套件（Beta 公测 · 免 Mac / 免开发者账号 / 永不掉签）** 以及 **Python 与 Termux 自动化脚本链路**。
+领克 App 每日签到与帖子分享自动化开源工具集，全面覆盖 **Android 独立双模式正式签名 APK（`v1.1.0` · Shizuku 控屏 + 直连协议 + 多镜像在线 OTA）**、**iOS 零编译跨宿主全生态套件（`ios-v1.0.0` 正式版 · 免 Mac / 免开发者账号 / 永不掉签）** 以及 **Python 与 Termux 自动化脚本链路**。
 
 > **快速导航**：[一分钟选型速查](#一分钟看懂我该选哪套方案) · [立即下载与校验](#立即下载与校验清单) · [Android 使用手册](#android-独立双模式-apk-使用指南) · [iOS 使用手册](#ios-零编译全生态套件使用指南) · [高频排错 FAQ](#高频问题快速排错) · [Python 与 Termux](#python-与-termux-脚本链路) · [更新日志](#版本更新日志) · [源码构建](#从源码构建与测试) · [风险与合规声明](#风险提示免责声明用户协议与开源声明)
 
@@ -54,17 +54,17 @@
 >
 > 若设备启用了**隐私空间（Private Space）、工作资料或应用双开/多用户**，仅在主空间卸载后仍可能提示「软件包与现有软件包冲突」——请在系统应用详情中选择「为所有用户卸载」或执行 `adb uninstall io.github.lkyauto.lynkco` 彻底清理残留后再安装（ADB 安装建议加 `--user 0` 避免写入隐私空间）。
 
-### iOS 公开测试版（Beta / Pre-release）
+### iOS 正式版（`ios-v1.0.0`）
 
 > [!NOTE]
-> iOS 版本目前处于 **Beta 公测阶段**，已在实机验证全流程；详细图文步骤、各客户端说明与 Windows 调试助手请查看 **[`ios/README.md`](ios/README.md)**。
+> iOS 首个正式版 **`ios-v1.0.0`** 已在实机完成全流程验证，支持 8 路跨 6 云国内直连在线自更；详细图文步骤、各客户端说明与 Windows 调试助手请查看 **[`ios/README.md`](ios/README.md)**。
 
-- **Scriptable 独立脚本（免费主推 · 不占 VPN · `master` 最新 8 路国内自更版）**：
+- **Scriptable 独立脚本（免费主推 · 不占 VPN · `ios-v1.0.0` 8 路国内自更版）**：
   - **腾讯 CNB 国内直连（推荐）**：[`lynkco-scriptable.js`](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/git/raw/master/ios/dist/lynkco-scriptable.js)
   - **GitCode 国内直连**：[`lynkco-scriptable.js`](https://api.gitcode.com/api/v5/repos/zzziao/lynkco-shizuku-auto/raw/ios/dist/lynkco-scriptable.js?ref=master)
   - **GitHub Raw 官方源**：[`lynkco-scriptable.js`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/dist/lynkco-scriptable.js)
-  - **`master` 脚本校验**（见 [`ios/dist/update-manifest.json`](ios/dist/update-manifest.json)）：`198,600` 字节（LF）｜ SHA-256：`248d4159f2eff2d28720be8dd4039dcda8edafda534d5b443a58142714c08cfe`
-- **Release 离线完整套件包（[`ios-v1.0.0-beta.1`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/ios-v1.0.0-beta.1)）**：[`lynkco-ios-v1.0.0-beta.1.zip`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/ios-v1.0.0-beta.1/lynkco-ios-v1.0.0-beta.1.zip)（SHA-256：`9c85653319da52b94ea83015c49559de43f0a3f37aadd05b4eec0d00a450ae77`）
+  - **`ios-v1.0.0` 脚本校验**（见 [`ios/dist/update-manifest.json`](ios/dist/update-manifest.json)）：`198,593` 字节（LF）｜ SHA-256：`0441a878e1d87fa8b178bae7e627649a9d9bac0c576b4526a1fa76ee765f4366`
+- **Release 离线完整套件包（[`ios-v1.0.0`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/ios-v1.0.0)）**：[`lynkco-ios-v1.0.0.zip`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/ios-v1.0.0/lynkco-ios-v1.0.0.zip)（`121,511` 字节 ｜ SHA-256：`23d173af4967b335fc5e70970c2558dd41e7a704deb81d29bddddd45d0565c0f`）
 - **代理客户端一键订阅模块（GitHub Raw 直链）**：
   - **Shadowrocket（小火箭）**：[`lynkco-auto-shadowrocket.sgmodule`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto-shadowrocket.sgmodule)
   - **Loon**：[`lynkco-auto.plugin`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto.plugin)
@@ -232,8 +232,9 @@ python -m src.lynkco.daily_tasks
 
 ## 版本更新日志
 
+- **[`ios-v1.0.0`（iOS 正式版 · 8 路多镜像国内自更 + 跨宿主全生态套件）](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/ios-v1.0.0)**：首个 iOS 正式版发布；相比 `beta.1` 新增 8 路跨 6 云（腾讯 CNB / GitCode 官方 Raw API / jsDelivr 4 节点 / 腾讯云 EdgeOne / GitHub Raw）在线自更与 SHA-256 + 语法编译 + 写前 `.bak` 备份三重校验，修复 Co 积分与能量体统计文案，并配套 GitHub Actions 自动同步国内镜像与刷新 CDN 缓存。
 - **[`v1.1.0`（Android 正式版 · 双模式 + 合规引导 + 在线 OTA）](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v1.1.0)**：启用永久 Release 证书签名与 R8 精简压缩（体积由 `77 MB` 缩减至 `16.78 MB`）；新增「直连协议模式」与「Shizuku 控屏模式」双方案一键切换（两套配置独立保留）、本机 APK / 官方 CDN 切片提密钥与内置 WebView 极验 v4 滑块短信登录、强制合规开箱引导与升级门禁，以及应用内多镜像在线 OTA 更新（支持 CNB 国内直连降级、字节数 / SHA-256 / 签名证书三重校验）。
-- **[`ios-v1.0.0-beta.1`（iOS Beta 公测版）](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/ios-v1.0.0-beta.1)**：首个 iOS 零编译公开测试版（Pre-release），提供纯 JS 零外部依赖协议引擎、Scriptable 图形界面 + 桌面小组件 + 快捷指令定时 + 官方包切片一键提密钥 + 内置极验滑块短信登录，以及小火箭 / Loon / Surge / Stash / Quantumult X 全生态模块与内置 Web 控制台（`http://lynkco.auto/`）；后续 `master` 已升级至 8 路跨 6 云国内直连在线自更。
+- **[`ios-v1.0.0-beta.1`（iOS Beta 公测版）](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/ios-v1.0.0-beta.1)**：首个 iOS 零编译公开测试版（Pre-release），提供纯 JS 零外部依赖协议引擎、Scriptable 图形界面 + 桌面小组件 + 快捷指令定时 + 官方包切片一键提密钥 + 内置极验滑块短信登录，以及小火箭 / Loon / Surge / Stash / Quantumult X 全生态模块与内置 Web 控制台（`http://lynkco.auto/`）。
 - **[`v1.0.4`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v1.0.4)**：Android 与 Python UI 自动化双端新增任务结算自动切回「我的」页下拉刷新，过滤 `ViewPager` 离屏缓存节点，准确上报延迟入账的 Co 积分与能量体。
 - **[`v1.0.3`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v1.0.3)**：新增冷启动等待 Shizuku Binder 就绪、可选常驻前台保活服务（Keep-Alive FGS）与覆盖升级自动重排定时（`MY_PACKAGE_REPLACED`）。
 - **[`v1.0.2`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v1.0.2)**：适配领克 App v4.3.3 白色新版界面底部分享图标与文字分享弹窗。

@@ -25,7 +25,7 @@ const MODULES_ROOT = path.join(IOS_ROOT, "modules");
 
 export const DEFAULT_REPO_RAW_BASE =
   "https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios";
-export const VERSION = "1.0.0-beta.1";
+export const VERSION = "1.0.0";
 
 function normalizeModuleId(absPath) {
   return path.relative(SRC_ROOT, absPath).split(path.sep).join("/");
@@ -153,7 +153,7 @@ export function generateModules(baseUrl = DEFAULT_REPO_RAW_BASE) {
 #!homepage=${repoUrl}
 #!tag=签到,领克,自动化
 #!system=iOS
-#!date=2026-12-15
+#!date=2026-12-17
 
 [Argument]
 cronExpr = input, "30 7 * * *", tag=每日定时 Cron, desc=默认每天 07:30 自动签到并分享（5位 Cron：分 时 日 月 周）

@@ -1,5 +1,5 @@
 /**
- * Lynk & Co iOS Auto (代理客户端 MITM 凭据捕获脚本 v1.0.0-beta.1)
+ * Lynk & Co iOS Auto (代理客户端 MITM 凭据捕获脚本 v1.0.0)
  * 兼容 Loon / Surge / Stash / Quantumult X / Shadowrocket · 零外部依赖
  * Source: https://github.com/zimiaonei/lynkco-shizuku-auto
  */
