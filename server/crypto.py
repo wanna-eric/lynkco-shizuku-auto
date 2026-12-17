@@ -17,6 +17,7 @@ import json
 import math
 import re
 import secrets
+import threading
 import time
 from typing import Any
 
@@ -40,6 +41,7 @@ _SCRYPT_P = 1
 _SCRYPT_SALT_BYTES = 16
 _SCRYPT_DK_BYTES = 32
 _SCRYPT_MAXMEM = 64 * 1024 * 1024
+_SCRYPT_SEMAPHORE = threading.Semaphore(3)
 
 _MAX_SESSION_TOKEN_LEN = 4096
 _MAX_CSRF_TOKEN_LEN = 256
@@ -172,15 +174,16 @@ class CryptoBox:
         if not isinstance(password, str) or not password:
             raise ValueError("密码不能为空")
         salt = secrets.token_bytes(_SCRYPT_SALT_BYTES)
-        dk = hashlib.scrypt(
-            password.encode("utf-8"),
-            salt=salt,
-            n=_SCRYPT_N,
-            r=_SCRYPT_R,
-            p=_SCRYPT_P,
-            maxmem=_SCRYPT_MAXMEM,
-            dklen=_SCRYPT_DK_BYTES,
-        )
+        with _SCRYPT_SEMAPHORE:
+            dk = hashlib.scrypt(
+                password.encode("utf-8"),
+                salt=salt,
+                n=_SCRYPT_N,
+                r=_SCRYPT_R,
+                p=_SCRYPT_P,
+                maxmem=_SCRYPT_MAXMEM,
+                dklen=_SCRYPT_DK_BYTES,
+            )
         return (
             f"scrypt$n={_SCRYPT_N}$r={_SCRYPT_R}$p={_SCRYPT_P}"
             f"${_b64u_encode(salt)}${_b64u_encode(dk)}"
@@ -216,15 +219,16 @@ class CryptoBox:
             expected_dk = _b64u_decode(parts[5])
             if not (1 <= len(salt) <= 64) or len(expected_dk) != _SCRYPT_DK_BYTES:
                 return False
-            actual_dk = hashlib.scrypt(
-                password.encode("utf-8"),
-                salt=salt,
-                n=n_val,
-                r=r_val,
-                p=p_val,
-                maxmem=_SCRYPT_MAXMEM,
-                dklen=_SCRYPT_DK_BYTES,
-            )
+            with _SCRYPT_SEMAPHORE:
+                actual_dk = hashlib.scrypt(
+                    password.encode("utf-8"),
+                    salt=salt,
+                    n=n_val,
+                    r=r_val,
+                    p=p_val,
+                    maxmem=_SCRYPT_MAXMEM,
+                    dklen=_SCRYPT_DK_BYTES,
+                )
             return hmac.compare_digest(expected_dk, actual_dk)
         except (ValueError, TypeError, binascii.Error):
             return False

@@ -133,8 +133,11 @@ class TestServerSecurityAndServices(unittest.TestCase):
             validate_mobile("23800138000")
 
         self.assertEqual(validate_username("user_01-a"), "user_01-a")
+        self.assertEqual(validate_username("user_13800138"), "user_13800138")
         with self.assertRaises(ValueError):
             validate_username("ab")
+        with self.assertRaises(ValueError):
+            validate_username("13800138000")
 
         self.assertEqual(validate_password("Passw0rd!"), "Passw0rd!")
         with self.assertRaises(ValueError):

@@ -141,13 +141,15 @@ def validate_mobile(value: str) -> str:
 
 
 def validate_username(value: str) -> str:
-    """校验站内用户名（4-32 位字母/数字/下划线/短横线）。"""
+    """校验站内用户名（4-32 位字母/数字/下划线/短横线，且不能为 11 位手机号格式）。"""
     if not isinstance(value, str):
         raise ValueError("用户名必须为字符串")
     _ensure_no_control_chars(value, field_name="用户名")
     cleaned = value.strip()
     if not _USERNAME_RE.fullmatch(cleaned):
         raise ValueError("用户名须为 4-32 位字母、数字、下划线或短横线")
+    if _MOBILE_RE.fullmatch(cleaned):
+        raise ValueError("用户名不能为 11 位手机号格式，请包含字母或更换其他用户名")
     return cleaned
 
 

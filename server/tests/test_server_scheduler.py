@@ -1201,6 +1201,175 @@ class TestServerSchedulerAndExecutor(unittest.TestCase):
             ).fetchone()
             self.assertEqual(healthy_row["last_success_date"], "2026-12-17")
 
+    def test_cancelled_refresh_still_persists_rotated_refresh_token(self) -> None:
+        from server.services.task_executor import TaskExecutor
+
+        cfg, db, crypto, secrets_svc, _alert = self._bootstrap(run_mode="self_hosted")
+        expired_ms = int(self.clock().timestamp() * 1000) - 60_000
+        old_tok = "bearerCANCEL-OLD-TOK"
+        old_rt = "bearerCANCEL-OLD-RT"
+        new_tok = "bearerCANCEL-NEW-TOK"
+        rotated_rt = "bearerCANCEL-ROTATED-RT"
+        aid = self._insert_account(
+            db,
+            crypto,
+            token=old_tok,
+            refresh_token=old_rt,
+            token_expire_at=expired_ms,
+        )
+
+        refresh_entered = threading.Event()
+        allow_refresh_return = threading.Event()
+        persist_finished = threading.Event()
+
+        def fake_refresh(url, params=None, headers=None, **kwargs):
+            refresh_entered.set()
+            allow_refresh_return.wait(timeout=5.0)
+            return _mock_response(
+                {
+                    "code": "success",
+                    "data": {
+                        "centerTokenDto": {
+                            "token": new_tok,
+                            "refreshToken": rotated_rt,
+                            "expireAt": int(self.clock().timestamp() * 1000) + 7200_000,
+                            "refreshExpireAt": int(self.clock().timestamp() * 1000) + 2592000_000,
+                        }
+                    },
+                }
+            )
+
+        sess = self._make_standard_session(on_refresh=fake_refresh)
+        executor = TaskExecutor(
+            cfg, db, crypto, secrets_svc, clock=self.clock, session_factory=lambda: sess
+        )
+        orig_persist = executor._persist_refreshed_tokens
+
+        def wrapped_persist(*args, **kwargs):
+            try:
+                return orig_persist(*args, **kwargs)
+            finally:
+                persist_finished.set()
+
+        executor._persist_refreshed_tokens = wrapped_persist  # type: ignore[method-assign]
+
+        async def run_cancelled_case() -> None:
+            task = asyncio.create_task(executor.execute_account(aid, trigger_source="scheduled"))
+            deadline = time.monotonic() + 3.0
+            while not refresh_entered.is_set():
+                if time.monotonic() > deadline:
+                    self.fail("refresh_token worker did not start in time")
+                await asyncio.sleep(0.005)
+            task.cancel()
+            allow_refresh_return.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(run_cancelled_case())
+        self.assertTrue(persist_finished.wait(timeout=3.0))
+
+        with db.connect() as conn:
+            row = conn.execute(
+                "SELECT token_enc, refresh_token_enc FROM accounts WHERE id = ?", (aid,)
+            ).fetchone()
+        self.assertEqual(
+            crypto.decrypt_field(row["token_enc"], table="accounts", record_id=aid, column="token_enc"),
+            new_tok,
+        )
+        self.assertEqual(
+            crypto.decrypt_field(
+                row["refresh_token_enc"],
+                table="accounts",
+                record_id=aid,
+                column="refresh_token_enc",
+            ),
+            rotated_rt,
+        )
+
+    def test_stale_retry_after_ts_across_multiday_pause_preserves_day4_schedule_and_retry_budget(
+        self,
+    ) -> None:
+        from server.models import AccountSettingsUpdateRequest
+        from server.services.account_service import AccountService
+        from server.services.scheduler import StaggeredScheduler
+        from server.services.task_executor import TaskExecutor
+
+        # Day 1: 2026-12-17 07:30 失败后遗留 retry_date=2026-12-17, retry_after_ts=08:00
+        day1_retry_ts = int(datetime(2026, 12, 17, 8, 0, 0, tzinfo=SHANGHAI_TZ).timestamp())
+        self.clock.set_dt(datetime(2026, 12, 20, 6, 0, 0, tzinfo=SHANGHAI_TZ))
+        cfg, db, crypto, secrets_svc, admin_alert = self._bootstrap(run_mode="self_hosted")
+        valid_exp = int(self.clock().timestamp() * 1000) + 7 * 86400_000
+
+        aid_outage = self._insert_account(
+            db,
+            crypto,
+            token="bearerDAY4-TOK-1",
+            refresh_token="bearerDAY4-RT-1",
+            token_expire_at=valid_exp,
+            assigned_minute_of_day=7 * 60 + 30,
+            status="active",
+            retry_after_ts=day1_retry_ts,
+            retry_date="2026-12-17",
+        )
+        aid_paused = self._insert_account(
+            db,
+            crypto,
+            token="bearerDAY4-TOK-2",
+            refresh_token="bearerDAY4-RT-2",
+            token_expire_at=valid_exp,
+            assigned_minute_of_day=7 * 60 + 30,
+            status="paused_by_user",
+            retry_after_ts=day1_retry_ts,
+            retry_date="2026-12-17",
+        )
+
+        acct_svc = AccountService(cfg, db, crypto, secrets_svc, clock=self.clock)
+        unpaused = acct_svc.update_settings(aid_paused, AccountSettingsUpdateRequest(paused=False))
+        self.assertEqual(unpaused["status"], "active")
+        self.assertIsNone(acct_svc.get_account_row(aid_paused)["retry_after_ts"])
+
+        def fake_share_fail(method, path, headers=None, **kwargs):
+            if path == share.EP_GET_SHARE_CODE:
+                return _mock_response({"code": "success", "data": "SC_DAY4"})
+            return _mock_response({"code": "500", "message": "temporary share fail"})
+
+        sess = self._make_standard_session(on_share=fake_share_fail)
+        executor = TaskExecutor(
+            cfg, db, crypto, secrets_svc, clock=self.clock, session_factory=lambda: sess
+        )
+
+        async def noop_sleep(_sec: float) -> None:
+            return None
+
+        scheduler = StaggeredScheduler(
+            cfg, db, executor, admin_alert, clock=self.clock, sleep_fn=noop_sleep
+        )
+
+        # Day 4 06:00（早于 07:30）：过期 3 天的 retry_after_ts 绝不可提前以 "retry" 身份抢跑
+        tick_early = asyncio.run(scheduler.run_tick())
+        self.assertEqual(tick_early["due_count"], 0)
+        self.assertEqual(tick_early["executed"], 0)
+
+        # Day 4 07:30：按正常 scheduled 触发，且分享失败后仍保留 Day 4 的自动重试预算
+        self.clock.set_dt(datetime(2026, 12, 20, 7, 30, 0, tzinfo=SHANGHAI_TZ))
+        tick_due = asyncio.run(scheduler.run_tick())
+        self.assertEqual(tick_due["executed"], 2)
+        expected_day4_retry_ts = int(self.clock().timestamp()) + 1800
+
+        with db.connect() as conn:
+            for aid in (aid_outage, aid_paused):
+                row = conn.execute(
+                    "SELECT retry_after_ts, retry_date FROM accounts WHERE id = ?", (aid,)
+                ).fetchone()
+                self.assertEqual(row["retry_date"], "2026-12-20")
+                self.assertEqual(row["retry_after_ts"], expected_day4_retry_ts)
+                log_row = conn.execute(
+                    "SELECT trigger_source, biz_date FROM run_logs WHERE account_id = ? ORDER BY id DESC LIMIT 1",
+                    (aid,),
+                ).fetchone()
+                self.assertEqual(log_row["trigger_source"], "scheduled")
+                self.assertEqual(log_row["biz_date"], "2026-12-20")
+
 
 if __name__ == "__main__":
     unittest.main()

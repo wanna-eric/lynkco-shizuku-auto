@@ -7,7 +7,7 @@
 """
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 import math
 import threading
 import time
@@ -17,30 +17,63 @@ from typing import Callable
 class SlidingWindowLimiter:
     """线程安全的内存滑动窗口限流器与失败锁止器。"""
 
-    def __init__(self, *, clock: Callable[[], float] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] | None = None,
+        max_buckets: int = 20_000,
+    ) -> None:
         self._clock = clock or time.time
+        self._max_buckets = max(1, int(max_buckets))
         self._lock = threading.Lock()
-        self._hits: dict[str, deque[float]] = {}
-        self._failures: dict[str, deque[float]] = {}
-        self._locks: dict[str, float] = {}
+        self._hits: OrderedDict[str, deque[tuple[float, float]]] = OrderedDict()
+        self._failures: OrderedDict[str, deque[tuple[float, float]]] = OrderedDict()
+        self._locks: OrderedDict[str, float] = OrderedDict()
         self._op_count = 0
 
     def _now(self, now_ts: float | None) -> float:
         return float(self._clock()) if now_ts is None else float(now_ts)
 
+    @staticmethod
+    def _prune_bucket_map(
+        mapping: OrderedDict[str, deque[tuple[float, float]]], now: float
+    ) -> None:
+        to_delete: list[str] = []
+        for bucket, dq in mapping.items():
+            if not dq:
+                to_delete.append(bucket)
+                continue
+            while dq and dq[0][1] <= now:
+                dq.popleft()
+            if dq and dq[-1][1] <= now:
+                # 兜底清理同一桶内混合不同 window_sec 导致的乱序过期条目
+                kept = deque((ts, exp) for ts, exp in dq if exp > now)
+                dq.clear()
+                dq.extend(kept)
+            if not dq:
+                to_delete.append(bucket)
+        for bucket in to_delete:
+            del mapping[bucket]
+
+    def _evict_lru_locked(self, mapping: OrderedDict[str, object]) -> None:
+        while len(mapping) > self._max_buckets:
+            mapping.popitem(last=False)
+
+    def _prune_expired_locked(self, now: float) -> None:
+        expired_locks = [b for b, until in self._locks.items() if until <= now]
+        for b in expired_locks:
+            del self._locks[b]
+        self._prune_bucket_map(self._hits, now)
+        self._prune_bucket_map(self._failures, now)
+
     def _maybe_gc_locked(self, now: float) -> None:
         self._op_count += 1
         if self._op_count % 256 != 0:
             return
-        expired_locks = [b for b, until in self._locks.items() if until <= now]
-        for b in expired_locks:
-            del self._locks[b]
-        empty_hits = [b for b, dq in self._hits.items() if not dq]
-        for b in empty_hits:
-            del self._hits[b]
-        empty_fails = [b for b, dq in self._failures.items() if not dq]
-        for b in empty_fails:
-            del self._failures[b]
+        self._prune_expired_locked(now)
+        self._evict_lru_locked(self._locks)
+        self._evict_lru_locked(self._hits)
+        self._evict_lru_locked(self._failures)
 
     def check_and_hit(
         self,
@@ -64,13 +97,23 @@ class SlidingWindowLimiter:
         cutoff = now - float(window_sec)
         with self._lock:
             self._maybe_gc_locked(now)
-            dq = self._hits.setdefault(bucket, deque())
-            while dq and dq[0] <= cutoff:
+            dq = self._hits.get(bucket)
+            if dq is None:
+                if len(self._hits) >= self._max_buckets:
+                    self._prune_expired_locked(now)
+                    while len(self._hits) >= self._max_buckets:
+                        self._hits.popitem(last=False)
+                dq = deque()
+                self._hits[bucket] = dq
+            else:
+                self._hits.move_to_end(bucket)
+
+            while dq and dq[0][0] <= cutoff:
                 dq.popleft()
             if len(dq) >= limit:
-                retry_after = max(1, int(math.ceil((dq[0] + float(window_sec)) - now)))
+                retry_after = max(1, int(math.ceil((dq[0][0] + float(window_sec)) - now)))
                 return False, retry_after
-            dq.append(now)
+            dq.append((now, now + float(window_sec)))
             return True, 0
 
     def is_locked(
@@ -89,6 +132,7 @@ class SlidingWindowLimiter:
                 del self._locks[bucket]
                 self._failures.pop(bucket, None)
                 return False, 0
+            self._locks.move_to_end(bucket)
             return True, max(1, int(math.ceil(until - now)))
 
     def record_failure(
@@ -110,20 +154,36 @@ class SlidingWindowLimiter:
             until = self._locks.get(bucket)
             if until is not None:
                 if until > now:
+                    self._locks.move_to_end(bucket)
                     return True, max(1, int(math.ceil(until - now)))
                 del self._locks[bucket]
                 self._failures.pop(bucket, None)
 
-            dq = self._failures.setdefault(bucket, deque())
+            dq = self._failures.get(bucket)
+            if dq is None:
+                if len(self._failures) >= self._max_buckets:
+                    self._prune_expired_locked(now)
+                    while len(self._failures) >= self._max_buckets:
+                        self._failures.popitem(last=False)
+                dq = deque()
+                self._failures[bucket] = dq
+            else:
+                self._failures.move_to_end(bucket)
+
             cutoff = now - float(window_sec)
-            while dq and dq[0] <= cutoff:
+            while dq and dq[0][0] <= cutoff:
                 dq.popleft()
-            dq.append(now)
+            dq.append((now, now + float(window_sec)))
 
             if len(dq) >= max(1, max_failures):
                 lock_duration = max(1, int(math.ceil(lock_sec)))
+                if bucket not in self._locks and len(self._locks) >= self._max_buckets:
+                    self._prune_expired_locked(now)
+                    while len(self._locks) >= self._max_buckets:
+                        self._locks.popitem(last=False)
                 self._locks[bucket] = now + float(lock_duration)
-                dq.clear()
+                self._locks.move_to_end(bucket)
+                self._failures.pop(bucket, None)
                 return True, lock_duration
             return False, 0
 

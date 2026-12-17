@@ -241,8 +241,9 @@ cp .env.server.example .env.server
 # 使用 openssl rand -base64 32 生成 SERVER_MASTER_KEY
 # 使用 openssl rand -hex 24    生成 SERVER_ADMIN_TOKEN
 
-# 2. 创建持久化目录并构建启动容器（默认仅监听 127.0.0.1:8100）
+# 2. 创建持久化目录、授予容器非 root 用户（UID 10001）写权限并构建启动容器（默认仅监听 127.0.0.1:8100）
 mkdir -p data && chmod 700 data
+chown -R 10001:10001 data
 docker compose up -d --build
 
 # 3. 检查健康状态并登录 /admin 一键从领克官方 CDN 提取应用签名密钥

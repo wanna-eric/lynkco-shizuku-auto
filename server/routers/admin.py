@@ -378,15 +378,27 @@ def patch_admin_account(
     st = request.app.state
     now_iso = now_shanghai(st.clock).isoformat()
     with st.db.transaction() as conn:
-        cur = conn.execute(
-            """
-            UPDATE accounts
-            SET status = ?,
-                updated_at = ?
-            WHERE id = ?
-            """,
-            (req.status, now_iso, account_id),
-        )
+        if req.status == "active":
+            cur = conn.execute(
+                """
+                UPDATE accounts
+                SET status = ?,
+                    retry_after_ts = NULL,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (req.status, now_iso, account_id),
+            )
+        else:
+            cur = conn.execute(
+                """
+                UPDATE accounts
+                SET status = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (req.status, now_iso, account_id),
+            )
         if cur.rowcount == 0:
             raise ServiceError(404, "account_not_found", "账号不存在或已销毁")
         row = conn.execute(

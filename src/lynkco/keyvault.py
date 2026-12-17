@@ -30,6 +30,9 @@ _CONTENT_RANGE_RE = re.compile(r"bytes\s+\d+-\d+/(\d+)", re.IGNORECASE)
 _VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 _NINE_DIGITS_RE = re.compile(r"^[0-9]{9}$")
 _CD_CHUNK_PLAN = (65536, 262144, 524288, 1048576)
+_MAX_PROBE_200_BYTES = 1024 * 1024
+_MAX_KEYVAULT_ENTRY_BYTES = 32 * 1024 * 1024
+_MAX_RANGE_RESPONSE_BYTES = _MAX_KEYVAULT_ENTRY_BYTES + 1024 * 1024
 
 
 class _NonRetryableRangeError(RuntimeError):
@@ -213,26 +216,65 @@ def fetch_zip_entry_by_range(
     downloaded_bytes = 0
     max_retries = max(0, int(retries))
 
-    def _range_with_retry(start: int, end: int) -> tuple[int, Mapping[str, Any], bytes]:
+    def _range_with_retry(
+        start: int,
+        end: int,
+        *,
+        max_bytes: int = _MAX_RANGE_RESPONSE_BYTES,
+    ) -> tuple[int, Mapping[str, Any], bytes]:
         nonlocal downloaded_bytes
         last_exc: Exception | None = None
         for attempt in range(max_retries + 1):
+            resp: Any = None
             try:
-                resp = sess.get(
-                    url,
-                    headers={"Range": f"bytes={start}-{end}"},
-                    timeout=timeout,
-                )
+                get_kwargs: dict[str, Any] = {
+                    "headers": {"Range": f"bytes={start}-{end}"},
+                    "timeout": timeout,
+                }
+                if isinstance(sess, requests.Session):
+                    get_kwargs["stream"] = True
+                resp = sess.get(url, **get_kwargs)
                 status = int(getattr(resp, "status_code", 0))
                 if status not in (200, 206):
                     msg = f"远端切片请求失败（HTTP {status}）"
                     if 400 <= status < 500 and status not in (408, 429):
                         raise _NonRetryableRangeError(msg)
                     raise RuntimeError(msg)
-                raw = getattr(resp, "content", b"")
-                chunk = bytes(raw) if not isinstance(raw, bytes) else raw
+
+                resp_headers = getattr(resp, "headers", {}) or {}
+                raw_cl = _get_header_ci(resp_headers, "content-length")
+                if raw_cl:
+                    try:
+                        if int(raw_cl) > max_bytes:
+                            raise _NonRetryableRangeError(
+                                f"远端响应体积过大（Content-Length={raw_cl}，上限 {max_bytes} 字节），已中止下载"
+                            )
+                    except ValueError:
+                        pass
+
+                if isinstance(resp, requests.Response):
+                    parts: list[bytes] = []
+                    read_len = 0
+                    for piece in resp.iter_content(chunk_size=65536):
+                        if not piece:
+                            continue
+                        read_len += len(piece)
+                        if read_len > max_bytes:
+                            raise _NonRetryableRangeError(
+                                f"远端响应体积超出安全上限（>{max_bytes} 字节），已中止下载"
+                            )
+                        parts.append(piece)
+                    chunk = b"".join(parts)
+                else:
+                    raw = getattr(resp, "content", b"")
+                    chunk = bytes(raw) if not isinstance(raw, bytes) else raw
+                    if len(chunk) > max_bytes:
+                        raise _NonRetryableRangeError(
+                            f"远端响应体积超出安全上限（{len(chunk)}>{max_bytes} 字节），已中止下载"
+                        )
+
                 downloaded_bytes += len(chunk)
-                return status, getattr(resp, "headers", {}) or {}, chunk
+                return status, resp_headers, chunk
             except _NonRetryableRangeError:
                 raise
             except Exception as exc:
@@ -242,12 +284,23 @@ def fetch_zip_entry_by_range(
                         time.sleep(retry_delay * (attempt + 1))
                     continue
                 raise
+            finally:
+                close_fn = getattr(resp, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
         assert last_exc is not None
         raise last_exc
 
     try:
         # 1. 探测文件总长度并校验 ZIP 魔数 PK\x03\x04
-        probe_status, probe_headers, probe_bytes = _range_with_retry(0, 3)
+        probe_status, probe_headers, probe_bytes = _range_with_retry(
+            0, 3, max_bytes=_MAX_PROBE_200_BYTES
+        )
+        if probe_status == 200 and len(probe_bytes) > _MAX_PROBE_200_BYTES:
+            raise RuntimeError("远端 CDN 不支持 HTTP Range（返回过大 HTTP 200 响应），已中止下载")
         if len(probe_bytes) < 4 or probe_bytes[:4] != b"PK\x03\x04":
             raise RuntimeError("远端文件不是有效的 APK/ZIP 安装包")
 
@@ -261,11 +314,15 @@ def fetch_zip_entry_by_range(
 
         # 2. 拉取尾部 EOCD（先拉 4 KB，若有超长注释再回退 64 KB）
         tail_len = min(4096, total_size)
-        _, _, tail = _range_with_retry(total_size - tail_len, total_size - 1)
+        _, _, tail = _range_with_retry(
+            total_size - tail_len, total_size - 1, max_bytes=_MAX_PROBE_200_BYTES
+        )
         eocd_off = _find_eocd_offset(tail)
         if eocd_off < 0 and total_size > tail_len:
             tail_len = min(65557, total_size)
-            _, _, tail = _range_with_retry(total_size - tail_len, total_size - 1)
+            _, _, tail = _range_with_retry(
+                total_size - tail_len, total_size - 1, max_bytes=_MAX_PROBE_200_BYTES
+            )
             eocd_off = _find_eocd_offset(tail)
         if eocd_off < 0:
             raise RuntimeError("未在 APK 尾部定位到 ZIP EOCD 目录索引")
@@ -287,14 +344,16 @@ def fetch_zip_entry_by_range(
             )
             chunk_idx += 1
             _, _, chunk = _range_with_retry(
-                cd_offset + scanned, cd_offset + scanned + step - 1
+                cd_offset + scanned,
+                cd_offset + scanned + step - 1,
+                max_bytes=max(_MAX_PROBE_200_BYTES, step + 4096),
             )
             if not chunk:
                 break
             pos = 0
             while pos + 46 <= len(chunk):
                 if _read_u32_le(chunk, pos) != 0x02014B50:
-                    break
+                    raise RuntimeError("APK 中央目录签名校验失败")
                 compression_method = _read_u16_le(chunk, pos + 10)
                 compressed_size = _read_u32_le(chunk, pos + 20)
                 uncompressed_size = _read_u32_le(chunk, pos + 24)
@@ -319,13 +378,24 @@ def fetch_zip_entry_by_range(
                 pos += rec_len
 
             if pos == 0:
-                if step >= cd_size - scanned:
-                    break
+                if step >= cd_size - scanned or step >= _CD_CHUNK_PLAN[-1]:
+                    raise RuntimeError("APK 中央目录解析失败：单条记录超出分块上限或响应不完整")
                 continue
             scanned += pos
 
         if target_entry is None:
             raise RuntimeError(f"APK 中未找到目标文件: {entry_name}")
+
+        if (
+            target_entry["compressedSize"] > _MAX_KEYVAULT_ENTRY_BYTES
+            or target_entry["uncompressedSize"] > _MAX_KEYVAULT_ENTRY_BYTES
+        ):
+            raise RuntimeError(
+                f"目标条目体积过大（compressed={target_entry['compressedSize']}, "
+                f"uncompressed={target_entry['uncompressedSize']}），超出安全上限 {_MAX_KEYVAULT_ENTRY_BYTES} 字节"
+            )
+        if target_entry["localHeaderOffset"] >= total_size:
+            raise RuntimeError("目标条目的 ZIP 本地文件头偏移越界")
 
         # 4. 拉取目标条目的本地文件头与压缩载荷
         initial_slack = 30 + len(entry_name.encode("utf-8")) + 512
@@ -336,7 +406,11 @@ def fetch_zip_entry_by_range(
             + target_entry["compressedSize"]
             - 1,
         )
-        _, _, entry_buf = _range_with_retry(target_entry["localHeaderOffset"], first_end)
+        _, _, entry_buf = _range_with_retry(
+            target_entry["localHeaderOffset"],
+            first_end,
+            max_bytes=_MAX_KEYVAULT_ENTRY_BYTES + 65536,
+        )
         if len(entry_buf) < 30 or _read_u32_le(entry_buf, 0) != 0x04034B50:
             raise RuntimeError("目标条目的 ZIP 本地文件头校验失败")
 
@@ -344,23 +418,37 @@ def fetch_zip_entry_by_range(
         lfh_extra_len = _read_u16_le(entry_buf, 28)
         payload_start = 30 + lfh_name_len + lfh_extra_len
         payload_end = payload_start + target_entry["compressedSize"]
+        if target_entry["localHeaderOffset"] + payload_end > total_size:
+            raise RuntimeError("目标条目的 ZIP 压缩载荷超出 APK 总大小")
         if payload_end > len(entry_buf):
             _, _, entry_buf = _range_with_retry(
                 target_entry["localHeaderOffset"],
                 target_entry["localHeaderOffset"] + payload_end - 1,
+                max_bytes=_MAX_KEYVAULT_ENTRY_BYTES + 65536,
             )
             if payload_end > len(entry_buf):
                 raise RuntimeError("目标条目的 ZIP 压缩载荷读取不完整")
 
         raw_payload = entry_buf[payload_start:payload_end]
 
-        # 5. 解压并返回目标文件内容
+        # 5. 解压并返回目标文件内容（限制最大解压输出防 Zip 炸弹 OOM）
         method = target_entry["compressionMethod"]
         if method == 0:
             file_bytes = raw_payload
         elif method == 8:
             try:
-                file_bytes = zlib.decompress(raw_payload, -15)
+                decomp = zlib.decompressobj(-15)
+                file_bytes = decomp.decompress(raw_payload, _MAX_KEYVAULT_ENTRY_BYTES + 1)
+                if len(file_bytes) > _MAX_KEYVAULT_ENTRY_BYTES or decomp.unconsumed_tail:
+                    raise RuntimeError(
+                        f"DEFLATE 载荷解压后体积超出安全上限 {_MAX_KEYVAULT_ENTRY_BYTES} 字节"
+                    )
+                tail_bytes = decomp.flush()
+                if len(file_bytes) + len(tail_bytes) > _MAX_KEYVAULT_ENTRY_BYTES:
+                    raise RuntimeError(
+                        f"DEFLATE 载荷解压后体积超出安全上限 {_MAX_KEYVAULT_ENTRY_BYTES} 字节"
+                    )
+                file_bytes += tail_bytes
             except zlib.error as exc:
                 raise RuntimeError(f"DEFLATE 载荷解压失败: {exc}") from exc
         else:

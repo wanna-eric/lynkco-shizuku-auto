@@ -270,6 +270,96 @@ class TestKeyVaultExtractor(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             extract_keyvault_from_so(b"\x00" * 0x2000)
 
+    def test_malformed_large_cd_signature_raises_immediately_without_looping(self) -> None:
+        from src.lynkco.keyvault import KEYVAULT_ENTRY_PATH, fetch_zip_entry_by_range
+
+        # 构造 >1 MiB 的中央目录，首字节魔数损坏（非 PK\x01\x02），验证 1 次 CD Range 即抛错不死循环
+        cd_offset = 1024
+        cd_size = 1_500_000
+        eocd_offset = cd_offset + cd_size
+        blob = bytearray(eocd_offset + 22)
+        blob[0:4] = b"PK\x03\x04"
+        blob[cd_offset : cd_offset + 4] = b"BAD!"
+        struct.pack_into("<I", blob, eocd_offset, 0x06054B50)
+        struct.pack_into("<HH", blob, eocd_offset + 8, 1, 1)
+        struct.pack_into("<II", blob, eocd_offset + 12, cd_size, cd_offset)
+
+        apk_url = "https://app-cdn.lynkco.com/android/malformed-cd.apk"
+        session = _MockRangeSession(apk_blobs={apk_url: bytes(blob)})
+        with self.assertRaises(RuntimeError):
+            fetch_zip_entry_by_range(
+                apk_url,
+                KEYVAULT_ENTRY_PATH,
+                session=session,
+                retry_delay=0.0,
+            )
+        # 仅发起 3 次请求：probe(0-3) + EOCD tail + 1 次 CD 分块
+        self.assertEqual(len(session.requests_log), 3)
+
+    def test_oversized_entry_sizes_rejected_before_payload_fetch(self) -> None:
+        from src.lynkco.keyvault import KEYVAULT_ENTRY_PATH, fetch_zip_entry_by_range
+
+        so_bytes = _encode_keyvault_table(_sample_slots(), table_offset=0x1130)
+        base_apk = bytearray(_build_mock_apk(so_bytes, compression=zipfile.ZIP_STORED))
+        eocd_off = base_apk.rfind(b"PK\x05\x06")
+        self.assertGreater(eocd_off, 0)
+        cd_offset = struct.unpack_from("<I", base_apk, eocd_off + 16)[0]
+        cd_size = struct.unpack_from("<I", base_apk, eocd_off + 12)[0]
+
+        # 定位目标条目中央目录记录并篡改 compressedSize / uncompressedSize > 32 MiB
+        pos = cd_offset
+        entry_pos = -1
+        while pos < cd_offset + cd_size:
+            self.assertEqual(struct.unpack_from("<I", base_apk, pos)[0], 0x02014B50)
+            nlen, elen, clen = struct.unpack_from("<HHH", base_apk, pos + 28)
+            name = bytes(base_apk[pos + 46 : pos + 46 + nlen]).decode("utf-8")
+            if name == KEYVAULT_ENTRY_PATH:
+                entry_pos = pos
+                break
+            pos += 46 + nlen + elen + clen
+        self.assertGreaterEqual(entry_pos, 0)
+
+        for field_offset, label in ((20, "compressedSize"), (24, "uncompressedSize")):
+            with self.subTest(field=label):
+                tampered = bytearray(base_apk)
+                struct.pack_into("<I", tampered, entry_pos + field_offset, 33 * 1024 * 1024)
+                apk_url = f"https://app-cdn.lynkco.com/android/oversize-{label}.apk"
+                session = _MockRangeSession(apk_blobs={apk_url: bytes(tampered)})
+                with self.assertRaises(RuntimeError):
+                    fetch_zip_entry_by_range(
+                        apk_url,
+                        KEYVAULT_ENTRY_PATH,
+                        session=session,
+                        retry_delay=0.0,
+                    )
+                # 仅允许 probe + EOCD + CD 扫描（3 次），绝不能发起载荷 Range 下载
+                self.assertEqual(len(session.requests_log), 3)
+
+    def test_oversized_non_range_200_probe_rejected(self) -> None:
+        from src.lynkco.keyvault import KEYVAULT_ENTRY_PATH, fetch_zip_entry_by_range
+
+        oversize_probe = b"PK\x03\x04" + b"\x00" * (1024 * 1024 + 16)
+        sess = _MockRangeSession()
+
+        def fake_get(url: str, *, headers=None, timeout=30):
+            sess.requests_log.append((url, dict(headers or {})))
+            return _FakeResponse(
+                200,
+                content=oversize_probe,
+                headers={"Content-Length": str(len(oversize_probe))},
+            )
+
+        sess.get = fake_get  # type: ignore[method-assign]
+        with self.assertRaises(RuntimeError):
+            fetch_zip_entry_by_range(
+                "https://app-cdn.lynkco.com/android/no-range.apk",
+                KEYVAULT_ENTRY_PATH,
+                session=sess,
+                retries=2,
+                retry_delay=0.0,
+            )
+        self.assertEqual(len(sess.requests_log), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

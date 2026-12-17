@@ -542,6 +542,99 @@ class TestServerCore(unittest.TestCase):
         limiter.clear_failures(bucket)
         self.assertEqual(limiter.is_locked(bucket, now_ts=2001.0), (False, 0))
 
+    def test_rate_limiter_gc_evicts_expired_buckets_and_enforces_lru_cap(self) -> None:
+        from server.rate_limit import SlidingWindowLimiter
+
+        limiter = SlidingWindowLimiter(max_buckets=100)
+        for i in range(5):
+            limiter.check_and_hit(f"hit:{i}", 5, 60, now_ts=100.0)
+            limiter.record_failure(
+                f"fail:{i}", max_failures=5, window_sec=60, lock_sec=60, now_ts=100.0
+            )
+        for i in range(2):
+            limiter.record_failure(
+                f"lock:{i}", max_failures=1, window_sec=60, lock_sec=60, now_ts=100.0
+            )
+        self.assertEqual(len(limiter._hits), 5)
+        self.assertEqual(len(limiter._failures), 5)
+        self.assertEqual(len(limiter._locks), 2)
+
+        # 推进至过期后触发一次 GC 周期（256 次操作），非空过期桶应全部被主动回收
+        for i in range(256):
+            limiter.check_and_hit("active:gc", 1000, 60, now_ts=200.0 + i * 0.01)
+
+        for i in range(5):
+            self.assertNotIn(f"hit:{i}", limiter._hits)
+            self.assertNotIn(f"fail:{i}", limiter._failures)
+        for i in range(2):
+            self.assertNotIn(f"lock:{i}", limiter._locks)
+        self.assertIn("active:gc", limiter._hits)
+
+        # 验证 max_buckets LRU 上限淘汰最久未使用的桶
+        lru_limiter = SlidingWindowLimiter(max_buckets=3)
+        for k in ("b1", "b2", "b3"):
+            lru_limiter.check_and_hit(k, 5, 60, now_ts=1000.0)
+        # 刷新 b1 为最近使用，此时 b2 成为最旧桶
+        lru_limiter.check_and_hit("b1", 5, 60, now_ts=1001.0)
+        lru_limiter.check_and_hit("b4", 5, 60, now_ts=1002.0)
+
+        self.assertEqual(len(lru_limiter._hits), 3)
+        self.assertNotIn("b2", lru_limiter._hits)
+        self.assertEqual(set(lru_limiter._hits.keys()), {"b1", "b3", "b4"})
+
+        for k in ("f1", "f2", "f3", "f4"):
+            lru_limiter.record_failure(k, max_failures=5, window_sec=60, lock_sec=60, now_ts=1000.0)
+        self.assertEqual(len(lru_limiter._failures), 3)
+        self.assertNotIn("f1", lru_limiter._failures)
+
+    def test_crypto_scrypt_concurrency_bounded_by_semaphore(self) -> None:
+        import hashlib
+        from unittest.mock import patch
+
+        from server.crypto import CryptoBox
+
+        pw_hash = CryptoBox.hash_password("BoundTestPass_1")
+        active = 0
+        max_active = 0
+        guard = threading.Lock()
+        orig_scrypt = hashlib.scrypt
+
+        def tracked_scrypt(*args, **kwargs):
+            nonlocal active, max_active
+            with guard:
+                active += 1
+                max_active = max(max_active, active)
+            try:
+                # 稍微停顿以重叠多线程并发窗口
+                import time
+
+                time.sleep(0.02)
+                return orig_scrypt(*args, **kwargs)
+            finally:
+                with guard:
+                    active -= 1
+
+        barrier = threading.Barrier(6)
+        results: list[bool] = []
+        res_lock = threading.Lock()
+
+        def _worker() -> None:
+            barrier.wait()
+            ok = CryptoBox.verify_password("BoundTestPass_1", pw_hash)
+            with res_lock:
+                results.append(ok)
+
+        with patch("server.crypto.hashlib.scrypt", side_effect=tracked_scrypt):
+            threads = [threading.Thread(target=_worker) for _ in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=15)
+
+        self.assertEqual(results, [True] * 6)
+        self.assertGreaterEqual(max_active, 2)
+        self.assertLessEqual(max_active, 3)
+
     def test_legal_document_contains_four_required_sections(self) -> None:
         from server.legal import LEGAL_SECTIONS, LEGAL_VERSION, get_legal_document
 

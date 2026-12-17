@@ -102,8 +102,8 @@ class StaggeredScheduler:
         self._stop_event = asyncio.Event()
         self._task = asyncio.create_task(self._run_loop(), name="lynkco-staggered-scheduler")
 
-    async def stop(self) -> None:
-        """停止后台调度循环并等待任务退出。"""
+    async def stop(self, *, stop_timeout_sec: float = 5.0) -> None:
+        """停止后台调度循环并等待任务退出（先短时宽限在途任务，超时再取消）。"""
         if self._stop_event is not None:
             self._stop_event.set()
         task = self._task
@@ -111,7 +111,13 @@ class StaggeredScheduler:
         if task is None:
             return
         if not task.done():
-            task.cancel()
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(task),
+                    timeout=max(0.0, float(stop_timeout_sec)),
+                )
+            except (TimeoutError, asyncio.TimeoutError):
+                task.cancel()
         try:
             await task
         except asyncio.CancelledError:
@@ -179,9 +185,11 @@ class StaggeredScheduler:
             retry_date = str(row["retry_date"] or "")
 
             if raw_retry_after is not None:
-                if now_ts >= int(raw_retry_after):
-                    due_items.append((account_id, "retry"))
-                continue
+                retry_after_ts = int(raw_retry_after)
+                if retry_date == today_cst or (now_ts - retry_after_ts) <= 7200:
+                    if now_ts >= retry_after_ts:
+                        due_items.append((account_id, "retry"))
+                    continue
 
             if retry_date == today_cst:
                 continue
@@ -291,11 +299,15 @@ class StaggeredScheduler:
             rolled_back_accounts: list[str] = []
 
             for idx, (account_id, trigger_source) in enumerate(due_items):
-                if self._is_paused():
+                if self._is_paused() or (
+                    self._stop_event is not None and self._stop_event.is_set()
+                ):
                     break
                 if is_public and idx > 0:
                     await self._sleep(self._rng.uniform(*_PUBLIC_ACCOUNT_GAP_RANGE))
-                    if self._is_paused():
+                    if self._is_paused() or (
+                        self._stop_event is not None and self._stop_event.is_set()
+                    ):
                         break
 
                 try:

@@ -48,7 +48,8 @@ _GEETEST_DOMAINS = (
     "https://static.geetest.com "
     "https://gcaptcha4.geetest.com "
     "https://*.geetest.com "
-    "https://*.geely.com"
+    "https://*.geely.com "
+    "https://*.lynkco.com"
 )
 _CONTENT_SECURITY_POLICY = (
     f"default-src 'self'; "
@@ -283,7 +284,17 @@ def create_app(
 
     @app_instance.middleware("http")
     async def security_headers_middleware(request: Request, call_next: Callable[[Request], Any]):
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            logger.warning(
+                "安全中间件捕获未预期异常: {}",
+                redact_text(f"{exc.__class__.__name__}: {exc}"),
+            )
+            response = JSONResponse(
+                status_code=500,
+                content={"code": "internal_error", "message": "服务内部错误，请稍后重试"},
+            )
         _apply_security_headers(response, request.url.path)
         return response
 
@@ -338,12 +349,14 @@ def create_app(
         )
 
     @app_instance.exception_handler(Exception)
-    async def handle_unexpected_error(_: Request, exc: Exception) -> JSONResponse:
+    async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
         logger.warning("服务端未捕获异常: {}", redact_text(f"{exc.__class__.__name__}: {exc}"))
-        return JSONResponse(
+        resp = JSONResponse(
             status_code=500,
             content={"code": "internal_error", "message": "服务内部错误，请稍后重试"},
         )
+        _apply_security_headers(resp, request.url.path)
+        return resp
 
     app_instance.include_router(public_router.router)
     app_instance.include_router(auth_router.router)

@@ -90,12 +90,18 @@
     }
   }
 
+  function getGeetestInitFn() {
+    if (typeof window.initGeetest === "function") return window.initGeetest;
+    if (typeof window.initGeetest4 === "function") return window.initGeetest4;
+    return null;
+  }
+
   function loadGeetestScript(apiServer) {
     if (!isTrustedGeetestServer(apiServer)) {
       return Promise.reject(new Error("极验服务域名未通过安全白名单校验"));
     }
     const scriptUrl = `${apiServer.replace(/\/+$/, "")}/www/gt4.js`;
-    if (typeof window.initGeetest4 === "function" && state.loadedScriptServer === apiServer) {
+    if (getGeetestInitFn() && state.loadedScriptServer === apiServer) {
       return Promise.resolve();
     }
     return new Promise((resolve, reject) => {
@@ -106,11 +112,11 @@
       s.async = true;
       s.dataset.geetestGt4 = "1";
       s.onload = () => {
-        if (typeof window.initGeetest4 === "function") {
+        if (getGeetestInitFn()) {
           state.loadedScriptServer = apiServer;
           resolve();
         } else {
-          reject(new Error("极验脚本加载成功但未暴露 initGeetest4"));
+          reject(new Error("极验脚本加载成功但未暴露 initGeetest"));
         }
       };
       s.onerror = () => reject(new Error("极验验证脚本加载失败，请检查网络后重试"));
@@ -350,6 +356,7 @@
     const legalAccepted = document.getElementById("sms-legal-accept").checked;
     const legalVersion = state.publicInfo?.legal?.version || "";
     const statusBox = document.getElementById("geetest-status-box");
+    const captchaBox = document.getElementById("captcha-box");
     const reloadBtn = document.getElementById("btn-geetest-reload");
     const submitBtn = document.getElementById("btn-geetest-sms");
 
@@ -361,6 +368,7 @@
 
     submitBtn.disabled = true;
     reloadBtn.hidden = true;
+    if (captchaBox) captchaBox.replaceChildren();
     statusBox.textContent = "正在请求领克极验安全配置…";
 
     try {
@@ -380,18 +388,30 @@
       statusBox.textContent = "正在加载极验 v4 滑块组件…";
       await loadGeetestScript(initRes.apiServer);
 
+      const useLegacyV4 = typeof window.initGeetest !== "function" && typeof window.initGeetest4 === "function";
+      const initGeetestFn = getGeetestInitFn();
+      if (!initGeetestFn) {
+        throw new Error("极验验证组件尚未就绪，请重试");
+      }
+
+      const apiServerHost = new URL(initRes.apiServer).hostname;
+      const gtConfig = {
+        captchaId: initRes.captchaId,
+        apiServers: [apiServerHost],
+        protocol: "https://",
+      };
+      if (useLegacyV4) {
+        gtConfig.product = "bind";
+        gtConfig.language = "zho";
+      }
+
+      if (captchaBox) captchaBox.replaceChildren();
       statusBox.textContent = "请在弹出的滑块组件中完成拼图验证…";
-      window.initGeetest4(
-        {
-          captchaId: initRes.captchaId,
-          product: "bind",
-          language: "zho",
-        },
+      initGeetestFn(
+        gtConfig,
         (captchaObj) => {
           state.geetestObj = captchaObj;
-          captchaObj.onReady(() => {
-            captchaObj.showCaptcha();
-          });
+          let verificationSubmitted = false;
           captchaObj.onSuccess(async () => {
             const val = captchaObj.getValidate();
             if (!val) {
@@ -400,6 +420,7 @@
               reloadBtn.hidden = false;
               return;
             }
+            verificationSubmitted = true;
             statusBox.textContent = "滑块校验完成，正在发送短信验证码…";
             try {
               const smsRes = await apiFetch("/api/auth/sms/send", {
@@ -434,9 +455,20 @@
             showToast(msg, "danger");
           });
           captchaObj.onClose(() => {
-            submitBtn.disabled = false;
-            reloadBtn.hidden = false;
+            if (!verificationSubmitted) {
+              statusBox.textContent = "滑块验证已关闭，请点击下方按钮重试";
+              submitBtn.disabled = false;
+              reloadBtn.hidden = false;
+            }
           });
+          if (typeof captchaObj.appendTo === "function" && typeof captchaObj.showBox === "function") {
+            captchaObj.appendTo("#captcha-box");
+            captchaObj.showBox();
+          } else if (typeof captchaObj.showCaptcha === "function") {
+            captchaObj.onReady(() => {
+              captchaObj.showCaptcha();
+            });
+          }
         }
       );
     } catch (err) {
@@ -603,19 +635,65 @@
     }
   }
 
+  function clearConfirmDialogSensitiveFields() {
+    const pwInput = document.getElementById("confirm-password");
+    const exportOut = document.getElementById("export-json-output");
+    const exportWrap = document.getElementById("export-result-wrap");
+    const errBox = document.getElementById("confirm-dialog-error");
+    if (pwInput) pwInput.value = "";
+    if (exportOut) exportOut.value = "";
+    if (exportWrap) exportWrap.hidden = true;
+    if (errBox) errBox.hidden = true;
+  }
+
+  function resetSensitiveDomState({ resetAuthForms = true } = {}) {
+    const sensitiveIds = [
+      "sms-code",
+      "sms-password",
+      "json-password",
+      "json-raw",
+      "login-password",
+      "pw-old",
+      "pw-new",
+      "rebind-json-input",
+      "confirm-password",
+      "export-json-output",
+      "set-bark-key",
+      "set-bark-icon",
+      "set-feishu",
+      "set-dingtalk",
+      "set-wecom",
+    ];
+    for (const id of sensitiveIds) {
+      const el = document.getElementById(id);
+      if (el) el.value = "";
+    }
+    clearConfirmDialogSensitiveFields();
+    if (resetAuthForms) {
+      const smsComplete = document.getElementById("sms-complete-form");
+      if (smsComplete) smsComplete.hidden = true;
+      const captchaBox = document.getElementById("captcha-box");
+      if (captchaBox) captchaBox.replaceChildren();
+      const reloadBtn = document.getElementById("btn-geetest-reload");
+      if (reloadBtn) reloadBtn.hidden = true;
+      const statusBox = document.getElementById("geetest-status-box");
+      if (statusBox) {
+        statusBox.textContent = "点击下方按钮后将按需加载领克极验 v4 滑块验证码并触发短信发送。";
+      }
+      state.geetestSessionId = "";
+      state.geetestActiveMobile = "";
+      state.geetestObj = null;
+    }
+  }
+
   function openConfirmDialog(mode) {
     state.confirmMode = mode;
     const dialog = document.getElementById("confirm-dialog");
     const title = document.getElementById("confirm-dialog-title");
     const desc = document.getElementById("confirm-dialog-desc");
     const submitBtn = document.getElementById("btn-confirm-submit");
-    const exportWrap = document.getElementById("export-result-wrap");
-    const errBox = document.getElementById("confirm-dialog-error");
-    const pwInput = document.getElementById("confirm-password");
 
-    pwInput.value = "";
-    exportWrap.hidden = true;
-    errBox.hidden = true;
+    clearConfirmDialogSensitiveFields();
     submitBtn.hidden = false;
 
     if (mode === "destroy") {
@@ -754,6 +832,14 @@
           method: "POST",
           body: JSON.stringify(payload),
         });
+        document.getElementById("sms-code").value = "";
+        document.getElementById("sms-password").value = "";
+        document.getElementById("sms-complete-form").hidden = true;
+        const captchaBox = document.getElementById("captcha-box");
+        if (captchaBox) captchaBox.replaceChildren();
+        state.geetestSessionId = "";
+        state.geetestActiveMobile = "";
+        state.geetestObj = null;
         showToast("托管认证成功，欢迎进入个人控制台", "success");
         await refreshSessionAndPublic();
       } catch (err) {
@@ -783,6 +869,8 @@
           method: "POST",
           body: JSON.stringify(payload),
         });
+        document.getElementById("json-password").value = "";
+        document.getElementById("json-raw").value = "";
         showToast("迁移 JSON 在线核验并导入成功", "success");
         await refreshSessionAndPublic();
       } catch (err) {
@@ -813,6 +901,12 @@
     document.getElementById("btn-logout").addEventListener("click", async () => {
       try {
         await apiFetch("/api/auth/logout", { method: "POST" });
+        resetSensitiveDomState({ resetAuthForms: true });
+        const actionBox = document.getElementById("action-result-box");
+        if (actionBox) {
+          actionBox.hidden = true;
+          actionBox.textContent = "";
+        }
         showToast("已安全退出登录", "info");
         await refreshSessionAndPublic();
       } catch (err) {
@@ -997,7 +1091,11 @@
     document.getElementById("btn-open-destroy").addEventListener("click", () => openConfirmDialog("destroy"));
 
     const confirmDialog = document.getElementById("confirm-dialog");
-    document.getElementById("btn-confirm-cancel").addEventListener("click", () => confirmDialog.close());
+    confirmDialog.addEventListener("close", clearConfirmDialogSensitiveFields);
+    document.getElementById("btn-confirm-cancel").addEventListener("click", () => {
+      clearConfirmDialogSensitiveFields();
+      confirmDialog.close();
+    });
 
     document.getElementById("confirm-dialog-form").addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -1010,6 +1108,7 @@
             method: "DELETE",
             body: JSON.stringify({ password: pw }),
           });
+          resetSensitiveDomState({ resetAuthForms: true });
           confirmDialog.close();
           showToast("您的账号、密文与全部运行日志已物理彻底销毁", "success");
           await refreshSessionAndPublic();
@@ -1018,6 +1117,7 @@
             method: "POST",
             body: JSON.stringify({ password: pw }),
           });
+          document.getElementById("confirm-password").value = "";
           document.getElementById("export-json-output").value = JSON.stringify(exported, null, 2);
           document.getElementById("export-result-wrap").hidden = false;
           document.getElementById("btn-confirm-submit").hidden = true;

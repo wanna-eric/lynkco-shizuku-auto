@@ -319,6 +319,12 @@
     renderAccounts(res.accounts || []);
   }
 
+  function showAdminLogin() {
+    document.getElementById("admin-login-section").hidden = false;
+    document.getElementById("admin-dashboard-section").hidden = true;
+    document.getElementById("btn-admin-logout").hidden = true;
+  }
+
   async function refreshAll() {
     try {
       const ov = await apiFetch("/api/admin/overview");
@@ -326,9 +332,7 @@
       await Promise.all([loadInvites(), loadAccounts()]);
     } catch (err) {
       if (err.status === 401) {
-        document.getElementById("admin-login-section").hidden = false;
-        document.getElementById("admin-dashboard-section").hidden = true;
-        document.getElementById("btn-admin-logout").hidden = true;
+        showAdminLogin();
       } else {
         showToast(err.message, "danger");
       }
@@ -366,7 +370,18 @@
     });
 
     document.getElementById("btn-refresh-overview").addEventListener("click", refreshAll);
-    document.getElementById("btn-refresh-accounts").addEventListener("click", loadAccounts);
+    document.getElementById("btn-refresh-accounts").addEventListener("click", async () => {
+      try {
+        await loadAccounts();
+      } catch (err) {
+        if (err.status === 401) {
+          showAdminLogin();
+          showToast("管理员会话已过期，请重新登录", "warning");
+        } else {
+          showToast(err.message, "danger");
+        }
+      }
+    });
 
     document.getElementById("btn-resume-scheduler").addEventListener("click", async () => {
       try {

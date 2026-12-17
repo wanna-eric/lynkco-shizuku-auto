@@ -578,8 +578,8 @@ class TaskExecutor:
         *,
         secrets: Mapping[str, str],
     ) -> dict[str, Any]:
-        refreshed = await asyncio.to_thread(
-            lambda: self._call_with_session(
+        def _worker() -> dict[str, Any]:
+            refreshed = self._call_with_session(
                 lambda sess: lynkco_login.refresh_token(
                     refresh_tok,
                     device_id,
@@ -588,23 +588,24 @@ class TaskExecutor:
                 ),
                 observe_gateway=True,
             )
-        )
-        new_token = str(refreshed.get("token") or "").strip()
-        new_rt = str(refreshed.get("refreshToken") or refresh_tok).strip()
-        if not new_token:
-            raise RuntimeError("refreshToken 续期响应异常，未找到 token 字段")
-        register_secret_value(new_token)
-        register_secret_value(new_rt)
-        persisted = self._persist_refreshed_tokens(
-            account_id,
-            new_token=new_token,
-            new_refresh_token=new_rt,
-            token_expire_at=refreshed.get("expireAt"),
-            refresh_expire_at=refreshed.get("refreshExpireAt"),
-        )
-        if not persisted:
-            raise _AccountDeletedDuringExecution("账号在续期期间已被销毁")
-        return {"token": new_token, "refreshToken": new_rt}
+            new_token = str(refreshed.get("token") or "").strip()
+            new_rt = str(refreshed.get("refreshToken") or refresh_tok).strip()
+            if not new_token:
+                raise RuntimeError("refreshToken 续期响应异常，未找到 token 字段")
+            register_secret_value(new_token)
+            register_secret_value(new_rt)
+            persisted = self._persist_refreshed_tokens(
+                account_id,
+                new_token=new_token,
+                new_refresh_token=new_rt,
+                token_expire_at=refreshed.get("expireAt"),
+                refresh_expire_at=refreshed.get("refreshExpireAt"),
+            )
+            if not persisted:
+                raise _AccountDeletedDuringExecution("账号在续期期间已被销毁")
+            return {"token": new_token, "refreshToken": new_rt}
+
+        return await asyncio.to_thread(_worker)
 
     async def _send_account_notify(
         self,

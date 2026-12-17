@@ -456,7 +456,7 @@ button:disabled {
   background-color: rgba(239, 68, 68, 0.08);
 }
 
-:is(input, select, textarea):is(:user-invalid, .user-invalid-fallback) + .error-msg {
+.field:has(:is(input, select, textarea):is(:user-invalid, .user-invalid-fallback)) .error-msg {
   display: block;
 }
 
@@ -490,6 +490,14 @@ details.panel-details[open] > summary {
   background: var(--surface-input);
   font-size: 0.9rem;
   color: var(--text-muted);
+  margin-block-end: 0.9rem;
+}
+
+.captcha-box {
+  min-block-size: 0;
+}
+
+.captcha-box:not(:empty) {
   margin-block-end: 0.9rem;
 }
 

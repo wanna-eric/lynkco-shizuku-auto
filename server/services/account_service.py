@@ -342,6 +342,7 @@ class AccountService:
                 raise ServiceError(400, "invalid_notify_config", redact_text(str(exc))) from None
 
             new_notify_enc = self._encrypt_notify_config(account_id, notify_cfg)
+            clear_retry_after = req.paused is False
 
             conn.execute(
                 """
@@ -352,6 +353,7 @@ class AccountService:
                     schedule_window = ?,
                     assigned_minute_of_day = ?,
                     notify_config_enc = ?,
+                    retry_after_ts = CASE WHEN ? THEN NULL ELSE retry_after_ts END,
                     updated_at = ?
                 WHERE id = ?
                 """,
@@ -362,6 +364,7 @@ class AccountService:
                     new_window,
                     new_minute,
                     new_notify_enc,
+                    1 if clear_retry_after else 0,
                     now_iso,
                     account_id,
                 ),

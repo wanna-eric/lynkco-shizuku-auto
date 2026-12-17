@@ -317,7 +317,20 @@ class TestServerAPI(unittest.TestCase):
                 self.assertIn("https://captcha4.geely.com", csp)
                 self.assertIn("https://static.geetest.com", csp)
                 self.assertIn("https://gcaptcha4.geetest.com", csp)
+                self.assertIn("https://*.lynkco.com", csp)
                 self.assertNotIn("'unsafe-inline'", csp.split("script-src", 1)[-1].split(";", 1)[0])
+
+            index_html = client.get("/").text
+            self.assertIn('id="captcha-box"', index_html)
+            app_js = client.get("/static/app.js").text
+            self.assertIn("initGeetest", app_js)
+            self.assertIn("apiServers", app_js)
+            self.assertIn("showBox", app_js)
+            styles_css = client.get("/static/styles.css").text
+            self.assertIn(
+                ".field:has(:is(input, select, textarea):is(:user-invalid, .user-invalid-fallback)) .error-msg",
+                styles_css,
+            )
 
             info = client.get("/api/public/info").json()
             self.assertEqual(info["run_mode"], "public")
@@ -876,6 +889,57 @@ class TestServerAPI(unittest.TestCase):
             self.clock.advance(86400)
             r_next_day = client.post("/api/account/run-now", headers=headers)
             self.assertEqual(r_next_day.status_code, 200, r_next_day.text)
+
+    def test_unexpected_500_error_retains_security_headers_and_redacts(self) -> None:
+        """未捕获异常返回脱敏 500 JSON 时仍必须保留完整安全响应头。"""
+        _, app = self._build_app()
+        with TestClient(app, base_url="https://lynkco.example.com", raise_server_exceptions=False) as client:
+            headers = self._csrf_headers(client)
+            with patch.object(
+                app.state.auth_svc,
+                "check_invite",
+                side_effect=RuntimeError("unexpected_internal_secret_999"),
+            ):
+                resp = client.post(
+                    "/api/auth/invite/check",
+                    json={"code": "TEST_500"},
+                    headers=headers,
+                )
+            self.assertEqual(resp.status_code, 500)
+            self.assertEqual(resp.json()["code"], "internal_error")
+            self.assertNotIn("unexpected_internal_secret_999", resp.text)
+            self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+            self.assertEqual(resp.headers.get("X-Frame-Options"), "DENY")
+            self.assertIn("https://*.lynkco.com", resp.headers.get("Content-Security-Policy", ""))
+            self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
+
+    def test_admin_re_enable_account_clears_retry_after_ts(self) -> None:
+        """管理员重新启用账号为 active 时必须清理残留 retry_after_ts。"""
+        cfg, app = self._build_app()
+        with TestClient(app, base_url="https://lynkco.example.com") as client:
+            invite = self._admin_login_and_bootstrap(client, cfg)
+            reg = self._register_sms_user(client, mobile="13100131000", invite_code=invite)
+            acc_id = reg["account_id"]
+
+            with app.state.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE accounts SET status = 'disabled_by_admin', retry_after_ts = 1700000000 WHERE id = ?",
+                    (acc_id,),
+                )
+
+            headers = self._csrf_headers(client)
+            r_enable = client.patch(
+                f"/api/admin/accounts/{acc_id}",
+                json={"status": "active"},
+                headers=headers,
+            )
+            self.assertEqual(r_enable.status_code, 200, r_enable.text)
+            with app.state.db.connect() as conn:
+                row = conn.execute(
+                    "SELECT status, retry_after_ts FROM accounts WHERE id = ?", (acc_id,)
+                ).fetchone()
+                self.assertEqual(row["status"], "active")
+                self.assertIsNone(row["retry_after_ts"])
 
 
 if __name__ == "__main__":

@@ -823,6 +823,12 @@ class AuthService:
             message="迁移 JSON 导入过于频繁，请稍后再试",
         )
         self._validate_legal(req.legal_accepted, req.legal_version)
+        if _MOBILE_RE.fullmatch(req.username.strip()):
+            raise ServiceError(
+                400,
+                "invalid_username",
+                "用户名不能为 11 位手机号格式，请包含字母或更换其他用户名",
+            )
         assigned_minute = self.assign_window_minute(req.schedule_window, req.custom_hhmm)
 
         parsed = parse_migration_json(req.raw_json)

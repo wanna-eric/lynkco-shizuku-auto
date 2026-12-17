@@ -51,11 +51,11 @@ openssl rand -hex 24
 - **经 HTTPS 域名反代访问（推荐）**：保持 `PUBLIC_BASE_URL=https://lynkco.example.com`（替换为你的真实域名）且 `COOKIE_SECURE=true`。
 - **仅在本机 `http://127.0.0.1:8100` 纯 HTTP 调试**：将 `RUN_MODE=self_hosted`、`COOKIE_SECURE=false`、`PUBLIC_BASE_URL=http://127.0.0.1:8100`（或留空）。
 
-### 第 3 步：创建持久化数据目录
+### 第 3 步：创建持久化数据目录并授予容器非 root 写权限
 ```bash
 mkdir -p data
 chmod 700 data
-# 容器以非 root 用户 uid 10001 运行；若当前宿主机用户不是 uid 10001 且遇到写权限报错，请执行：
+# 容器以非 root 用户 appuser（UID/GID 10001）运行且根文件系统只读，必须授予 data 目录写权限：
 chown -R 10001:10001 data
 ```
 
@@ -80,7 +80,7 @@ curl -s http://127.0.0.1:8100/api/health
 1. 用浏览器访问管理后台：`https://lynkco.example.com/admin`（本地调试为 `http://127.0.0.1:8100/admin`）。
 2. 输入 `.env.server` 中配置的 `SERVER_ADMIN_TOKEN` 登录（**注意**：同一 IP 连续输错 5 次将被锁定 15 分钟）。
 3. 在 **「领克应用级签名密钥管理」** 卡片中点击 **「一键从领克官方 CDN 切片提取」**：
-   - 服务端仅从官方 CDN 按需拉取解析所需的少量切片，在内存中提取 `nativeAppKey` / `nativeAppSecret` / `nativeAppCode` / `loginAppCode` 并通过 `AES-256-GCM` 加密写入 `data/lynkco_server.db`。
+   - 服务端仅从官方 CDN 按需拉取解析所需的少量切片，在内存中提取 `nativeAppKey` 与 `nativeAppSecret` 并通过 `AES-256-GCM` 加密写入 `data/lynkco_server.db`（这两项已足以完整运行极验短信登录、Token 续期、每日签到与帖子分享；可选的 `nativeAppCode` / `loginAppCode` 仅在需要手动提供时通过下方表单补充）。
    - 如因网络限制无法访问 CDN，也可展开下方的 **「手动导入 / 覆盖 LYNKCO_APP_SECRETS」** 粘贴 JSON 或逐项填入保存。
 4. 确认顶部概览显示 **「应用签名密钥：已配置」** 后，即可返回首页 `/` 完成合规确认，使用「极验滑块 + 短信登录」或「导入迁移 JSON」接入托管账号。
 
