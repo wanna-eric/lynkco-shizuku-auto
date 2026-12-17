@@ -255,6 +255,7 @@ class StaggeredScheduler:
                     "biz_date": today_cst,
                     "due_count": 0,
                     "executed": 0,
+                    "error_count": 0,
                     "circuit_breaker_tripped": False,
                     "circuit_breaker_reason": "",
                     "rolled_back_accounts": [],
@@ -272,6 +273,7 @@ class StaggeredScheduler:
                     "biz_date": today_cst,
                     "due_count": 0,
                     "executed": 0,
+                    "error_count": 0,
                     "circuit_breaker_tripped": False,
                     "circuit_breaker_reason": "",
                     "rolled_back_accounts": [],
@@ -283,6 +285,7 @@ class StaggeredScheduler:
                 await self._sleep(self._rng.uniform(*_PUBLIC_INITIAL_JITTER_RANGE))
 
             outcomes: list[ExecutionOutcome] = []
+            error_count = 0
             tripped = False
             trip_reason = ""
             rolled_back_accounts: list[str] = []
@@ -295,9 +298,20 @@ class StaggeredScheduler:
                     if self._is_paused():
                         break
 
-                outcome = await self.executor.execute_account(
-                    account_id, trigger_source=trigger_source
-                )
+                try:
+                    outcome = await self.executor.execute_account(
+                        account_id, trigger_source=trigger_source
+                    )
+                except Exception as exc:
+                    safe_err = redact_text(str(exc) or exc.__class__.__name__)
+                    logger.warning(
+                        "调度执行账号 {} 发生未预期异常（已隔离，继续处理其余账号）: {}",
+                        account_id,
+                        safe_err,
+                    )
+                    error_count += 1
+                    continue
+
                 outcomes.append(outcome)
 
                 if outcome.outcome_kind == "skipped":
@@ -364,6 +378,7 @@ class StaggeredScheduler:
                 "biz_date": today_cst,
                 "due_count": len(due_items),
                 "executed": len(outcomes),
+                "error_count": error_count,
                 "circuit_breaker_tripped": tripped,
                 "circuit_breaker_reason": trip_reason,
                 "rolled_back_accounts": rolled_back_accounts,

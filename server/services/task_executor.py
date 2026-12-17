@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import ast
 import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -62,6 +63,11 @@ _GATEWAY_KEYWORDS = (
     "service unavailable",
     "gateway timeout",
     "gateway error",
+    "internal error",
+    "internal server error",
+    "server error",
+    "system error",
+    "system busy",
     "forbidden",
     "接口未返回有效 json",
     "not json",
@@ -73,9 +79,17 @@ _GATEWAY_KEYWORDS = (
     "签名校验",
     "网关错误",
     "网关异常",
+    "网关超时",
     "限流",
+    "内部错误",
+    "系统错误",
     "系统繁忙",
+    "系统异常",
+    "服务错误",
+    "服务异常",
     "服务不可用",
+    "服务器错误",
+    "服务器繁忙",
 )
 
 _AUTH_INVALID_CODES = frozenset(
@@ -126,14 +140,18 @@ class _GatewayHttpError(requests.HTTPError):
     """上游 HTTP 状态码异常（403/429/5xx 或 API 网关错误头）。"""
 
 
+class _AccountDeletedDuringExecution(Exception):
+    """账号在异步协议调用期间已被物理销毁。"""
+
+
 class _ObservedSession:
-    """透传 `requests.Session` 并在 HTTP 403/429/5xx 或网关错误头时立即抛出 `_GatewayHttpError`。"""
+    """透传 `requests.Session` 并在 HTTP 403/429/5xx、网关错误头或刷新接口服务端错误码时抛出 `_GatewayHttpError`。"""
 
     def __init__(self, inner: Any) -> None:
         self._inner = inner
 
     @staticmethod
-    def _inspect_response(resp: Any) -> Any:
+    def _inspect_response(url: str, resp: Any) -> Any:
         headers = getattr(resp, "headers", None)
         if isinstance(headers, Mapping):
             ca_err = str(
@@ -145,19 +163,33 @@ class _ObservedSession:
         status = getattr(resp, "status_code", None)
         if isinstance(status, int) and (status in (403, 429) or status >= 500):
             raise _GatewayHttpError(f"上游网关返回 HTTP {status}", response=resp)
+
+        if isinstance(status, int) and status == 200 and "/auth/login/refresh" in str(url):
+            raw_text = getattr(resp, "text", None)
+            if isinstance(raw_text, str) and raw_text.strip():
+                try:
+                    payload = json.loads(raw_text)
+                except ValueError:
+                    payload = None
+                if isinstance(payload, Mapping) and payload.get("code") != "success":
+                    err_kind, reason = _classify_payload_dict(payload, ())
+                    if err_kind == "gateway_error":
+                        raise _GatewayHttpError(
+                            f"刷新接口 HTTP 200 返回网关/服务端异常: {reason}", response=resp
+                        )
         return resp
 
     def request(self, method: str, url: str, *args: Any, **kwargs: Any) -> Any:
         resp = self._inner.request(method, url, *args, **kwargs)
-        return self._inspect_response(resp)
+        return self._inspect_response(url, resp)
 
     def get(self, url: str, *args: Any, **kwargs: Any) -> Any:
         resp = self._inner.get(url, *args, **kwargs)
-        return self._inspect_response(resp)
+        return self._inspect_response(url, resp)
 
     def post(self, url: str, *args: Any, **kwargs: Any) -> Any:
         resp = self._inner.post(url, *args, **kwargs)
-        return self._inspect_response(resp)
+        return self._inspect_response(url, resp)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
@@ -242,6 +274,50 @@ def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
     return chain
 
 
+def _extract_embedded_refresh_payload(raw_text: str) -> Mapping[str, Any] | None:
+    """从 `login.py` 抛出的 `refreshToken 续期失败，接口返回: {...}` 异常中安全解析响应字典。"""
+    marker = "接口返回:"
+    idx = raw_text.find(marker)
+    if idx < 0:
+        return None
+    start = raw_text.find("{", idx + len(marker))
+    if start < 0:
+        return None
+
+    depth = 0
+    in_quote: str | None = None
+    escaped = False
+    end = -1
+    limit = min(len(raw_text), start + 8192)
+    for pos in range(start, limit):
+        ch = raw_text[pos]
+        if in_quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end = pos
+                break
+    if end < 0:
+        return None
+
+    try:
+        parsed = ast.literal_eval(raw_text[start : end + 1])
+    except (ValueError, SyntaxError, TypeError, MemoryError):
+        return None
+    return parsed if isinstance(parsed, Mapping) else None
+
+
 def _classify_exception(exc: BaseException, extra_secrets: tuple[str, ...]) -> tuple[str, str]:
     """将协议/网络异常分类为 `gateway_error` 或 `per_user_auth_invalid`，并脱敏返回说明。"""
     chain = _iter_exception_chain(exc)
@@ -253,6 +329,18 @@ def _classify_exception(exc: BaseException, extra_secrets: tuple[str, ...]) -> t
             return "gateway_error", safe_msg
         if isinstance(item, (json.JSONDecodeError, ValueError)):
             return "gateway_error", safe_msg
+
+    # 若异常包装了 refreshToken HTTP 200 响应字典，先按精确业务/网关错误码分类
+    for item in chain:
+        embedded = _extract_embedded_refresh_payload(str(item))
+        if embedded is not None:
+            payload_kind, _ = _classify_payload_dict(embedded, extra_secrets)
+            if payload_kind == "gateway_error":
+                return "gateway_error", safe_msg
+            if payload_kind == "per_user_auth_invalid":
+                return "per_user_auth_invalid", safe_msg
+            if payload_kind == "business_error":
+                return "per_user_auth_invalid", safe_msg
 
     if _has_gateway_keyword(raw_combined):
         return "gateway_error", safe_msg
@@ -432,8 +520,8 @@ class TaskExecutor:
         new_refresh_token: str,
         token_expire_at: Any,
         refresh_expire_at: Any,
-    ) -> None:
-        """续期成功后立即在独占事务内原子回写加密后的新 Token 与 RefreshToken。"""
+    ) -> bool:
+        """续期成功后立即在独占事务内原子回写加密后的新 Token 与 RefreshToken，账号已删除返回 False。"""
         token_enc = self.crypto.encrypt_field(
             new_token,
             table="accounts",
@@ -448,7 +536,7 @@ class TaskExecutor:
         )
         now_iso = self._now_dt().isoformat()
         with self.db.transaction() as conn:
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE accounts
                 SET token_enc = ?,
@@ -467,6 +555,7 @@ class TaskExecutor:
                     account_id,
                 ),
             )
+            return cur.rowcount > 0
 
     def _call_with_session(self, fn: Callable[[Any], Any], *, observe_gateway: bool) -> Any:
         created = self._session_factory is None
@@ -506,13 +595,15 @@ class TaskExecutor:
             raise RuntimeError("refreshToken 续期响应异常，未找到 token 字段")
         register_secret_value(new_token)
         register_secret_value(new_rt)
-        self._persist_refreshed_tokens(
+        persisted = self._persist_refreshed_tokens(
             account_id,
             new_token=new_token,
             new_refresh_token=new_rt,
             token_expire_at=refreshed.get("expireAt"),
             refresh_expire_at=refreshed.get("refreshExpireAt"),
         )
+        if not persisted:
+            raise _AccountDeletedDuringExecution("账号在续期期间已被销毁")
         return {"token": new_token, "refreshToken": new_rt}
 
     async def _send_account_notify(
@@ -656,6 +747,8 @@ class TaskExecutor:
                     refreshed = await self._refresh_and_persist(
                         account_id, refresh_tok, device_id, secrets=secrets
                     )
+                except _AccountDeletedDuringExecution:
+                    raise ServiceError(404, "account_not_found", "账号不存在或已销毁") from None
                 except Exception as exc:
                     err_kind, safe_msg = _classify_exception(exc, extra_secrets)
                     if err_kind == "gateway_error":
@@ -697,6 +790,8 @@ class TaskExecutor:
                             refreshed = await self._refresh_and_persist(
                                 account_id, refresh_tok, device_id, secrets=secrets
                             )
+                        except _AccountDeletedDuringExecution:
+                            raise ServiceError(404, "account_not_found", "账号不存在或已销毁") from None
                         except Exception as exc:
                             r_kind, r_msg = _classify_exception(exc, extra_secrets)
                             if r_kind == "gateway_error":
@@ -822,9 +917,42 @@ class TaskExecutor:
             async def _handle_auth_invalid(raw_reason: str) -> ExecutionOutcome:
                 safe_reason = redact_text(raw_reason, extra_secrets=extra_secrets)[:300]
                 already_notified = int(row.get("auth_invalid_notified") or 0) == 1
-                notify_res: dict[str, Any] | None = None
-                notified_flag = 1 if already_notified else 0
+                notified_flag = 1
+                summary = redact_text(f"登录态失效: {safe_reason}", extra_secrets=extra_secrets)
 
+                with self.db.transaction() as conn:
+                    cur = conn.execute(
+                        """
+                        UPDATE accounts
+                        SET status = 'auth_invalid',
+                            auth_invalid_reason = ?,
+                            auth_invalid_notified = ?,
+                            retry_after_ts = NULL,
+                            last_run_at = ?,
+                            last_run_status = 'auth_invalid',
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (safe_reason, notified_flag, now_iso, now_iso, account_id),
+                    )
+                    if cur.rowcount == 0:
+                        return _skipped("账号在执行期间已被销毁")
+                    self._insert_run_log_and_prune(
+                        conn,
+                        account_id=account_id,
+                        biz_date=biz_date,
+                        trigger_source=trigger_source,
+                        db_status="auth_invalid",
+                        sign_ok=False,
+                        share_ok=False if do_share_enabled else None,
+                        point_before=str(row.get("last_point") or "?"),
+                        point_after=str(row.get("last_point") or "?"),
+                        continue_days=_safe_int(row.get("last_continue_days")),
+                        safe_summary=summary,
+                        created_at=now_iso,
+                    )
+
+                notify_res: dict[str, Any] | None = None
                 if not already_notified:
                     body = (
                         f"### 登录态失效告警\n"
@@ -839,38 +967,6 @@ class TaskExecutor:
                         notify_cfg,
                         level="timeSensitive",
                         extra_secrets=extra_secrets,
-                    )
-                    notified_flag = 1
-
-                summary = redact_text(f"登录态失效: {safe_reason}", extra_secrets=extra_secrets)
-                with self.db.transaction() as conn:
-                    conn.execute(
-                        """
-                        UPDATE accounts
-                        SET status = 'auth_invalid',
-                            auth_invalid_reason = ?,
-                            auth_invalid_notified = ?,
-                            retry_after_ts = NULL,
-                            last_run_at = ?,
-                            last_run_status = 'auth_invalid',
-                            updated_at = ?
-                        WHERE id = ?
-                        """,
-                        (safe_reason, notified_flag, now_iso, now_iso, account_id),
-                    )
-                    self._insert_run_log_and_prune(
-                        conn,
-                        account_id=account_id,
-                        biz_date=biz_date,
-                        trigger_source=trigger_source,
-                        db_status="auth_invalid",
-                        sign_ok=False,
-                        share_ok=False if do_share_enabled else None,
-                        point_before=str(row.get("last_point") or "?"),
-                        point_after=str(row.get("last_point") or "?"),
-                        continue_days=_safe_int(row.get("last_continue_days")),
-                        safe_summary=summary,
-                        created_at=now_iso,
                     )
 
                 return ExecutionOutcome(
@@ -902,24 +998,15 @@ class TaskExecutor:
                 report_title: str,
                 report_body: str,
             ) -> ExecutionOutcome:
-                notify_res: dict[str, Any] | None = None
                 if retries_exhausted:
                     new_retry_after = None
                     new_retry_date = biz_date
-                    notify_res = await self._send_account_notify(
-                        report_title,
-                        report_body,
-                        notify_cfg,
-                        level="active",
-                        extra_secrets=extra_secrets,
-                    )
                 else:
                     new_retry_after = now_ts + _RETRY_DELAY_SEC
                     new_retry_date = biz_date
-                    notify_res = {"skipped": True, "reason": "retry_scheduled"}
 
                 with self.db.transaction() as conn:
-                    conn.execute(
+                    cur = conn.execute(
                         """
                         UPDATE accounts
                         SET retry_after_ts = ?,
@@ -949,6 +1036,8 @@ class TaskExecutor:
                             account_id,
                         ),
                     )
+                    if cur.rowcount == 0:
+                        return _skipped("账号在执行期间已被销毁")
                     self._insert_run_log_and_prune(
                         conn,
                         account_id=account_id,
@@ -963,6 +1052,17 @@ class TaskExecutor:
                         safe_summary=safe_summary,
                         created_at=now_iso,
                     )
+
+                if retries_exhausted:
+                    notify_res: dict[str, Any] | None = await self._send_account_notify(
+                        report_title,
+                        report_body,
+                        notify_cfg,
+                        level="active",
+                        extra_secrets=extra_secrets,
+                    )
+                else:
+                    notify_res = {"skipped": True, "reason": "retry_scheduled"}
 
                 return ExecutionOutcome(
                     outcome_kind=outcome_kind,
@@ -1016,6 +1116,8 @@ class TaskExecutor:
                     refreshed = await self._refresh_and_persist(
                         account_id, refresh_tok, device_id, secrets=secrets
                     )
+                except _AccountDeletedDuringExecution:
+                    return _skipped("账号在执行期间已被销毁")
                 except Exception as exc:
                     err_kind, safe_msg = _classify_exception(exc, extra_secrets)
                     if err_kind == "gateway_error":
@@ -1055,6 +1157,8 @@ class TaskExecutor:
                         refreshed = await self._refresh_and_persist(
                             account_id, refresh_tok, device_id, secrets=secrets
                         )
+                    except _AccountDeletedDuringExecution:
+                        return _skipped("账号在执行期间已被销毁")
                     except Exception as r_exc:
                         r_kind, r_msg = _classify_exception(r_exc, extra_secrets)
                         if r_kind == "gateway_error":
@@ -1094,6 +1198,8 @@ class TaskExecutor:
                         refreshed = await self._refresh_and_persist(
                             account_id, refresh_tok, device_id, secrets=secrets
                         )
+                    except _AccountDeletedDuringExecution:
+                        return _skipped("账号在执行期间已被销毁")
                     except Exception as r_exc:
                         r_kind, r_msg = _classify_exception(r_exc, extra_secrets)
                         if r_kind == "gateway_error":
@@ -1175,16 +1281,8 @@ class TaskExecutor:
                     extra_secrets=extra_secrets,
                 )
 
-                notify_res = await self._send_account_notify(
-                    "领克App · 每日任务",
-                    markdown_body,
-                    notify_cfg,
-                    level="active",
-                    extra_secrets=extra_secrets,
-                )
-
                 with self.db.transaction() as conn:
-                    conn.execute(
+                    cur = conn.execute(
                         """
                         UPDATE accounts
                         SET last_success_date = ?,
@@ -1216,6 +1314,8 @@ class TaskExecutor:
                             account_id,
                         ),
                     )
+                    if cur.rowcount == 0:
+                        return _skipped("账号在执行期间已被销毁")
                     self._insert_run_log_and_prune(
                         conn,
                         account_id=account_id,
@@ -1230,6 +1330,14 @@ class TaskExecutor:
                         safe_summary=summary,
                         created_at=now_iso,
                     )
+
+                notify_res = await self._send_account_notify(
+                    "领克App · 每日任务",
+                    markdown_body,
+                    notify_cfg,
+                    level="active",
+                    extra_secrets=extra_secrets,
+                )
 
                 return ExecutionOutcome(
                     outcome_kind=outcome_kind,

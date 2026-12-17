@@ -1008,6 +1008,199 @@ class TestServerSchedulerAndExecutor(unittest.TestCase):
         self.assertEqual(sorted([r.outcome_kind for r in res1]), ["skipped", "success"])
         self.assertEqual([r.outcome_kind for r in res2], ["success", "success"])
 
+    def test_refresh_http_200_numeric_server_error_classified_as_gateway_error(self) -> None:
+        from server.services.task_executor import TaskExecutor
+
+        cfg, db, crypto, secrets_svc, _alert = self._bootstrap(run_mode="self_hosted")
+        expired_ms = int(self.clock().timestamp() * 1000) - 60_000
+        aid_json_text = self._insert_account(
+            db,
+            crypto,
+            token="bearerOLD-200-500-A",
+            refresh_token="bearerRT-200-500-A",
+            token_expire_at=expired_ms,
+            notify_config={"barkKey": "ServerErrBark_01"},
+        )
+        aid_no_text = self._insert_account(
+            db,
+            crypto,
+            token="bearerOLD-200-500-B",
+            refresh_token="bearerRT-200-500-B",
+            token_expire_at=expired_ms,
+            notify_config={"barkKey": "ServerErrBark_02"},
+        )
+
+        notify_calls: list[str] = []
+
+        def fake_notify_get(url, params=None, headers=None, **kwargs):
+            notify_calls.append(url)
+            return _mock_response({"code": 200})
+
+        # 路径 1：HTTP 200 + 标准 JSON 文本 {"code": "500", "message": "内部错误"}
+        def fake_refresh_200_500(url, params=None, headers=None, **kwargs):
+            return _mock_response({"code": "500", "message": "内部错误"}, status_code=200)
+
+        sess1 = self._make_standard_session(
+            on_refresh=fake_refresh_200_500, on_notify_get=fake_notify_get
+        )
+        exec1 = TaskExecutor(
+            cfg, db, crypto, secrets_svc, clock=self.clock, session_factory=lambda: sess1
+        )
+        out1 = asyncio.run(exec1.execute_account(aid_json_text, trigger_source="scheduled"))
+        self.assertEqual(out1.outcome_kind, "gateway_error")
+
+        # 路径 2：Mock 响应未设置 .text 字符串，验证 _classify_exception 兜底解析 {"code": "500", "message": "内部错误"}
+        def fake_refresh_mock_no_text(url, params=None, headers=None, **kwargs):
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.headers = {}
+            resp.json.return_value = {"code": "500", "message": "内部错误。请稍后再试"}
+            resp.raise_for_status.return_value = None
+            return resp
+
+        sess2 = self._make_standard_session(
+            on_refresh=fake_refresh_mock_no_text, on_notify_get=fake_notify_get
+        )
+        exec2 = TaskExecutor(
+            cfg, db, crypto, secrets_svc, clock=self.clock, session_factory=lambda: sess2
+        )
+        out2 = asyncio.run(exec2.execute_account(aid_no_text, trigger_source="scheduled"))
+        self.assertEqual(out2.outcome_kind, "gateway_error")
+
+        self.assertEqual(len(notify_calls), 0)
+        with db.connect() as conn:
+            for aid in (aid_json_text, aid_no_text):
+                row = conn.execute("SELECT * FROM accounts WHERE id = ?", (aid,)).fetchone()
+                self.assertEqual(row["status"], "active")
+                self.assertEqual(row["auth_invalid_notified"], 0)
+                self.assertEqual(row["last_run_status"], "failed")
+                self.assertIsNotNone(row["retry_after_ts"])
+
+    def test_concurrent_hard_delete_during_execution_and_run_tick_exception_isolation(self) -> None:
+        from server.services.scheduler import StaggeredScheduler
+        from server.services.task_executor import TaskExecutor
+
+        cfg, db, crypto, secrets_svc, admin_alert = self._bootstrap(run_mode="self_hosted")
+        valid_exp = int(self.clock().timestamp() * 1000) + 86400_000
+        expired_ms = int(self.clock().timestamp() * 1000) - 60_000
+
+        # 场景 A：执行 run_daily_tasks 期间账号被并发物理销毁 -> 静默返回 skipped，不抛 IntegrityError，不写 run_logs，不发通知
+        aid_del_task = self._insert_account(
+            db,
+            crypto,
+            token="bearerDEL-TASK-TOK",
+            refresh_token="bearerDEL-TASK-RT",
+            token_expire_at=valid_exp,
+            notify_config={"barkKey": "DeletedBark_01"},
+        )
+        notify_calls: list[str] = []
+
+        def fake_do_sign_with_concurrent_delete(method, path, headers=None, **kwargs):
+            db.hard_delete_account(aid_del_task)
+            return _mock_response({"success": True, "data": {"rewardEnergyNumber": 10}})
+
+        def fake_notify_get(url, params=None, headers=None, **kwargs):
+            notify_calls.append(url)
+            return _mock_response({"code": 200})
+
+        sess_del_task = self._make_standard_session(
+            on_do_sign=fake_do_sign_with_concurrent_delete,
+            on_notify_get=fake_notify_get,
+        )
+        exec_del = TaskExecutor(
+            cfg, db, crypto, secrets_svc, clock=self.clock, session_factory=lambda: sess_del_task
+        )
+        out_del_task = asyncio.run(exec_del.execute_account(aid_del_task, trigger_source="scheduled"))
+        self.assertEqual(out_del_task.outcome_kind, "skipped")
+
+        # 场景 B：refresh_token 期间账号被并发物理销毁 -> _persist_refreshed_tokens 安全识别 rowcount==0 并返回 skipped
+        aid_del_refresh = self._insert_account(
+            db,
+            crypto,
+            token="bearerDEL-REF-TOK",
+            refresh_token="bearerDEL-REF-RT",
+            token_expire_at=expired_ms,
+            notify_config={"barkKey": "DeletedBark_02"},
+        )
+
+        def fake_refresh_with_concurrent_delete(url, params=None, headers=None, **kwargs):
+            db.hard_delete_account(aid_del_refresh)
+            return _mock_response(
+                {
+                    "code": "success",
+                    "data": {
+                        "centerTokenDto": {
+                            "token": "bearerNEW-AFTER-DEL",
+                            "refreshToken": "bearerNEW-RT-AFTER-DEL",
+                            "expireAt": valid_exp,
+                            "refreshExpireAt": valid_exp + 86400_000,
+                        }
+                    },
+                }
+            )
+
+        sess_del_ref = self._make_standard_session(
+            on_refresh=fake_refresh_with_concurrent_delete,
+            on_notify_get=fake_notify_get,
+        )
+        exec_del_ref = TaskExecutor(
+            cfg, db, crypto, secrets_svc, clock=self.clock, session_factory=lambda: sess_del_ref
+        )
+        out_del_ref = asyncio.run(
+            exec_del_ref.execute_account(aid_del_refresh, trigger_source="scheduled")
+        )
+        self.assertEqual(out_del_ref.outcome_kind, "skipped")
+        self.assertEqual(len(notify_calls), 0)
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM run_logs").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0], 0)
+
+        # 场景 C：run_tick 对单账号未预期异常（如密文损坏触发 ValueError）隔离，不影响同一轮次其余待执行账号
+        aid_corrupt = self._insert_account(
+            db,
+            crypto,
+            token="bearerCORRUPT-TOK",
+            refresh_token="bearerCORRUPT-RT",
+            token_expire_at=valid_exp,
+            assigned_minute_of_day=400,
+        )
+        with db.transaction() as conn:
+            conn.execute(
+                "UPDATE accounts SET token_enc = 'v1:corrupted:ciphertext' WHERE id = ?",
+                (aid_corrupt,),
+            )
+
+        aid_healthy = self._insert_account(
+            db,
+            crypto,
+            token="bearerHEALTHY-TOK",
+            refresh_token="bearerHEALTHY-RT",
+            token_expire_at=valid_exp,
+            assigned_minute_of_day=410,
+        )
+
+        sess_ok = self._make_standard_session()
+        exec_sched = TaskExecutor(
+            cfg, db, crypto, secrets_svc, clock=self.clock, session_factory=lambda: sess_ok
+        )
+
+        async def noop_sleep(_sec: float) -> None:
+            return None
+
+        scheduler = StaggeredScheduler(
+            cfg, db, exec_sched, admin_alert, clock=self.clock, sleep_fn=noop_sleep
+        )
+        tick = asyncio.run(scheduler.run_tick())
+        self.assertEqual(tick["due_count"], 2)
+        self.assertEqual(tick["error_count"], 1)
+        self.assertEqual(tick["executed"], 1)
+        self.assertEqual(tick["outcomes"][0].outcome_kind, "success")
+        with db.connect() as conn:
+            healthy_row = conn.execute(
+                "SELECT last_success_date FROM accounts WHERE id = ?", (aid_healthy,)
+            ).fetchone()
+            self.assertEqual(healthy_row["last_success_date"], "2026-12-17")
+
 
 if __name__ == "__main__":
     unittest.main()
