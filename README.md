@@ -2,12 +2,12 @@
 
 > [!CAUTION]
 > **使用前必读 · 重要风险预警**
-> 1. **单设备互斥登录风险**：领克官方同一手机号账号仅允许**单设备在线**。使用 **直连协议方案**（Android 直连协议模式 / 全部 iOS 方案）完成短信登录或 Token 续期后，会**顶掉**本机或其他设备上已登录的领克官方 App（影响远程控车、蓝牙钥匙、数字钥匙）；反之在官方 App 重新登录也会导致协议端失效。**主力控车安卓机请优先选择「Shizuku 控屏模式」（绝不互踢）**。
+> 1. **单设备互斥登录风险**：领克官方同一手机号账号仅允许**单设备在线**。使用 **直连协议方案**（Android 直连协议模式 / 全部 iOS 方案 / 自部署 Web 服务端）完成短信登录或 Token 续期后，会**顶掉**本机或其他设备上已登录的领克官方 App（影响远程控车、蓝牙钥匙、数字钥匙）；反之在官方 App 重新登录也会导致协议端失效。**主力控车安卓机请优先选择「Shizuku 控屏模式」（绝不互踢）**。
 > 2. **合规与责任边界**：本项目仅用于个人学习、移动端自动化技术研究与自用设备日常效率体验，与领克（Lynk & Co）及任何相关官方均无关联，严禁商用、代签牟利或闭源收费分发。**使用前请完整阅读文末[风险提示、免责声明、用户协议与开源声明](#风险提示免责声明用户协议与开源声明)**。
 
-领克 App 每日签到与帖子分享自动化开源工具集，全面覆盖 **Android 独立双模式正式签名 APK（`v1.1.0` · Shizuku 控屏 + 直连协议 + 多镜像在线 OTA）**、**iOS 零编译跨宿主全生态套件（`ios-v1.0.0` 正式版 · 免 Mac / 免开发者账号 / 永不掉签）** 以及 **Python 与 Termux 自动化脚本链路**。
+领克 App 每日签到与帖子分享自动化开源工具集，全面覆盖 **Android 独立双模式正式签名 APK（`v1.1.0` · Shizuku 控屏 + 直连协议 + 多镜像在线 OTA）**、**iOS 零编译跨宿主全生态套件（`ios-v1.0.0` 正式版 · 免 Mac / 免开发者账号 / 永不掉签）**、**开源自部署 Web 服务端（Docker 一键容器化部署 · 极验滑块登录 + 多账号错峰托管）** 以及 **Python 与 Termux 自动化脚本链路**。
 
-> **快速导航**：[一分钟选型速查](#一分钟看懂我该选哪套方案) · [立即下载与校验](#立即下载与校验清单) · [Android 使用手册](#android-独立双模式-apk-使用指南) · [iOS 使用手册](#ios-零编译全生态套件使用指南) · [高频排错 FAQ](#高频问题快速排错) · [Python 与 Termux](#python-与-termux-脚本链路) · [更新日志](#版本更新日志) · [源码构建](#从源码构建与测试) · [风险与合规声明](#风险提示免责声明用户协议与开源声明)
+> **快速导航**：[一分钟选型速查](#一分钟看懂我该选哪套方案) · [立即下载与校验](#立即下载与校验清单) · [Android 使用手册](#android-独立双模式-apk-使用指南) · [iOS 使用手册](#ios-零编译全生态套件使用指南) · [高频排错 FAQ](#高频问题快速排错) · [Python 与 Termux](#python-与-termux-脚本链路) · [Web 服务端自部署](#开源自部署-web-服务端docker) · [更新日志](#版本更新日志) · [源码构建](#从源码构建与测试) · [风险与合规声明](#风险提示免责声明用户协议与开源声明)
 
 ---
 
@@ -21,12 +21,13 @@
 | **Android · 直连协议**（备用机推荐） | 安卓备用机 / 无需常驻官方 App | **会单设备互踢** | **无**（免 Shizuku / 免微信 / 免亮屏） | 精确闹钟后台秒级静默执行 | 免微信转发直拿分享分、一键提密钥 + 内置滑块登录、被顶告警防惊扰 |
 | **iOS · Scriptable 脚本**（iOS 免费主推） | 所有 iPhone 车主（无代理也能用） | **会单设备互踢** | 免费 Scriptable + 系统「快捷指令」 | 「快捷指令」锁屏静默自动执行 | 完全免费、永不掉签、不占 VPN、桌面小组件、8 路国内镜像自更 |
 | **iOS · 小火箭 / Loon / Surge / Stash / 圈X** | 已安装主流代理客户端的 iPhone | **会单设备互踢** | 对应代理客户端 | Loon/Surge/Stash/圈X 原生 Cron；小火箭配快捷指令 | 内置 `http://lynkco.auto/` 图形控制台 + 可选 MITM 捕获 + 无损迁移 |
+| **Web 服务端 · Docker 自部署**（多账号 / NAS 推荐） | 自有云服务器 / VPS / 家庭 NAS 多账号托管 | **会单设备互踢** | Docker + HTTPS 反代（或本机调试） | 东八区错峰后台调度 + 全局熔断保护 | 极验滑块网页登录、AES-256-GCM 字段加密、无明文手机号、一键物理销毁 |
 
-### 隐私与零服务器安全架构
+### 隐私与安全架构（本地客户端 vs. 开源自部署 Web 服务端）
 
-1. **零第三方中转**：仅直连领克官方网关与您主动填写的通知推送渠道，无任何作者中转或遥测服务器。
-2. **硬件级本地加密**：Android 全部敏感凭据（签名密钥、Token、锁屏 PIN、推送密钥）经 `Android Keystore (AES-256-GCM)` 加密；iOS 经系统 `Keychain` 加密，防明文泄露。
-3. **防回退与熔断护栏**：`RefreshToken` 自动滚动轮换防旧值覆盖；Shizuku 自动 PIN 解锁内置**单次尝试硬限与跨日熔断**防锁机；直连协议检测到被官方 App 顶下线立即安全中止并告警，绝不擅自亮屏切回控屏。
+1. **本地零服务器客户端（Android / iOS / Python）**：不设任何作者中转或遥测服务器，仅直连领克官方网关与您主动填写的推送渠道；Android 敏感凭据由 `Android Keystore (AES-256-GCM)` 加密，iOS 由系统 `Keychain` 加密。
+2. **开源自部署 Web 服务端（Docker 私有实例）**：完全由用户在自有服务器/NAS 独立部署，绝无作者云端托管或遥测回传；SQLite 仅保存不可逆 HMAC 盲索引（**不存完整明文手机号**），高敏字段使用绑定 AAD 的 `AES-256-GCM` 加密，站内密码采用 `scrypt` 单向哈希，支持二级验密导出与一键物理销毁（详见 [`docs/SERVER_DEPLOY.md`](docs/SERVER_DEPLOY.md)）。
+3. **防回退与熔断护栏**：`RefreshToken` 自动滚动轮换防旧值覆盖；Shizuku 自动 PIN 解锁内置**单次尝试硬限与跨日熔断**防锁机；直连协议与 Web 服务端检测到被官方 App 顶下线立即安全中止并告警，Web 服务端额外内置网关异常/群体失活全局自动熔断。
 4. **全链路脱敏**：日志、系统通知、第三方推送与导出的诊断报告均自动剔除密钥、Token、PIN 与 Webhook。
 
 ---
@@ -230,6 +231,26 @@ python -m src.lynkco.daily_tasks
 
 ---
 
+## 开源自部署 Web 服务端（Docker）
+
+面向拥有个人云服务器、VPS 或家庭 NAS 的用户，提供开箱即用的容器化 Web 控制台（`server/`），支持**车友端自助极验滑块登录 / 迁移 JSON 导入 / 多渠道推送 / 物理销毁**与**站长 `/admin` 零明文管理后台（一键 CDN 提密钥 / 邀请码 / 全局熔断恢复）**。完整教程、Nginx HTTPS 反代模板与公网加固说明请见 **[`docs/SERVER_DEPLOY.md`](docs/SERVER_DEPLOY.md)**。
+
+```bash
+# 1. 复制容器环境变量模板并生成强随机主密钥与管理令牌（.env.server 已被 .gitignore 忽略）
+cp .env.server.example .env.server
+# 使用 openssl rand -base64 32 生成 SERVER_MASTER_KEY
+# 使用 openssl rand -hex 24    生成 SERVER_ADMIN_TOKEN
+
+# 2. 创建持久化目录并构建启动容器（默认仅监听 127.0.0.1:8100）
+mkdir -p data && chmod 700 data
+docker compose up -d --build
+
+# 3. 检查健康状态并登录 /admin 一键从领克官方 CDN 提取应用签名密钥
+curl -s http://127.0.0.1:8100/api/health
+```
+
+---
+
 ## 版本更新日志
 
 - **[`ios-v1.0.0`（iOS 正式版 · 8 路多镜像国内自更 + 跨宿主全生态套件）](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/ios-v1.0.0)**：首个 iOS 正式版发布；相比 `beta.1` 新增 8 路跨 6 云（腾讯 CNB / GitCode 官方 Raw API / jsDelivr 4 节点 / 腾讯云 EdgeOne / GitHub Raw）在线自更与 SHA-256 + 语法编译 + 写前 `.bak` 备份三重校验，修复 Co 积分与能量体统计文案，并配套 GitHub Actions 自动同步国内镜像与刷新 CDN 缓存。
@@ -274,6 +295,14 @@ python -m compileall -q src tests
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
+### Web 服务端离线测试（Python 3.12+）
+```bash
+pip install -r requirements-server.txt httpx
+python -m compileall -q src server tests
+python -m unittest discover -s server/tests -p "test_*.py" -v
+python -m unittest tests.test_keyvault tests.test_protocol_reentrant -v
+```
+
 ### 目录结构
 
 ```text
@@ -284,7 +313,13 @@ python -m unittest discover -s tests -p "test_*.py" -v
 ├── ios/                     # iOS 零编译跨宿主套件（Scriptable / 小火箭 / Loon / Surge / Stash / 圈X）
 │   ├── dist/                # 零依赖构建产物与 8 路更新清单（update-manifest.json）
 │   └── modules/             # 各代理客户端一键订阅模块与 BoxJS 订阅
-├── docs/                    # 设计文档与实现计划
+├── server/                  # 开源自部署 Web 服务端（FastAPI + SQLite WAL + AES-256-GCM + 错峰调度）
+│   ├── routers/             # 公开健康检查、认证登录、车友面板与零明文 /admin 路由
+│   ├── services/            # 加密账号、CDN 提密钥、调度熔断与站长告警服务
+│   ├── static/              # 原生无框架暗色控制台前端（/ 与 /admin）
+│   └── tests/               # Web 服务端全离线单元测试套件
+├── deploy/nginx/            # 通用 Nginx HTTPS 反向代理配置模板（lynkco-web.conf.example）
+├── docs/                    # 部署教程（SERVER_DEPLOY.md）、设计文档与实现计划
 ├── scripts/
 │   ├── android/             # OTA 清单生成与 CNB Release 发布脚本
 │   ├── termux/              # Termux 脱机部署与定时调度脚本
@@ -292,9 +327,13 @@ python -m unittest discover -s tests -p "test_*.py" -v
 ├── src/
 │   ├── lynkco/              # Python 协议 API 签到、分享与多渠道通知模块
 │   └── ui_auto/             # ADB + uiautomator2 纯控件树 UI 自动化模块
-├── tests/                   # 全离线 Python 单元测试套件（含 OTA 脚本校验）
-├── .env.example             # 环境变量配置模板
+├── tests/                   # 全离线 Python 单元测试套件（含密钥解析与可重入客户端校验）
+├── Dockerfile               # Python 3.12 non-root 只读容器构建文件
+├── docker-compose.yml       # 安全加固容器编排（read_only + cap_drop ALL + ./data 持久化）
+├── .env.example             # 本地脚本环境变量配置模板
+├── .env.server.example      # Web 服务端容器环境变量配置模板
 ├── requirements.txt         # 桌面端 Python 依赖清单
+├── requirements-server.txt  # Web 服务端独立依赖清单（Python 3.12+）
 └── requirements-termux.txt  # Termux 精简依赖清单
 ```
 
@@ -302,12 +341,12 @@ python -m unittest discover -s tests -p "test_*.py" -v
 
 ## 风险提示、免责声明、用户协议与开源声明
 
-> 本节与 Android 端首页/开箱合规确认弹窗保持一致；使用本项目任何端（Android / iOS / Python / Termux）前请务必完整阅读并确认知晓以下四项条款。
+> 本节与 Android 端首页/开箱合规确认弹窗保持一致；使用本项目任何端（Android / iOS / Web 服务端 / Python / Termux）前请务必完整阅读并确认知晓以下四项条款。
 
 ### 一、风险提示（重要必读）
 
 > [!WARNING]
-> - **单设备互斥登录风险**：领克官方同一账号仅允许单设备在线。使用「直连协议模式」（含 Android 直连协议模式及全部 iOS 方案）完成登录后，会顶掉本机或其他设备上的领克官方 App 登录态（影响远程控车、蓝牙钥匙、数字钥匙）；反之在官方 App 重新登录也会导致协议模式失效。**主力控车机请优先选择 Android「Shizuku 控屏模式」**。
+> - **单设备互斥登录风险**：领克官方同一账号仅允许单设备在线。使用「直连协议模式」（含 Android 直连协议模式、全部 iOS 方案及自部署 Web 服务端）完成登录后，会顶掉本机或其他设备上的领克官方 App 登录态（影响远程控车、蓝牙钥匙、数字钥匙）；反之在官方 App 重新登录也会导致协议模式失效。**主力控车机请优先选择 Android「Shizuku 控屏模式」**。
 > - **平台风控与接口变更风险**：无论是直连协议请求还是 Shizuku / ADB 界面模拟点击，均可能因领克 App 版本升级、接口加密调整或风控策略收紧导致任务失败、积分未入账或活动资格受限。
 > - **控屏与自动解锁风险（Shizuku / ADB 模式）**：自动解锁 PIN 功能内置单次尝试硬限与跨日熔断保护，但若系统升级、密码变更未同步或界面改版，仍可能出现误点击、误发消息或触发锁屏冷却，请务必先完整试跑验收后再开启无人值守定时。
 
@@ -320,7 +359,7 @@ python -m unittest discover -s tests -p "test_*.py" -v
 ### 三、用户协议（使用规范）
 
 1. **严禁**将本项目用于收费代签牟利、批量控号、恶意高频请求或任何违反所在地法律法规及平台服务条款的行为。
-2. **本地隐私与加密承诺**：本项目不设任何云端服务器，不收集或上传您的手机号、账号 Token、签名密钥、设备序列号、锁屏 PIN 或推送密钥（您主动配置的第三方通知推送渠道除外）；Android 端全部敏感凭据均通过 `Android Keystore (AES-256-GCM)` 加密保存在应用私有目录，iOS 端通过系统 `Keychain` 加密保存，您随时可在设置或菜单中一键彻底清除。
+2. **本地与自部署隐私加密承诺**：本项目不设任何作者云端托管服务器，不收集或上传您的手机号、账号 Token、签名密钥、设备序列号、锁屏 PIN 或推送密钥（您主动配置的第三方通知推送渠道除外）；Android 端全部敏感凭据均通过 `Android Keystore (AES-256-GCM)` 加密保存在应用私有目录，iOS 端通过系统 `Keychain` 加密保存，开源 Web 服务端完全由您自行部署并仅保存不可逆盲索引与 `AES-256-GCM` 密文，您随时可在对应客户端或面板中一键彻底清除/物理销毁。
 3. 请妥善保管本地设备安全、`.env`、Keystore、签名证书及导出的诊断包/迁移 JSON，切勿将个人真实凭据提交至公开代码仓库或分享给他人。
 
 ### 四、开源声明（开源合规）

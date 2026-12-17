@@ -1,0 +1,43 @@
+# Git & planning artifacts
+.git/
+.github/
+.worktrees/
+.superpowers/
+GEMINI.md
+
+# Local virtual environments & Python caches
+.venv/
+.venv-server/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Unrelated client platforms & local runtime workspaces
+android/
+ios/
+car-cockpit/
+workspace/
+tests/
+server/tests/
+docs/
+deploy/
+scripts/
+data/
+
+# Large binaries, captures & signing material
+*.apk
+*.xapk
+*.apks
+*.aab
+*.har
+*.jks
+*.keystore
+
+# Local environment secrets
+.env
+.env.*
+!.env.server.example
