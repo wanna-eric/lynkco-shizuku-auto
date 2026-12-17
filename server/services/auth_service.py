@@ -57,6 +57,10 @@ _GEETEST_SCENE = "mobileLoginSendsms"
 
 _MOBILE_RE = re.compile(r"^1[3-9]\d{9}$")
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9_-]{4,32}$")
+_QUERY_AUTH_SECRET_RE = re.compile(
+    r"""(["']?(?:mobile|verificationCode|verification_code)["']?\s*[:=]\s*["']?)([^&"',\s{}\[\]]+)""",
+    re.IGNORECASE,
+)
 # 恒定时间密码校验哑哈希（16B 零盐 + 32B 零摘要），避免不存在账号的耗时差异枚举
 _DUMMY_SCRYPT_HASH = (
     "scrypt$n=16384$r=8$p=1$"
@@ -78,6 +82,21 @@ class _GeetestSession:
     in_flight: bool = False
     sms_sent: bool = False
     sms_in_flight: bool = False
+
+
+def _scrub_auth_error_text(
+    text: str,
+    *,
+    mobile: str = "",
+    verification_code: str = "",
+) -> str:
+    """对上游认证异常及响应文案进行全量脱敏（含 URL Query 中的手机号与任意长度短信验证码）。"""
+    extras = tuple(v for v in (mobile, verification_code) if v)
+    scrubbed = redact_text(str(text or ""), extra_secrets=extras)
+    scrubbed = _QUERY_AUTH_SECRET_RE.sub(r"\1***", scrubbed)
+    if mobile:
+        scrubbed = scrubbed.replace(mobile, "***")
+    return scrubbed
 
 
 def _is_invite_expired(expires_at: Any, now_dt: datetime) -> bool:
@@ -462,7 +481,10 @@ class AuthService:
                     secrets=secrets,
                 )
             except Exception as exc:
-                logger.warning("极验滑块校验调用失败: {}", redact_text(str(exc)))
+                logger.warning(
+                    "极验滑块校验调用失败: {}",
+                    _scrub_auth_error_text(str(exc), mobile=req.mobile),
+                )
                 raise ServiceError(400, "geetest_validate_failed", "极验滑块校验失败，请重新拖动滑块") from None
 
             certify_id = ""
@@ -482,14 +504,21 @@ class AuthService:
                     secrets=secrets,
                 )
             except Exception as exc:
-                logger.warning("发送领克短信验证码失败({}): {}", mask_mobile(req.mobile), redact_text(str(exc)))
+                logger.warning(
+                    "发送领克短信验证码失败({}): {}",
+                    mask_mobile(req.mobile),
+                    _scrub_auth_error_text(str(exc), mobile=req.mobile),
+                )
                 raise ServiceError(502, "sms_send_failed", "发送短信验证码失败，请稍后重试") from None
 
             if isinstance(sms_resp, dict) and sms_resp.get("code") not in (None, "success"):
                 raise ServiceError(
                     400,
                     "sms_send_failed",
-                    redact_text(str(sms_resp.get("message") or "短信验证码发送失败")),
+                    _scrub_auth_error_text(
+                        str(sms_resp.get("message") or "短信验证码发送失败"),
+                        mobile=req.mobile,
+                    ),
                 )
 
             sms_succeeded = True
@@ -557,7 +586,15 @@ class AuthService:
                     gs.attempts += 1
                     if gs.attempts >= 3:
                         destroy_session = True
-                logger.warning("领克短信登录失败({}): {}", mask_mobile(req.mobile), redact_text(str(exc)))
+                logger.warning(
+                    "领克短信登录失败({}): {}",
+                    mask_mobile(req.mobile),
+                    _scrub_auth_error_text(
+                        str(exc),
+                        mobile=req.mobile,
+                        verification_code=req.verification_code,
+                    ),
+                )
                 raise ServiceError(401, "sms_login_failed", "短信验证码错误或已失效，请重新验证") from None
 
             destroy_session = True
@@ -574,7 +611,15 @@ class AuthService:
                     secrets=secrets,
                 )
             except Exception as exc:
-                logger.warning("查询领克账号信息失败({}): {}", mask_mobile(req.mobile), redact_text(str(exc)))
+                logger.warning(
+                    "查询领克账号信息失败({}): {}",
+                    mask_mobile(req.mobile),
+                    _scrub_auth_error_text(
+                        str(exc),
+                        mobile=req.mobile,
+                        verification_code=req.verification_code,
+                    ),
+                )
                 raise ServiceError(502, "user_info_failed", "获取领克账号身份信息失败，请稍后重试") from None
 
             lynkco_uid = str(user_info.get("id") or "").strip()

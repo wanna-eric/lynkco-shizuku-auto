@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import MagicMock
 
 from loguru import logger
+import requests
 
 from server.config import ServerConfig, load_server_config
 from server.crypto import CryptoBox
@@ -1294,6 +1295,157 @@ class TestServerAuthAndAccount(unittest.TestCase):
         # 验证改密递增 token_version
         new_tv = acct_svc.change_password(acc_id, "CorrectPass_1", "NewPass_2027!")
         self.assertEqual(new_tv, 2)
+
+    def test_sms_upstream_http_errors_never_leak_mobile_or_otp(self) -> None:
+        from server.services.errors import ServiceError
+
+        _cfg, db, _crypto, _sec, _lim, auth_svc, _acct = self._bootstrap(run_mode="public")
+        self._create_invite(db, "INV_REDACT_01", max_uses=5)
+
+        captured_logs: list[str] = []
+        sink_id = logger.add(lambda msg: captured_logs.append(str(msg)), level="DEBUG")
+        try:
+            # 1. complete_sms_login 上游 HTTPError 含明文手机号与 6 位/4 位验证码均必须全量脱敏
+            mobile_1 = "13800138001"
+            otp_6 = "123456"
+            otp_4 = "4927"
+
+            gw_init = _make_gateway_session()
+            init_res = auth_svc.init_geetest(
+                GeetestInitRequest(
+                    mobile=mobile_1,
+                    mode="register",
+                    invite_code="INV_REDACT_01",
+                    legal_accepted=True,
+                    legal_version=LEGAL_VERSION,
+                ),
+                "198.51.100.80",
+                session=gw_init,
+            )
+
+            def _post_http_error(url: str, params=None, data=None, headers=None, timeout=None, **kwargs):
+                if url.endswith("/auth/login/mobileCodeLogin"):
+                    code = (params or {}).get("verificationCode", "")
+                    resp = MagicMock()
+                    resp.status_code = 400
+                    resp.raise_for_status.side_effect = requests.HTTPError(
+                        f"400 Client Error: Bad Request for url: "
+                        f"https://app-services.lynkco.com.cn/auth/login/mobileCodeLogin"
+                        f"?deviceType=IOS&mobile={mobile_1}&verificationCode={code}"
+                    )
+                    return resp
+                raise AssertionError(f"Unexpected POST {url}")
+
+            gw_err = MagicMock()
+            gw_err.post.side_effect = _post_http_error
+
+            for otp in (otp_6, otp_4):
+                with self.assertRaises(ServiceError) as ctx_login:
+                    auth_svc.complete_sms_login(
+                        SmsCompleteRequest(
+                            geetest_session_id=init_res["geetest_session_id"],
+                            mobile=mobile_1,
+                            verification_code=otp,
+                            password="SafePassword_1",
+                        ),
+                        "198.51.100.80",
+                        session=gw_err,
+                    )
+                self.assertEqual(ctx_login.exception.status_code, 401)
+                self.assertNotIn(mobile_1, ctx_login.exception.message)
+                self.assertNotIn(otp, ctx_login.exception.message)
+
+            # 2. send_sms 上游异常与响应 message 回显明文手机号均必须脱敏
+            mobile_2 = "13800138002"
+            init_2 = auth_svc.init_geetest(
+                GeetestInitRequest(
+                    mobile=mobile_2,
+                    mode="register",
+                    invite_code="INV_REDACT_01",
+                    legal_accepted=True,
+                    legal_version=LEGAL_VERSION,
+                ),
+                "198.51.100.81",
+                session=gw_init,
+            )
+
+            def _post_sms_http_err(url: str, params=None, data=None, headers=None, timeout=None, **kwargs):
+                if url.endswith("/auth/v1/security/geeTestV4/validate"):
+                    return _mock_response({"code": "success", "data": {"certifyId": "cert-1"}})
+                if url.endswith("/auth/login/sliding/sendSms"):
+                    resp = MagicMock()
+                    resp.status_code = 502
+                    resp.raise_for_status.side_effect = requests.HTTPError(
+                        f"502 Bad Gateway for mobile={mobile_2} ({mobile_2})"
+                    )
+                    return resp
+                raise AssertionError(f"Unexpected POST {url}")
+
+            gw_sms_err = MagicMock()
+            gw_sms_err.post.side_effect = _post_sms_http_err
+
+            with self.assertRaises(ServiceError) as ctx_sms_exc:
+                auth_svc.send_sms(
+                    SmsSendRequest(
+                        geetest_session_id=init_2["geetest_session_id"],
+                        mobile=mobile_2,
+                        lot_number="lot-1",
+                        captcha_output="out-1",
+                        pass_token="pass-1",
+                        gen_time="1700000000",
+                    ),
+                    "198.51.100.81",
+                    session=gw_sms_err,
+                )
+            self.assertEqual(ctx_sms_exc.exception.status_code, 502)
+            self.assertNotIn(mobile_2, ctx_sms_exc.exception.message)
+
+            mobile_3 = "13800138003"
+            init_3 = auth_svc.init_geetest(
+                GeetestInitRequest(
+                    mobile=mobile_3,
+                    mode="register",
+                    invite_code="INV_REDACT_01",
+                    legal_accepted=True,
+                    legal_version=LEGAL_VERSION,
+                ),
+                "198.51.100.82",
+                session=gw_init,
+            )
+
+            def _post_sms_biz_err(url: str, params=None, data=None, headers=None, timeout=None, **kwargs):
+                if url.endswith("/auth/v1/security/geeTestV4/validate"):
+                    return _mock_response({"code": "success", "data": {"certifyId": "cert-2"}})
+                if url.endswith("/auth/login/sliding/sendSms"):
+                    return _mock_response({"code": "fail", "message": f"手机号 {mobile_3} 发送受限"})
+                raise AssertionError(f"Unexpected POST {url}")
+
+            gw_sms_biz = MagicMock()
+            gw_sms_biz.post.side_effect = _post_sms_biz_err
+
+            with self.assertRaises(ServiceError) as ctx_sms_msg:
+                auth_svc.send_sms(
+                    SmsSendRequest(
+                        geetest_session_id=init_3["geetest_session_id"],
+                        mobile=mobile_3,
+                        lot_number="lot-2",
+                        captcha_output="out-2",
+                        pass_token="pass-2",
+                        gen_time="1700000000",
+                    ),
+                    "198.51.100.82",
+                    session=gw_sms_biz,
+                )
+            self.assertEqual(ctx_sms_msg.exception.status_code, 400)
+            self.assertNotIn(mobile_3, ctx_sms_msg.exception.message)
+
+            joined_logs = "\n".join(captured_logs)
+            for forbidden in (mobile_1, mobile_2, mobile_3, otp_6, otp_4):
+                self.assertNotIn(forbidden, joined_logs)
+            self.assertIn("138****8001", joined_logs)
+            self.assertIn("138****8002", joined_logs)
+        finally:
+            logger.remove(sink_id)
 
 
 if __name__ == "__main__":
