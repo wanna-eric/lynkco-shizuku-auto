@@ -1,0 +1,518 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>Lynk &amp; Co 自动签到托管服务</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <div id="live-announcer" class="visually-hidden" aria-live="polite"></div>
+
+  <div class="page-shell">
+    <header class="topbar">
+      <div class="topbar-brand">
+        <h1>Lynk &amp; Co 自动签到托管</h1>
+        <p class="subtitle">字段级 AES-256-GCM 加密存储 · 东八区错峰执行 · 支持随时导出或物理销毁</p>
+      </div>
+      <div class="meta-pills">
+        <span id="badge-mode" class="pill">加载中…</span>
+        <span id="badge-quota" class="pill">名额 --</span>
+        <span id="badge-secrets" class="pill">密钥状态 --</span>
+        <a href="/admin" class="btn btn-sm btn-ghost">管理后台</a>
+      </div>
+    </header>
+
+    <div id="global-toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <div id="announcement-banner" class="alert alert-warning" hidden>
+      <span class="alert-title">站点公告</span>
+      <span id="announcement-text"></span>
+    </div>
+
+    <div id="scheduler-paused-banner" class="alert alert-danger" hidden>
+      <span class="alert-title">后台调度当前处于暂停/熔断保护状态</span>
+      <span id="scheduler-paused-text">管理员正在排查上游接口或密钥，恢复前暂不自动触发每日任务。</span>
+    </div>
+
+    <section class="alert alert-danger" aria-label="单设备互斥登录风险警告">
+      <span class="alert-title">高危风险提示：领克官方存在单设备互斥登录限制</span>
+      <span>
+        在本站完成短信验证或迁移 JSON 托管后，手机端领克官方 App 可能会被顶下线；在手机官方 App 重新登录也会导致本站凭据失效。若您日常高频使用官方 App 遥控车辆，强烈建议改用本地 Android Shizuku 控屏版。
+      </span>
+    </section>
+
+    <section id="auth-section" class="card" aria-label="账号接入与登录">
+      <div class="tablist" role="tablist" aria-label="操作模式切换">
+        <button type="button" class="tab-btn" role="tab" id="tab-sms" aria-selected="true" aria-controls="panel-sms">短信托管 / 找回</button>
+        <button type="button" class="tab-btn" role="tab" id="tab-json" aria-selected="false" aria-controls="panel-json">迁移 JSON 导入</button>
+        <button type="button" class="tab-btn" role="tab" id="tab-login" aria-selected="false" aria-controls="panel-login">已有账号登录</button>
+      </div>
+
+      <details id="inline-legal-details" class="panel-details" style="margin-block-end: 1rem;">
+        <summary>
+          <span>合规与风险声明（版本：<span id="legal-version-tag">--</span>）</span>
+          <span class="hint">点击展开 / 弹窗查看全部 4 项条款</span>
+        </summary>
+        <div id="inline-legal-sections" class="dialog-body" style="padding: 0.4rem 0;"></div>
+        <div class="btn-row">
+          <button type="button" id="open-legal-modal-btn" class="btn-sm">在独立弹窗中全屏阅读并确认</button>
+        </div>
+      </details>
+
+      <!-- Tab 1: 短信滑块托管 / 密码重置 -->
+      <div id="panel-sms" class="tab-panel" role="tabpanel" aria-labelledby="tab-sms">
+        <form id="sms-init-form" method="POST" action="/api/auth/geetest/init">
+          <fieldset class="radio-group">
+            <legend>操作类型</legend>
+            <div class="radio-row">
+              <label class="check-row">
+                <input type="radio" name="sms_mode" value="register" checked>
+                <span>新用户托管注册</span>
+              </label>
+              <label class="check-row">
+                <input type="radio" name="sms_mode" value="reset_password">
+                <span>忘记密码 / 被顶下线短信找回（免邀请码）</span>
+              </label>
+            </div>
+          </fieldset>
+
+          <div id="sms-invite-wrap" class="field">
+            <label for="sms-invite-code">邀请码 <span id="sms-invite-required-mark" aria-hidden="true">*</span></label>
+            <div class="password-wrap">
+              <input type="text" id="sms-invite-code" name="invite_code" maxlength="64" autocorrect="off" autocapitalize="none" spellcheck="false" data-error="sms-invite-err">
+              <button type="button" id="btn-check-invite">预检邀请码</button>
+            </div>
+            <span id="sms-invite-hint" class="hint">可点击右侧按钮预检邀请码有效性及剩余次数。</span>
+            <div id="sms-invite-err" class="error-msg">请输入有效的邀请码。</div>
+          </div>
+
+          <div class="field">
+            <label for="sms-mobile">领克绑定手机号 <span aria-hidden="true">*</span></label>
+            <input type="tel" id="sms-mobile" name="mobile" required pattern="1[3-9]\d{9}" inputmode="numeric" autocomplete="tel" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="next" data-error="sms-mobile-err">
+            <span class="hint">数据库不保存明文手机号，仅保存不可逆 HMAC 盲索引与脱敏标签。</span>
+            <div id="sms-mobile-err" class="error-msg">请输入 11 位中国大陆手机号。</div>
+          </div>
+
+          <div class="field">
+            <label class="check-row">
+              <input type="checkbox" id="sms-legal-accept" name="legal_accepted" required>
+              <span>我已阅读并同意全部 4 项合规条款，且已知晓单设备互斥顶号风险</span>
+            </label>
+          </div>
+
+          <div id="geetest-status-box" class="geetest-status" aria-live="polite">
+            点击下方按钮后将按需加载领克极验 v4 滑块验证码并触发短信发送。
+          </div>
+
+          <div class="btn-row">
+            <button type="submit" id="btn-geetest-sms" class="btn-primary">1. 完成滑块验证并发送短信</button>
+            <button type="button" id="btn-geetest-reload" class="btn-ghost" hidden>重新加载滑块</button>
+          </div>
+        </form>
+
+        <form id="sms-complete-form" method="POST" action="/api/auth/sms/complete" style="margin-block-start: 1.25rem;" hidden>
+          <div class="grid-2">
+            <div class="field">
+              <label for="sms-code">短信验证码 <span aria-hidden="true">*</span></label>
+              <input type="text" id="sms-code" name="verification_code" required pattern="[A-Za-z0-9]{4,12}" inputmode="numeric" autocomplete="one-time-code" autocorrect="off" autocapitalize="none" spellcheck="false" data-error="sms-code-err">
+              <div id="sms-code-err" class="error-msg">请输入收到的短信验证码。</div>
+            </div>
+            <div class="field">
+              <label for="sms-password">设置站内管理密码（8-64 位） <span aria-hidden="true">*</span></label>
+              <div class="password-wrap">
+                <input type="password" id="sms-password" name="password" required minlength="8" maxlength="64" autocomplete="new-password" data-error="sms-pw-err">
+                <button type="button" class="toggle-pw-btn" data-target="sms-password" aria-pressed="false" aria-label="显示密码">显示</button>
+              </div>
+              <div id="sms-pw-err" class="error-msg">密码须为 8-64 个字符且首尾无空白。</div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label for="sms-window">每日执行时段</label>
+              <select id="sms-window" name="schedule_window">
+                <option value="early_morning">早间错峰（06:30–08:30）</option>
+                <option value="morning">上午错峰（08:30–10:30）</option>
+                <option value="noon">午间错峰（11:30–13:30）</option>
+                <option value="custom" hidden>自定义精确时刻（自部署模式）</option>
+              </select>
+            </div>
+            <div id="sms-custom-time-wrap" class="field" hidden>
+              <label for="sms-custom-hhmm">自定义时刻（HH:MM）</label>
+              <input type="text" id="sms-custom-hhmm" name="custom_hhmm" pattern="([01]\d|2[0-3]):[0-5]\d" placeholder="07:30">
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label class="check-row">
+                <input type="checkbox" id="sms-do-share" name="do_share" checked>
+                <span>启用每日自动分享帖子任务</span>
+              </label>
+            </div>
+            <div class="field">
+              <label for="sms-energy-delay">签到后积分查询等待（秒）</label>
+              <input type="text" id="sms-energy-delay" name="energy_delay_sec" inputmode="numeric" value="5" pattern="\d{1,3}">
+            </div>
+          </div>
+
+          <button type="submit" id="btn-sms-complete" class="btn-primary">2. 提交验证并开启托管</button>
+        </form>
+      </div>
+
+      <!-- Tab 2: 迁移 JSON 导入 -->
+      <div id="panel-json" class="tab-panel" role="tabpanel" aria-labelledby="tab-json" hidden>
+        <form id="import-json-form" method="POST" action="/api/auth/import-json">
+          <div id="json-invite-wrap" class="field">
+            <label for="json-invite-code">邀请码</label>
+            <input type="text" id="json-invite-code" name="invite_code" maxlength="64" autocorrect="off" autocapitalize="none" spellcheck="false">
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label for="json-username">站内登录用户名（4-32 位字母/数字/_/-） <span aria-hidden="true">*</span></label>
+              <input type="text" id="json-username" name="username" required pattern="[A-Za-z0-9_-]{4,32}" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" data-error="json-user-err">
+              <div id="json-user-err" class="error-msg">须为 4-32 位字母、数字、下划线或短横线。</div>
+            </div>
+            <div class="field">
+              <label for="json-password">设置站内管理密码（8-64 位） <span aria-hidden="true">*</span></label>
+              <div class="password-wrap">
+                <input type="password" id="json-password" name="password" required minlength="8" maxlength="64" autocomplete="new-password" data-error="json-pw-err">
+                <button type="button" class="toggle-pw-btn" data-target="json-password" aria-pressed="false" aria-label="显示密码">显示</button>
+              </div>
+              <div id="json-pw-err" class="error-msg">密码须为 8-64 个字符。</div>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="json-raw">粘贴迁移 JSON（必须包含 refreshToken 与 deviceId） <span aria-hidden="true">*</span></label>
+            <textarea id="json-raw" name="raw_json" required placeholder='{"refreshToken": "...", "deviceId": "..."}'></textarea>
+            <span class="hint">仅支持含长效 refreshToken 与 deviceId 的迁移 JSON，拒绝仅含短期静态 token；可选同时带入 doShare 与推送渠道配置。</span>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label for="json-window">每日执行时段</label>
+              <select id="json-window" name="schedule_window">
+                <option value="early_morning">早间错峰（06:30–08:30）</option>
+                <option value="morning">上午错峰（08:30–10:30）</option>
+                <option value="noon">午间错峰（11:30–13:30）</option>
+                <option value="custom" hidden>自定义精确时刻（自部署模式）</option>
+              </select>
+            </div>
+            <div id="json-custom-time-wrap" class="field" hidden>
+              <label for="json-custom-hhmm">自定义时刻（HH:MM）</label>
+              <input type="text" id="json-custom-hhmm" name="custom_hhmm" pattern="([01]\d|2[0-3]):[0-5]\d" placeholder="07:30">
+            </div>
+          </div>
+
+          <div class="field">
+            <label class="check-row">
+              <input type="checkbox" id="json-legal-accept" name="legal_accepted" required>
+              <span>我已阅读并同意全部 4 项合规条款，且已知晓单设备互斥顶号风险</span>
+            </label>
+          </div>
+
+          <button type="submit" class="btn-primary">在线核验凭据并导入托管</button>
+        </form>
+      </div>
+
+      <!-- Tab 3: 已有账号密码登录 -->
+      <div id="panel-login" class="tab-panel" role="tabpanel" aria-labelledby="tab-login" hidden>
+        <form id="login-form" method="POST" action="/api/auth/login">
+          <div class="field">
+            <label for="login-identifier">手机号或站内用户名 <span aria-hidden="true">*</span></label>
+            <input type="text" id="login-identifier" name="identifier" required autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false">
+          </div>
+          <div class="field">
+            <label for="login-password">站内管理密码 <span aria-hidden="true">*</span></label>
+            <div class="password-wrap">
+              <input type="password" id="login-password" name="password" required autocomplete="current-password">
+              <button type="button" class="toggle-pw-btn" data-target="login-password" aria-pressed="false" aria-label="显示密码">显示</button>
+            </div>
+          </div>
+          <div class="btn-row">
+            <button type="submit" class="btn-primary">登录个人控制台</button>
+            <button type="button" id="btn-goto-reset" class="btn-ghost">忘记密码 / 被顶下线？短信重置</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- 已登录：车友个人仪表盘 -->
+    <section id="dashboard-section" hidden aria-label="个人托管控制台">
+      <div class="card">
+        <div class="topbar" style="padding: 0; border: 0; background: transparent; margin-block-end: 0.9rem;">
+          <div>
+            <h2 id="dash-label" style="margin: 0;">--</h2>
+            <p class="subtitle">预计每日北京时间 <strong id="dash-estimated-time">--:--</strong> 左右自动执行</p>
+          </div>
+          <div class="btn-row">
+            <span id="dash-status-pill" class="pill">--</span>
+            <button type="button" id="btn-logout" class="btn-sm btn-ghost">退出登录</button>
+          </div>
+        </div>
+
+        <div id="dash-auth-invalid-alert" class="alert alert-danger" style="margin-block-end: 0.9rem;" hidden>
+          <span class="alert-title">领克登录态已失效（可能已被官方 App 顶下线）</span>
+          <span id="dash-auth-invalid-reason">请展开下方「重新绑定迁移 JSON」或退出后使用短信找回恢复凭据。</span>
+        </div>
+
+        <div id="dash-legal-banner" class="alert alert-warning" style="margin-block-end: 0.9rem;" hidden>
+          <span class="alert-title">合规声明已更新，请重新确认</span>
+          <span>后台定时签到仍照常运行；确认新版条款后可解锁全部操作与导出功能，或直接前往页面底部注销销毁账号。</span>
+          <div class="btn-row" style="margin-block-start: 0.5rem;">
+            <button type="button" id="btn-reopen-legal" class="btn-sm btn-primary">阅读并确认新版条款</button>
+          </div>
+        </div>
+
+        <div class="stats-grid" style="margin-block-end: 1rem;">
+          <div class="stat-box">
+            <span class="stat-label">最近成功日期</span>
+            <span id="stat-last-success" class="stat-value">--</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">能量体积分</span>
+            <span id="stat-point" class="stat-value">--</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">成长等级 / 值</span>
+            <span id="stat-growth" class="stat-value">--</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">连续签到</span>
+            <span id="stat-continue" class="stat-value">--</span>
+          </div>
+        </div>
+
+        <div class="toolbar">
+          <button type="button" id="btn-run-now" class="btn-primary">立即执行一次</button>
+          <button type="button" id="btn-status-check">只读查状态</button>
+          <button type="button" id="btn-test-notify">测试推送</button>
+          <button type="button" id="btn-clear-lock">清除今日锁</button>
+          <button type="button" id="btn-toggle-pause">暂停定时</button>
+        </div>
+
+        <div id="action-result-box" class="alert" style="margin-block-start: 0.9rem;" hidden></div>
+      </div>
+
+      <div class="card" style="margin-block-start: 1rem;">
+        <h2>运行偏好与推送配置</h2>
+        <form id="settings-form" method="POST" action="/api/account/settings">
+          <div class="grid-2">
+            <div class="field">
+              <label for="set-window">每日错峰窗口</label>
+              <select id="set-window" name="schedule_window">
+                <option value="early_morning">早间错峰（06:30–08:30）</option>
+                <option value="morning">上午错峰（08:30–10:30）</option>
+                <option value="noon">午间错峰（11:30–13:30）</option>
+                <option value="custom" hidden>自定义精确时刻（自部署模式）</option>
+              </select>
+            </div>
+            <div id="set-custom-time-wrap" class="field" hidden>
+              <label for="set-custom-hhmm">自定义时刻（HH:MM）</label>
+              <input type="text" id="set-custom-hhmm" name="custom_hhmm" pattern="([01]\d|2[0-3]):[0-5]\d" placeholder="07:30">
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label class="check-row">
+                <input type="checkbox" id="set-do-share" name="do_share">
+                <span>自动完成每日帖子分享</span>
+              </label>
+            </div>
+            <div class="field">
+              <label for="set-energy-delay">积分复查延迟（0–300 秒）</label>
+              <input type="text" id="set-energy-delay" name="energy_delay_sec" inputmode="numeric" pattern="\d{1,3}">
+            </div>
+          </div>
+
+          <details class="panel-details" style="margin-block-end: 1rem;">
+            <summary>
+              <span>推送渠道配置（密文不回传，留空则保留原配置）</span>
+              <span id="notify-summary-pills" class="hint"></span>
+            </summary>
+
+            <div class="field">
+              <div class="btn-row" style="justify-content: space-between;">
+                <label for="set-bark-key">Bark Key（状态：<span id="badge-ch-bark">--</span>）</label>
+                <button type="button" class="btn-sm btn-ghost clear-channel-btn" data-channel="bark">清空 Bark</button>
+              </div>
+              <input type="text" id="set-bark-key" name="bark_key" placeholder="留空不修改；输入新 Bark Key 以覆盖" autocorrect="off" autocapitalize="none" spellcheck="false">
+            </div>
+
+            <div class="grid-2">
+              <div class="field">
+                <label for="set-bark-group">Bark 分组</label>
+                <input type="text" id="set-bark-group" name="bark_group" maxlength="64">
+              </div>
+              <div class="field">
+                <label for="set-bark-method">Bark 请求方式</label>
+                <select id="set-bark-method" name="bark_method">
+                  <option value="get">GET（默认兼容）</option>
+                  <option value="post">POST（JSON）</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div class="field">
+                <label for="set-bark-ttl">Bark 消息保留时间 TTL（秒）</label>
+                <input type="text" id="set-bark-ttl" name="bark_ttl" inputmode="numeric" pattern="\d{1,5}">
+              </div>
+              <div class="field">
+                <label for="set-bark-icon">Bark 图标 URL（可选 HTTPS 公网地址）</label>
+                <input type="url" id="set-bark-icon" name="bark_icon" placeholder="留空不覆盖" autocorrect="off" autocapitalize="none" spellcheck="false">
+              </div>
+            </div>
+
+            <div class="field">
+              <div class="btn-row" style="justify-content: space-between;">
+                <label for="set-feishu">飞书 Webhook（状态：<span id="badge-ch-feishu">--</span>）</label>
+                <button type="button" class="btn-sm btn-ghost clear-channel-btn" data-channel="feishu">清空飞书</button>
+              </div>
+              <input type="url" id="set-feishu" name="feishu_webhook" placeholder="留空不修改；仅允许 open.feishu.cn / open.larksuite.com" autocorrect="off" autocapitalize="none" spellcheck="false">
+            </div>
+
+            <div class="field">
+              <div class="btn-row" style="justify-content: space-between;">
+                <label for="set-dingtalk">钉钉 Webhook（状态：<span id="badge-ch-dingtalk">--</span>）</label>
+                <button type="button" class="btn-sm btn-ghost clear-channel-btn" data-channel="dingtalk">清空钉钉</button>
+              </div>
+              <input type="url" id="set-dingtalk" name="dingtalk_webhook" placeholder="留空不修改；仅允许 oapi.dingtalk.com" autocorrect="off" autocapitalize="none" spellcheck="false">
+            </div>
+
+            <div class="field">
+              <div class="btn-row" style="justify-content: space-between;">
+                <label for="set-wecom">企业微信 Webhook（状态：<span id="badge-ch-wecom">--</span>）</label>
+                <button type="button" class="btn-sm btn-ghost clear-channel-btn" data-channel="wecom">清空企业微信</button>
+              </div>
+              <input type="url" id="set-wecom" name="wecom_webhook" placeholder="留空不修改；仅允许 qyapi.weixin.qq.com" autocorrect="off" autocapitalize="none" spellcheck="false">
+            </div>
+          </details>
+
+          <button type="submit" class="btn-primary">保存配置</button>
+        </form>
+      </div>
+
+      <div class="card" style="margin-block-start: 1rem;">
+        <h2>凭据恢复与密码安全</h2>
+        <div style="display: flex; flex-direction: column; gap: 0.75rem;">
+          <details id="rebind-details" class="panel-details">
+            <summary>重新绑定迁移 JSON（同一领克账号无缝覆盖续命）</summary>
+            <form id="rebind-form" method="POST" action="/api/account/rebind-json">
+              <div class="field">
+                <label for="rebind-json-input">新迁移 JSON</label>
+                <textarea id="rebind-json-input" name="raw_json" required placeholder='{"refreshToken": "...", "deviceId": "..."}'></textarea>
+              </div>
+              <button type="submit" class="btn-primary">校验并重新绑定凭据</button>
+            </form>
+          </details>
+
+          <details class="panel-details">
+            <summary>修改站内管理密码（将立即作废全部历史登录设备 Cookie）</summary>
+            <form id="change-pw-form" method="POST" action="/api/account/password">
+              <div class="grid-2">
+                <div class="field">
+                  <label for="pw-old">当前密码</label>
+                  <input type="password" id="pw-old" name="old_password" required autocomplete="current-password">
+                </div>
+                <div class="field">
+                  <label for="pw-new">新密码（8–64 位）</label>
+                  <input type="password" id="pw-new" name="new_password" required minlength="8" maxlength="64" autocomplete="new-password">
+                </div>
+              </div>
+              <button type="submit">确认修改密码</button>
+            </form>
+          </details>
+        </div>
+      </div>
+
+      <div class="card" style="margin-block-start: 1rem;">
+        <div class="btn-row" style="justify-content: space-between; margin-block-end: 0.75rem;">
+          <h2 style="margin: 0;">最近 30 次脱敏运行日志</h2>
+          <button type="button" id="btn-refresh-logs" class="btn-sm">刷新日志</button>
+        </div>
+        <div tabindex="0" role="region" aria-labelledby="logs-caption" class="table-wrapper">
+          <table class="responsive-table">
+            <caption id="logs-caption">每账号滚动保留最近 30 条执行记录（已脱敏）</caption>
+            <thead>
+              <tr>
+                <th>业务日期</th>
+                <th>来源</th>
+                <th>结果</th>
+                <th>签到/分享</th>
+                <th>积分变化</th>
+                <th>连签</th>
+                <th>摘要</th>
+                <th>执行时间</th>
+              </tr>
+            </thead>
+            <tbody id="logs-tbody">
+              <tr><td colspan="8" class="muted">暂无执行记录</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card card-danger" style="margin-block-start: 1rem;">
+        <h2>数据导出与一键彻底销毁</h2>
+        <p class="muted">
+          导出仅包含您自己的领克 refreshToken / deviceId 与推送配置（绝不含服务端应用签名密钥）。执行一键销毁将在单事务中覆写清空密文并永久删除账号与全部运行日志，释放名额且不可恢复。
+        </p>
+        <div class="btn-row">
+          <button type="button" id="btn-open-export">导出迁移 JSON（二次验密）</button>
+          <button type="button" id="btn-open-destroy" class="btn-danger">一键物理彻底销毁账号</button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- 合规声明弹窗 -->
+  <dialog id="legal-dialog" aria-labelledby="legal-dialog-title">
+    <div class="dialog-body">
+      <h1 id="legal-dialog-title" style="font-size: 1.25rem;">使用前请仔细阅读合规声明与风险提示</h1>
+      <p class="subtitle">声明版本：<code id="modal-legal-version">--</code></p>
+      <div id="modal-legal-sections" style="display: flex; flex-direction: column; gap: 0.75rem;"></div>
+      <label class="check-row">
+        <input type="checkbox" id="modal-legal-checkbox">
+        <span>我已完整阅读并充分理解以上全部 4 项条款与单设备互斥登录风险</span>
+      </label>
+      <div class="btn-row" style="justify-content: flex-end;">
+        <button type="button" id="btn-legal-dismiss" class="btn-ghost">暂不确认</button>
+        <button type="button" id="btn-legal-confirm" class="btn-primary" disabled>确认并同意</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- 导出 / 物理销毁二次验密弹窗 -->
+  <dialog id="confirm-dialog" aria-labelledby="confirm-dialog-title">
+    <div class="dialog-body">
+      <h1 id="confirm-dialog-title" style="font-size: 1.2rem;">操作确认</h1>
+      <p id="confirm-dialog-desc" class="muted"></p>
+      <form id="confirm-dialog-form" method="POST">
+        <div class="field">
+          <label for="confirm-password">请输入站内管理密码以继续</label>
+          <input type="password" id="confirm-password" name="password" required autocomplete="current-password">
+        </div>
+        <div id="export-result-wrap" class="field" hidden>
+          <label for="export-json-output">已导出的迁移 JSON（请妥善保管）</label>
+          <textarea id="export-json-output" readonly rows="6"></textarea>
+          <div class="btn-row">
+            <button type="button" id="btn-copy-export" class="btn-sm btn-primary">一键复制 JSON</button>
+          </div>
+        </div>
+        <div id="confirm-dialog-error" class="alert alert-danger" hidden></div>
+        <div class="btn-row" style="justify-content: flex-end;">
+          <button type="button" id="btn-confirm-cancel" autofocus>取消</button>
+          <button type="submit" id="btn-confirm-submit" class="btn-primary">确认提交</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+</body>
+</html>

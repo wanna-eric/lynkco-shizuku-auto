@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>管理员控制台 · Lynk &amp; Co 自动签到服务</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/admin.js" defer></script>
+</head>
+<body>
+  <div id="admin-live-announcer" class="visually-hidden" aria-live="polite"></div>
+
+  <div class="page-shell">
+    <header class="topbar">
+      <div class="topbar-brand">
+        <h1>管理员控制台（零明文模式）</h1>
+        <p class="subtitle">应用签名密钥提取 · 邀请码管理 · 全局熔断恢复 · 脱敏运行健康度</p>
+      </div>
+      <div class="meta-pills">
+        <a href="/" class="btn btn-sm btn-ghost">返回车友端</a>
+        <button type="button" id="btn-admin-logout" class="btn-sm btn-ghost" hidden>退出管理会话</button>
+      </div>
+    </header>
+
+    <div id="admin-toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <section id="admin-login-section" class="card" aria-label="管理员登录">
+      <h2>管理员身份验证</h2>
+      <p class="muted">请输入实例环境变量配置的 <code>SERVER_ADMIN_TOKEN</code>。连续错误 5 次将触发 15 分钟 IP 锁定。</p>
+      <form id="admin-login-form" method="POST" action="/api/admin/login">
+        <div class="field">
+          <label for="admin-token-input">管理员令牌（SERVER_ADMIN_TOKEN）</label>
+          <div class="password-wrap">
+            <input type="password" id="admin-token-input" name="token" required autocomplete="current-password">
+            <button type="button" class="toggle-pw-btn" data-target="admin-token-input" aria-pressed="false" aria-label="显示令牌">显示</button>
+          </div>
+        </div>
+        <button type="submit" class="btn-primary">登录管理后台</button>
+      </form>
+    </section>
+
+    <section id="admin-dashboard-section" hidden aria-label="系统监控与运维控制台">
+      <div id="circuit-banner" class="alert alert-danger" style="margin-block-end: 1rem;" hidden>
+        <span class="alert-title">全局熔断 / 调度已暂停</span>
+        <p id="circuit-reason-text" style="margin: 0.25rem 0 0.6rem;"></p>
+        <button type="button" id="btn-resume-scheduler" class="btn-primary btn-sm">清空熔断原因并立即恢复调度</button>
+      </div>
+
+      <div class="card">
+        <div class="btn-row" style="justify-content: space-between; margin-block-end: 0.85rem;">
+          <h2 style="margin: 0;">运行总览（北京时间 <span id="ov-date">--</span>）</h2>
+          <button type="button" id="btn-refresh-overview" class="btn-sm">刷新数据</button>
+        </div>
+        <div class="stats-grid">
+          <div class="stat-box">
+            <span class="stat-label">托管名额（已用 / 上限）</span>
+            <span id="ov-quota" class="stat-value">--</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">今日成功</span>
+            <span id="ov-today-ok" class="stat-value">--</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">今日部分失败 / 失败</span>
+            <span id="ov-today-fail" class="stat-value">--</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">待重登（auth_invalid）</span>
+            <span id="ov-auth-invalid" class="stat-value">--</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">调度器状态</span>
+            <span id="ov-scheduler" class="stat-value">--</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">应用签名密钥</span>
+            <span id="ov-secrets" class="stat-value">--</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-block-start: 1rem;">
+        <h2>领克应用级签名密钥管理（AES-256-GCM 加密存库）</h2>
+        <p id="secrets-meta-line" class="muted">状态加载中…</p>
+        <div class="btn-row" style="margin-block-end: 0.9rem;">
+          <button type="button" id="btn-refresh-cdn" class="btn-primary">一键从领克官方 CDN 切片提取</button>
+        </div>
+
+        <details class="panel-details">
+          <summary>手动导入 / 覆盖 LYNKCO_APP_SECRETS（JSON 或分字段）</summary>
+          <form id="manual-secrets-form" method="POST" action="/api/admin/secrets/manual">
+            <div class="field">
+              <label for="sec-raw-json">完整 JSON（可选，优先级低于下方单独输入框）</label>
+              <textarea id="sec-raw-json" name="raw_json" placeholder='{"nativeAppKey": "...", "nativeAppSecret": "..."}'></textarea>
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <label for="sec-key">nativeAppKey</label>
+                <input type="text" id="sec-key" name="nativeAppKey" autocorrect="off" autocapitalize="none" spellcheck="false">
+              </div>
+              <div class="field">
+                <label for="sec-secret">nativeAppSecret</label>
+                <input type="password" id="sec-secret" name="nativeAppSecret" autocomplete="off">
+              </div>
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <label for="sec-native-code">nativeAppCode（可选）</label>
+                <input type="password" id="sec-native-code" name="nativeAppCode" autocomplete="off">
+              </div>
+              <div class="field">
+                <label for="sec-login-code">loginAppCode（可选）</label>
+                <input type="password" id="sec-login-code" name="loginAppCode" autocomplete="off">
+              </div>
+            </div>
+            <button type="submit" class="btn-primary">加密保存应用密钥</button>
+          </form>
+        </details>
+      </div>
+
+      <div class="card" style="margin-block-start: 1rem;">
+        <h2>站点配额、公告与调度设置</h2>
+        <form id="admin-settings-form" method="POST" action="/api/admin/settings">
+          <div class="grid-2">
+            <div class="field">
+              <label for="adm-max-accounts">最大托管账号上限</label>
+              <input type="text" id="adm-max-accounts" name="max_accounts" inputmode="numeric" required pattern="\d{1,5}">
+            </div>
+            <div class="field">
+              <label class="check-row" style="margin-block-start: 1.35rem;">
+                <input type="checkbox" id="adm-require-invite" name="require_invite_code">
+                <span id="adm-invite-lock-label">注册强制要求邀请码</span>
+              </label>
+              <label class="check-row">
+                <input type="checkbox" id="adm-scheduler-paused" name="scheduler_paused">
+                <span>暂停全站后台定时调度</span>
+              </label>
+            </div>
+          </div>
+          <div class="field">
+            <label for="adm-announcement">首页顶部公告（留空隐藏）</label>
+            <textarea id="adm-announcement" name="announcement" rows="3" maxlength="2000"></textarea>
+          </div>
+          <button type="submit" class="btn-primary">保存系统设置</button>
+        </form>
+      </div>
+
+      <div class="card" style="margin-block-start: 1rem;">
+        <h2>邀请码管理</h2>
+        <form id="create-invite-form" method="POST" action="/api/admin/invites" style="margin-block-end: 1rem;">
+          <div class="grid-2">
+            <div class="field">
+              <label for="inv-code">自定义邀请码（留空自动生成）</label>
+              <input type="text" id="inv-code" name="code" pattern="[A-Za-z0-9_-]{4,64}" autocorrect="off" autocapitalize="none" spellcheck="false">
+            </div>
+            <div class="field">
+              <label for="inv-note">备注（如：车友群批次 A）</label>
+              <input type="text" id="inv-note" name="note" maxlength="200">
+            </div>
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label for="inv-max-uses">最大使用次数</label>
+              <input type="text" id="inv-max-uses" name="max_uses" inputmode="numeric" value="1" required pattern="\d{1,5}">
+            </div>
+            <div class="field">
+              <label for="inv-expires-days">有效天数（留空永不过期）</label>
+              <input type="text" id="inv-expires-days" name="expires_in_days" inputmode="numeric" pattern="\d{1,4}">
+            </div>
+          </div>
+          <button type="submit" class="btn-primary">生成邀请码</button>
+        </form>
+
+        <div tabindex="0" role="region" aria-labelledby="invites-caption" class="table-wrapper">
+          <table class="responsive-table">
+            <caption id="invites-caption">邀请码列表</caption>
+            <thead>
+              <tr>
+                <th>邀请码</th>
+                <th>备注</th>
+                <th>余量</th>
+                <th>状态</th>
+                <th>过期时间</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="invites-tbody">
+              <tr><td colspan="6" class="muted">暂无邀请码</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card" style="margin-block-start: 1rem;">
+        <div class="btn-row" style="justify-content: space-between; margin-block-end: 0.75rem;">
+          <h2 style="margin: 0;">托管账号健康度列表（严格零明文）</h2>
+          <button type="button" id="btn-refresh-accounts" class="btn-sm">刷新列表</button>
+        </div>
+        <div tabindex="0" role="region" aria-labelledby="accounts-caption" class="table-wrapper">
+          <table class="responsive-table">
+            <caption id="accounts-caption">仅展示脱敏标签、状态、时段与最近执行状态</caption>
+            <thead>
+              <tr>
+                <th>脱敏标识</th>
+                <th>接入方式</th>
+                <th>状态</th>
+                <th>错峰时段</th>
+                <th>最近成功</th>
+                <th>积分 / 连签</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="accounts-tbody">
+              <tr><td colspan="7" class="muted">暂无托管账号</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <dialog id="admin-confirm-dialog" aria-labelledby="admin-confirm-title">
+    <div class="dialog-body">
+      <h1 id="admin-confirm-title" style="font-size: 1.2rem;">危险操作确认</h1>
+      <p id="admin-confirm-desc" class="muted"></p>
+      <div class="btn-row" style="justify-content: flex-end;">
+        <button type="button" id="btn-adm-cancel" autofocus>取消</button>
+        <button type="button" id="btn-adm-confirm" class="btn-danger">确认删除</button>
+      </div>
+    </div>
+  </dialog>
+</body>
+</html>

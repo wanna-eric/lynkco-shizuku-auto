@@ -1,0 +1,72 @@
+# -*- coding: utf-8 -*-
+"""公开元信息与容器健康检查路由。"""
+from __future__ import annotations
+
+import sqlite3
+from typing import Any
+
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
+
+from server.legal import get_legal_document
+
+router = APIRouter(prefix="/api", tags=["public"])
+
+
+def _is_truthy(raw: str) -> bool:
+    return str(raw or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+@router.get("/public/info")
+def get_public_info(request: Request) -> dict[str, Any]:
+    """返回站点运行模式、名额余量、密钥就绪态、公告与合规条款全文。"""
+    st = request.app.state
+    with st.db.connect() as conn:
+        accounts_count = int(conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0])
+        max_accounts = st.auth_svc.get_max_accounts(conn=conn)
+        scheduler_paused = _is_truthy(st.db.get_setting("scheduler_paused", "0", conn=conn))
+        announcement = st.db.get_setting("announcement", "", conn=conn)
+
+    secrets_status = st.secrets_svc.get_status()
+    return {
+        "run_mode": st.config.run_mode,
+        "require_invite_code": st.auth_svc.is_invite_required(),
+        "accounts_count": accounts_count,
+        "max_accounts": max_accounts,
+        "remaining_slots": max(0, max_accounts - accounts_count),
+        "secrets_ready": bool(secrets_status.get("configured")),
+        "scheduler_paused": scheduler_paused,
+        "announcement": announcement,
+        "legal": get_legal_document(),
+        "allow_custom_time": st.config.run_mode == "self_hosted",
+        "manual_cooldown_sec": st.config.manual_cooldown_sec,
+        "manual_daily_limit": st.config.manual_daily_limit,
+    }
+
+
+@router.get("/health")
+def get_health(request: Request) -> JSONResponse:
+    """检查 SQLite 可读性与后台调度器状态。"""
+    st = request.app.state
+    try:
+        with st.db.connect() as conn:
+            conn.execute("SELECT 1").fetchone()
+            scheduler_paused = _is_truthy(st.db.get_setting("scheduler_paused", "0", conn=conn))
+    except sqlite3.Error:
+        return JSONResponse(
+            status_code=503,
+            content={"ok": False, "db_ok": False, "error": "database_unavailable"},
+        )
+
+    secrets_ready = bool(st.secrets_svc.get_status().get("configured"))
+    return JSONResponse(
+        status_code=200,
+        content={
+            "ok": True,
+            "db_ok": True,
+            "run_mode": st.config.run_mode,
+            "scheduler_running": st.scheduler.is_running(),
+            "scheduler_paused": scheduler_paused,
+            "secrets_ready": secrets_ready,
+        },
+    )
