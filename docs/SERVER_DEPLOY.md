@@ -62,6 +62,8 @@ chown -R 10001:10001 data
 ### 第 4 步：构建并启动容器
 ```bash
 docker compose up -d --build
+# 国内云服务器如拉取 PyPI 较慢，可改用国内镜像源加速构建：
+# PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ docker compose up -d --build
 ```
 
 验证容器与健康检查状态：
@@ -172,6 +174,8 @@ docker compose up -d
 ```bash
 git pull --ff-only
 docker compose up -d --build
+# 国内云服务器如拉取 PyPI 较慢，可改用国内镜像源加速构建：
+# PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ docker compose up -d --build
 ```
 
 ---

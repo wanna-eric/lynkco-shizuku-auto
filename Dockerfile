@@ -11,8 +11,10 @@ RUN groupadd --gid 10001 appuser \
     && mkdir -p /app/data \
     && chown -R appuser:appuser /app
 
+ARG PIP_INDEX_URL=https://pypi.org/simple
+
 COPY requirements-server.txt ./
-RUN pip install --no-cache-dir -r requirements-server.txt
+RUN pip install --no-cache-dir --default-timeout=120 -i "${PIP_INDEX_URL}" -r requirements-server.txt
 
 COPY src/__init__.py ./src/__init__.py
 COPY src/lynkco/ ./src/lynkco/
