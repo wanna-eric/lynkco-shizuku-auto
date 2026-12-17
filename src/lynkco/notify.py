@@ -7,7 +7,7 @@ Bark 默认使用 GET 模式对齐 `https://api.day.app/<key>/<title>/<body>?gro
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable, Mapping
 from urllib.parse import quote
 
 from loguru import logger
@@ -79,18 +79,26 @@ def _get_json(
     params: dict[str, Any] | None = None,
     session: requests.Session | None = None,
 ) -> dict[str, Any]:
+    created_session = session is None
     sess = session if session is not None else requests.Session()
-    sess.trust_env = False
-    response = sess.get(
-        url,
-        params=params,
-        timeout=(BARK_CONNECT_TIMEOUT, BARK_READ_TIMEOUT),
-    )
-    response.raise_for_status()
     try:
-        return response.json()
-    except ValueError:
-        return {"status_code": response.status_code}
+        sess.trust_env = False
+        response = sess.get(
+            url,
+            params=params,
+            timeout=(BARK_CONNECT_TIMEOUT, BARK_READ_TIMEOUT),
+            allow_redirects=False,
+        )
+        if isinstance(response.status_code, int) and 300 <= response.status_code < 400:
+            raise RuntimeError(f"通知请求遭遇重定向拦截（HTTP {response.status_code}）")
+        response.raise_for_status()
+        try:
+            return response.json()
+        except ValueError:
+            return {"status_code": response.status_code}
+    finally:
+        if created_session:
+            sess.close()
 
 
 def _post_json(
@@ -100,20 +108,28 @@ def _post_json(
     params: dict[str, Any] | None = None,
     session: requests.Session | None = None,
 ) -> dict[str, Any]:
+    created_session = session is None
     sess = session if session is not None else requests.Session()
-    sess.trust_env = False
-    response = sess.post(
-        url,
-        params=params,
-        json=payload,
-        headers={"Content-Type": "application/json; charset=utf-8"},
-        timeout=(BARK_CONNECT_TIMEOUT, BARK_READ_TIMEOUT),
-    )
-    response.raise_for_status()
     try:
-        return response.json()
-    except ValueError:
-        return {"status_code": response.status_code}
+        sess.trust_env = False
+        response = sess.post(
+            url,
+            params=params,
+            json=payload,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            timeout=(BARK_CONNECT_TIMEOUT, BARK_READ_TIMEOUT),
+            allow_redirects=False,
+        )
+        if isinstance(response.status_code, int) and 300 <= response.status_code < 400:
+            raise RuntimeError(f"通知请求遭遇重定向拦截（HTTP {response.status_code}）")
+        response.raise_for_status()
+        try:
+            return response.json()
+        except ValueError:
+            return {"status_code": response.status_code}
+    finally:
+        if created_session:
+            sess.close()
 
 
 def _extract_point(energy_resp: dict[str, Any]) -> str:
@@ -227,6 +243,7 @@ def send_bark_notification(
     *,
     ttl: int | str | None = None,
     method: str | None = None,
+    base_url: str | None = None,
     session: requests.Session | None = None,
 ) -> dict[str, Any]:
     """
@@ -242,11 +259,15 @@ def send_bark_notification(
     resolved_group = _resolve_bark_group(group)
     resolved_ttl = _resolve_bark_ttl(ttl)
     resolved_method = _resolve_bark_method(method)
+    resolved_base = (
+        base_url.strip() if isinstance(base_url, str) and base_url.strip() else BARK_DEFAULT_BASE
+    ).rstrip("/")
+    encoded_key = quote(str(key), safe="")
 
     if resolved_method == "get":
         encoded_title = quote(str(title), safe="")
         encoded_body = quote(str(markdown_body), safe="")
-        url = f"{BARK_DEFAULT_BASE}/{key}/{encoded_title}/{encoded_body}"
+        url = f"{resolved_base}/{encoded_key}/{encoded_title}/{encoded_body}"
         params: dict[str, Any] = {"group": resolved_group}
         if resolved_ttl is not None:
             params["ttl"] = str(resolved_ttl)
@@ -258,7 +279,7 @@ def send_bark_notification(
             params["level"] = level
         return _get_json(url, params=params, session=session)
 
-    url = f"{BARK_DEFAULT_BASE}/{key}"
+    url = f"{resolved_base}/{encoded_key}"
     payload: dict[str, Any] = {
         "title": title,
         "markdown": markdown_body,
@@ -343,6 +364,128 @@ def send_feishu_notification(
     return _post_json(url, payload, session=session)
 
 
+def _dispatch_channels(
+    senders: Mapping[str, Callable[[], dict[str, Any]]],
+    *,
+    extra_secrets: tuple[str, ...] = (),
+) -> dict[str, dict[str, Any]]:
+    results: dict[str, dict[str, Any]] = {}
+    for channel, sender in senders.items():
+        try:
+            results[channel] = sender()
+        except Exception as exc:
+            safe_err = redact_text(str(exc), extra_secrets=extra_secrets)
+            logger.warning("{} 推送失败（不影响任务结果）: {}", channel, safe_err)
+            results[channel] = {"skipped": True, "error": safe_err}
+
+    if all(item.get("skipped") for item in results.values()):
+        logger.info("未配置任何通知渠道，已跳过推送。")
+    return results
+
+
+def _clean_cfg_str(value: Any) -> str:
+    if value is None or isinstance(value, bool):
+        return ""
+    return str(value).strip()
+
+
+def send_notifications_for_account(
+    title: str,
+    markdown_body: str,
+    notify_config: Mapping[str, Any],
+    *,
+    bark_base_url: str | None = None,
+    level: str = "active",
+    open_url: str | None = None,
+    session: requests.Session | None = None,
+) -> dict[str, dict[str, Any]]:
+    """
+    多账号隔离推送入口：仅读取 `notify_config` 显式配置，绝不读取环境变量兜底；
+    强制设置 `trust_env=False` 与 `allow_redirects=False`，单渠道失败互不影响。
+    """
+    if session is not None:
+        session.trust_env = False
+
+    cfg = notify_config if isinstance(notify_config, Mapping) else {}
+    bark_key = _clean_cfg_str(cfg.get("barkKey"))
+    feishu_webhook = _clean_cfg_str(cfg.get("feishuWebhook"))
+    dingtalk_webhook = _clean_cfg_str(cfg.get("dingtalkWebhook"))
+    wecom_webhook = _clean_cfg_str(cfg.get("wecomWebhook"))
+
+    extra_secrets = tuple(
+        val for val in (bark_key, feishu_webhook, dingtalk_webhook, wecom_webhook) if val
+    )
+    for secret_val in extra_secrets:
+        register_secret_value(secret_val)
+
+    def _send_bark() -> dict[str, Any]:
+        if not bark_key:
+            return {"skipped": True}
+        bark_group = _clean_cfg_str(cfg.get("barkGroup")) or BARK_DEFAULT_GROUP
+        bark_icon = _clean_cfg_str(cfg.get("barkIcon")) or None
+        bark_method = _clean_cfg_str(cfg.get("barkMethod")) or BARK_DEFAULT_METHOD
+        raw_ttl = cfg.get("barkTtl")
+        is_blank_ttl = raw_ttl is None or (isinstance(raw_ttl, str) and not raw_ttl.strip())
+        bark_ttl: int | str = BARK_DEFAULT_TTL if is_blank_ttl else raw_ttl
+        return send_bark_notification(
+            title,
+            markdown_body,
+            group=bark_group,
+            icon=bark_icon,
+            level=level,
+            bark_key=bark_key,
+            open_url=open_url,
+            ttl=bark_ttl,
+            method=bark_method,
+            base_url=bark_base_url,
+            session=session,
+        )
+
+    senders: dict[str, Callable[[], dict[str, Any]]] = {
+        "bark": _send_bark,
+        "feishu": (
+            (
+                lambda: send_feishu_notification(
+                    title,
+                    markdown_body,
+                    webhook=feishu_webhook,
+                    open_url=open_url,
+                    session=session,
+                )
+            )
+            if feishu_webhook
+            else (lambda: {"skipped": True})
+        ),
+        "dingtalk": (
+            (
+                lambda: send_dingtalk_notification(
+                    title,
+                    markdown_body,
+                    webhook=dingtalk_webhook,
+                    open_url=open_url,
+                    session=session,
+                )
+            )
+            if dingtalk_webhook
+            else (lambda: {"skipped": True})
+        ),
+        "wecom": (
+            (
+                lambda: send_wecom_notification(
+                    title,
+                    markdown_body,
+                    webhook=wecom_webhook,
+                    open_url=open_url,
+                    session=session,
+                )
+            )
+            if wecom_webhook
+            else (lambda: {"skipped": True})
+        ),
+    }
+    return _dispatch_channels(senders, extra_secrets=extra_secrets)
+
+
 def send_notifications(
     title: str,
     markdown_body: str,
@@ -374,15 +517,4 @@ def send_notifications(
             title, markdown_body, open_url=open_url, session=session
         ),
     }
-    results: dict[str, dict[str, Any]] = {}
-    for channel, sender in senders.items():
-        try:
-            results[channel] = sender()
-        except Exception as exc:
-            safe_err = redact_text(str(exc))
-            logger.warning("{} 推送失败（不影响任务结果）: {}", channel, safe_err)
-            results[channel] = {"skipped": True, "error": safe_err}
-
-    if all(item.get("skipped") for item in results.values()):
-        logger.info("未配置任何通知渠道，已跳过推送。")
-    return results
+    return _dispatch_channels(senders)

@@ -16,7 +16,7 @@ import socketserver
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Mapping
 import uuid
 import webbrowser
 
@@ -36,6 +36,7 @@ from .common import (
     load_project_env,
     mask_mobile,
     mask_sensitive,
+    redact_text,
     register_secret_value,
     resolve_credentials,
     save_user_state,
@@ -52,10 +53,82 @@ EP_MOBILE_CODE_LOGIN = "/auth/login/mobileCodeLogin"
 TOKEN_CACHE_SAFETY_MARGIN_SEC = 60
 
 
+def _lookup_explicit_secret(secrets: Mapping[str, Any], spec_name: str) -> str:
+    """从显式传入的 secrets 字典按规范键名（兼容 camelCase 与 UPPER_SNAKE）提取密钥。"""
+    env_var, json_key = common.SECRET_SPECS[spec_name]
+    for candidate in (json_key, spec_name, env_var):
+        raw = secrets.get(candidate)
+        if raw is not None and not isinstance(raw, bool) and str(raw).strip():
+            return str(raw).strip()
+
+    normalized_targets = {
+        json_key.lower(),
+        spec_name.lower(),
+        spec_name.replace("_", "").lower(),
+    }
+    for key, raw in secrets.items():
+        if not isinstance(key, str):
+            continue
+        if key.replace("_", "").lower() in normalized_targets:
+            if raw is not None and not isinstance(raw, bool) and str(raw).strip():
+                return str(raw).strip()
+    return ""
+
+
+def _require_secret(secrets: Mapping[str, str] | None, key_name: str) -> str:
+    """当显式传入 secrets 时只查该字典并登记脱敏，否则回退 common.get_secret。"""
+    if secrets is not None:
+        val = _lookup_explicit_secret(secrets, key_name)
+        if not val:
+            _, json_key = common.SECRET_SPECS[key_name]
+            raise RuntimeError(f"缺少必需的签名密钥 {key_name}（请在 secrets 中提供 {json_key}）")
+        if key_name != "NATIVE_APP_KEY":
+            register_secret_value(val)
+        return val
+    return common.get_secret(key_name)
+
+
+def _resolve_secret_pair(secrets: Mapping[str, str] | None) -> tuple[str, str]:
+    """解析 (nativeAppKey, nativeAppSecret)；secrets 不为 None 时绝不读取环境变量或 state.json。"""
+    return (
+        _require_secret(secrets, "NATIVE_APP_KEY"),
+        _require_secret(secrets, "NATIVE_APP_SECRET"),
+    )
+
+
+def _optional_secret(secrets: Mapping[str, str] | None, key_name: str) -> str:
+    """读取可选密钥（如 NATIVE_APP_CODE / LOGIN_APP_CODE）；缺失时返回空字符串。"""
+    if secrets is not None:
+        val = _lookup_explicit_secret(secrets, key_name)
+        if val and key_name != "NATIVE_APP_KEY":
+            register_secret_value(val)
+        return val
+    try:
+        return common.get_secret(key_name)
+    except RuntimeError:
+        return ""
+
+
+def _build_client_native_headers(
+    *,
+    device_id: str | None,
+    secrets: Mapping[str, str] | None,
+    token: str | None = None,
+) -> dict[str, str]:
+    """构造原生设备请求头；显式传入 secrets 且未指定 device_id 时不回退读取全局状态。"""
+    if secrets is None or (device_id and device_id.strip()):
+        return build_native_app_headers(device_id=device_id, token=token)
+    headers = build_native_app_headers(device_id="_", token=token)
+    headers["gl_dev_id"] = ""
+    return headers
+
+
 def get_user_info(
     token: str,
     device_id: str,
     session: requests.Session | None = None,
+    *,
+    secrets: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """通过原生接口查询当前账号标识。"""
     if not isinstance(token, str) or not token.strip():
@@ -68,12 +141,15 @@ def get_user_info(
         cleaned_token = f"bearer{cleaned_token}"
     register_secret_value(cleaned_token)
 
+    app_key, app_secret = _resolve_secret_pair(secrets)
     headers = build_ios_signature(
         "GET",
         USER_INFO_PATH,
         token=cleaned_token,
         accept="application/json",
         content_type="application/json; charset=UTF-8",
+        app_key=app_key,
+        app_secret=app_secret,
     )
     headers.update(build_native_app_headers(device_id=device_id.strip(), token=cleaned_token))
 
@@ -130,8 +206,12 @@ def refresh_token_by_appcode(
     refresh_token_value: str,
     device_id: str,
     session: requests.Session | None = None,
+    *,
+    secrets: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """方案一（优先）：使用 AppCode 静态认证续期 token。"""
+    register_secret_value(refresh_token_value)
+    app_code = _require_secret(secrets, "NATIVE_APP_CODE")
     query = {
         "refreshToken": refresh_token_value,
         "deviceId": device_id,
@@ -139,13 +219,13 @@ def refresh_token_by_appcode(
         "appVersion": APP_VERSION,
     }
     headers = {
-        "Authorization": f"APPCODE {common.get_secret('NATIVE_APP_CODE')}",
+        "Authorization": f"APPCODE {app_code}",
         "accept": "application/json",
         "content-type": "application/json; charset=UTF-8",
         "token": "",
         "x-ca-version": "1",
     }
-    headers.update(build_native_app_headers(device_id=device_id))
+    headers.update(_build_client_native_headers(device_id=device_id, secrets=secrets))
 
     sess = session if session is not None else requests.Session()
     resp = sess.get(
@@ -162,14 +242,25 @@ def refresh_token_by_signature(
     refresh_token_value: str,
     device_id: str,
     session: requests.Session | None = None,
+    *,
+    secrets: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """方案二（兜底）：使用 AppKey/AppSecret HMAC 签名认证续期 token。"""
+    register_secret_value(refresh_token_value)
+    app_key, app_secret = _resolve_secret_pair(secrets)
     query = {"deviceId": device_id, "refreshToken": refresh_token_value}
-    headers = build_ios_signature("GET", EP_REFRESH, query=query, token="")
+    headers = build_ios_signature(
+        "GET",
+        EP_REFRESH,
+        query=query,
+        token="",
+        app_key=app_key,
+        app_secret=app_secret,
+    )
     headers["ca_version"] = "1"
     headers["x-requiretoken"] = "false"
     headers["oauth"] = "false"
-    headers.update(build_native_app_headers(device_id=device_id))
+    headers.update(_build_client_native_headers(device_id=device_id, secrets=secrets))
 
     sess = session if session is not None else requests.Session()
     resp = sess.get(
@@ -186,19 +277,32 @@ def refresh_token(
     refresh_token_value: str,
     device_id: str,
     session: requests.Session | None = None,
+    *,
+    secrets: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """依次尝试 AppCode 静态认证、HMAC 签名认证换取新 token。"""
-    try:
-        return refresh_token_by_appcode(refresh_token_value, device_id, session=session)
-    except Exception as exc_appcode:
-        logger.warning("AppCode 续期方案失败，尝试回退 HMAC 签名方案: {}", exc_appcode)
+    """依次尝试 AppCode 静态认证（若配置）与 HMAC 签名认证换取新 token。"""
+    native_app_code = _optional_secret(secrets, "NATIVE_APP_CODE")
+    exc_appcode: Exception | None = None
+    if native_app_code:
         try:
-            return refresh_token_by_signature(refresh_token_value, device_id, session=session)
-        except Exception as exc_sig:
+            return refresh_token_by_appcode(
+                refresh_token_value, device_id, session=session, secrets=secrets
+            )
+        except Exception as exc:
+            exc_appcode = exc
+            logger.warning("AppCode 续期方案失败，尝试回退 HMAC 签名方案: {}", redact_text(str(exc)))
+
+    try:
+        return refresh_token_by_signature(
+            refresh_token_value, device_id, session=session, secrets=secrets
+        )
+    except Exception as exc_sig:
+        if exc_appcode is not None:
             raise RuntimeError(
                 "refreshToken 续期失败，两套认证方案均未成功。"
-                f" 方案一(AppCode)报错: {exc_appcode} | 方案二(HMAC签名)报错: {exc_sig}"
+                f" 方案一(AppCode)报错: {redact_text(str(exc_appcode))} | 方案二(HMAC签名)报错: {redact_text(str(exc_sig))}"
             ) from exc_sig
+        raise RuntimeError(f"refreshToken HMAC 签名续期失败: {redact_text(str(exc_sig))}") from exc_sig
 
 
 def _cached_token_valid(token: str, expire_at: Any, now_ms: float | None = None) -> str:
@@ -282,25 +386,65 @@ def load_token(
 
 # ------------------------- 短信验证码 + 极验滑块交互登录 -------------------------
 
-def get_security_config(
-    device_id: str, session: requests.Session | None = None
-) -> dict[str, Any]:
-    """第 1 步：获取极验(Geetest v4)配置。"""
-    query = {"type": "GEE_TEST_V4"}
-    ca_headers = {"x-ca-appcode": common.get_secret("LOGIN_APP_CODE")}
-    headers = build_native_signature(
-        "GET",
-        EP_SECURITY_CONFIG,
-        query=query,
-        accept="application/json; charset=utf-8",
-        content_type="application/x-www-form-urlencoded; charset=utf-8",
-        signature_headers_order="x-ca-appcode,x-ca-nonce,x-ca-key,x-ca-timestamp",
-        extra_ca_headers=ca_headers,
-    )
+def _build_geetest_headers(
+    method: str,
+    path: str,
+    device_id: str,
+    *,
+    query: dict[str, Any] | None = None,
+    body: bytes | None = None,
+    native_content_type: str = "application/x-www-form-urlencoded; charset=utf-8",
+    secrets: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """构造极验配置/校验签名头；有 loginAppCode 走 Native 签名，否则回退 iOS HMAC 签名。"""
+    app_key, app_secret = _resolve_secret_pair(secrets)
+    login_app_code = _optional_secret(secrets, "LOGIN_APP_CODE")
+    if login_app_code:
+        headers = build_native_signature(
+            method,
+            path,
+            query=query,
+            accept="application/json; charset=utf-8",
+            content_type=native_content_type,
+            signature_headers_order="x-ca-appcode,x-ca-nonce,x-ca-key,x-ca-timestamp",
+            body=body,
+            extra_ca_headers={"x-ca-appcode": login_app_code},
+            app_key=app_key,
+            app_secret=app_secret,
+        )
+    else:
+        headers = build_ios_signature(
+            method,
+            path,
+            query=query,
+            body=body,
+            token="",
+            app_key=app_key,
+            app_secret=app_secret,
+        )
     headers["ca_version"] = "1"
     headers["tenantid"] = "569001643002"
     headers["x-refresh-token"] = "true"
-    headers.update(build_native_app_headers(device_id=device_id))
+    headers.update(_build_client_native_headers(device_id=device_id, secrets=secrets))
+    return headers
+
+
+def get_security_config(
+    device_id: str,
+    session: requests.Session | None = None,
+    *,
+    secrets: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """第 1 步：获取极验(Geetest v4)配置。"""
+    query = {"type": "GEE_TEST_V4"}
+    headers = _build_geetest_headers(
+        "GET",
+        EP_SECURITY_CONFIG,
+        device_id,
+        query=query,
+        native_content_type="application/x-www-form-urlencoded; charset=utf-8",
+        secrets=secrets,
+    )
 
     sess = session if session is not None else requests.Session()
     resp = sess.get(
@@ -321,6 +465,8 @@ def validate_geetest(
     gen_time: str,
     scene: str,
     session: requests.Session | None = None,
+    *,
+    secrets: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """第 3 步：校验极验滑块结果，成功后返回 certifyId。"""
     body_dict = {
@@ -331,21 +477,14 @@ def validate_geetest(
         "scene": scene,
     }
     body_bytes = json.dumps(body_dict, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-
-    ca_headers = {"x-ca-appcode": common.get_secret("LOGIN_APP_CODE")}
-    headers = build_native_signature(
+    headers = _build_geetest_headers(
         "POST",
         EP_GEETEST_VALIDATE,
-        accept="application/json; charset=utf-8",
-        content_type="application/json; charset=utf-8",
-        signature_headers_order="x-ca-appcode,x-ca-nonce,x-ca-key,x-ca-timestamp",
+        device_id,
         body=body_bytes,
-        extra_ca_headers=ca_headers,
+        native_content_type="application/json; charset=utf-8",
+        secrets=secrets,
     )
-    headers["ca_version"] = "1"
-    headers["tenantid"] = "569001643002"
-    headers["x-refresh-token"] = "true"
-    headers.update(build_native_app_headers(device_id=device_id))
 
     sess = session if session is not None else requests.Session()
     resp = sess.post(
@@ -363,8 +502,11 @@ def send_login_sms(
     mobile: str,
     certify_id: str,
     session: requests.Session | None = None,
+    *,
+    secrets: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """第 4 步：凭 certifyId 给手机号发送登录短信验证码。"""
+    app_key, app_secret = _resolve_secret_pair(secrets)
     body_dict = {"mobile": mobile, "challenge": certify_id}
     body_bytes = json.dumps(body_dict, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
@@ -374,9 +516,11 @@ def send_login_sms(
         body=body_bytes,
         accept="application/json",
         content_type="application/json; charset=UTF-8",
+        app_key=app_key,
+        app_secret=app_secret,
     )
     headers["ca_version"] = "1"
-    headers.update(build_native_app_headers(device_id=device_id))
+    headers.update(_build_client_native_headers(device_id=device_id, secrets=secrets))
 
     sess = session if session is not None else requests.Session()
     resp = sess.post(
@@ -394,8 +538,11 @@ def login_by_mobile_code(
     mobile: str,
     verification_code: str,
     session: requests.Session | None = None,
+    *,
+    secrets: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """第 5 步：手机号 + 短信验证码完成登录。"""
+    app_key, app_secret = _resolve_secret_pair(secrets)
     query = {
         "deviceType": "IOS",
         "appVersion": APP_VERSION,
@@ -413,10 +560,12 @@ def login_by_mobile_code(
         body=body_bytes,
         accept="application/json",
         content_type="application/json; charset=UTF-8",
+        app_key=app_key,
+        app_secret=app_secret,
     )
     headers["certifyid"] = ""
     headers["ca_version"] = "1"
-    headers.update(build_native_app_headers(device_id=device_id))
+    headers.update(_build_client_native_headers(device_id=device_id, secrets=secrets))
 
     sess = session if session is not None else requests.Session()
     resp = sess.post(

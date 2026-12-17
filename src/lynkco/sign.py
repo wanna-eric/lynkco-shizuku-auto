@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import json
 import sys
-from typing import Any
+from typing import Any, Mapping
 
 from loguru import logger
 import requests
@@ -14,14 +14,13 @@ import requests
 from .common import (
     BASE_URL,
     build_ios_signature,
-    build_native_app_headers,
     load_project_env,
     mask_sensitive,
     register_secret_value,
     request_with_retry,
     setup_logging,
 )
-from .login import load_token
+from .login import _build_client_native_headers, _resolve_secret_pair, load_token
 
 EP_SIGN_DAY_INFO = "/up/api/v1/user/sign/day/info"
 EP_SIGN_UPGRADE = "/up/api/v1/user/sign/upgrade"
@@ -40,16 +39,21 @@ class LynkCoSignClient:
         *,
         session: requests.Session | None = None,
         device_id: str | None = None,
+        secrets: Mapping[str, str] | None = None,
     ) -> None:
         if not token:
             raise ValueError("token 不能为空")
         self.token = token if token.startswith("bearer") else f"bearer{token}"
         register_secret_value(self.token)
         self.device_id = device_id
+        self.secrets = dict(secrets) if secrets is not None else None
+        if self.secrets is not None:
+            _resolve_secret_pair(self.secrets)
         self.session = session if session is not None else requests.Session()
 
     def _request(self, method: str, path: str, **kwargs: Any) -> requests.Response:
         extra_headers = kwargs.pop("extra_headers", {})
+        app_key, app_secret = _resolve_secret_pair(self.secrets)
         url = BASE_URL + path
         resp = request_with_retry(
             self.session,
@@ -63,10 +67,14 @@ class LynkCoSignClient:
                     query=kwargs.get("params"),
                     accept="application/json",
                     content_type="application/json; charset=UTF-8",
+                    app_key=app_key,
+                    app_secret=app_secret,
                 ),
                 "ca_version": "1",
                 "x-requiretoken": "false",
-                **build_native_app_headers(device_id=self.device_id),
+                **_build_client_native_headers(
+                    device_id=self.device_id, secrets=self.secrets
+                ),
                 **extra_headers,
             },
             **kwargs,
@@ -84,6 +92,7 @@ class LynkCoSignClient:
         self, method: str, path: str, body: bytes | None = None, **kwargs: Any
     ) -> requests.Response:
         extra_headers = kwargs.pop("extra_headers", {})
+        app_key, app_secret = _resolve_secret_pair(self.secrets)
         url = BASE_URL + path
         resp = request_with_retry(
             self.session,
@@ -97,10 +106,14 @@ class LynkCoSignClient:
                     accept="application/json",
                     content_type="application/json; charset=UTF-8",
                     body=body,
+                    app_key=app_key,
+                    app_secret=app_secret,
                 ),
                 "ca_version": "1",
                 "x-requiretoken": "false",
-                **build_native_app_headers(device_id=self.device_id),
+                **_build_client_native_headers(
+                    device_id=self.device_id, secrets=self.secrets
+                ),
                 **extra_headers,
             },
             data=body,

@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import sys
 import time
-from typing import Any
+from typing import Any, Mapping
 
 from loguru import logger
 import requests
@@ -19,14 +19,13 @@ from .common import (
     BASE_URL,
     build_ios_security_info,
     build_ios_signature,
-    build_native_app_headers,
     load_project_env,
     mask_sensitive,
     register_secret_value,
     request_with_retry,
     setup_logging,
 )
-from .login import load_token
+from .login import _build_client_native_headers, _resolve_secret_pair, load_token
 
 EP_GET_SHARE_CODE = "/app/v1/task/getShareCode"
 EP_SHARE_LOOKUP = "/app/v1/task/shareCodeToUserId"
@@ -76,12 +75,16 @@ class LynkCoShareClient:
         *,
         session: requests.Session | None = None,
         device_id: str | None = None,
+        secrets: Mapping[str, str] | None = None,
     ) -> None:
         if not token:
             raise ValueError("token 不能为空")
         self.token = token if token.startswith("bearer") else f"bearer{token}"
         register_secret_value(self.token)
         self.device_id = device_id
+        self.secrets = dict(secrets) if secrets is not None else None
+        if self.secrets is not None:
+            _resolve_secret_pair(self.secrets)
         self.session = session if session is not None else requests.Session()
 
     def _request(self, method: str, path: str, **kwargs: Any) -> requests.Response:
@@ -92,6 +95,7 @@ class LynkCoShareClient:
             if json_body is not None
             else None
         )
+        app_key, app_secret = _resolve_secret_pair(self.secrets)
         url = BASE_URL + path
         resp = request_with_retry(
             self.session,
@@ -106,10 +110,14 @@ class LynkCoShareClient:
                     accept="application/json",
                     content_type="application/json; charset=UTF-8",
                     body=body,
+                    app_key=app_key,
+                    app_secret=app_secret,
                 ),
                 "ca_version": "1",
                 "x-requiretoken": "false",
-                **build_native_app_headers(device_id=self.device_id, token=self.token),
+                **_build_client_native_headers(
+                    device_id=self.device_id, secrets=self.secrets, token=self.token
+                ),
                 "Origin": "https://h5.lynkco.cn",
                 "Referer": "https://h5.lynkco.cn/",
                 **extra_headers,
@@ -137,6 +145,7 @@ class LynkCoShareClient:
         **kwargs: Any,
     ) -> requests.Response:
         extra = extra_headers or {}
+        app_key, app_secret = _resolve_secret_pair(self.secrets)
         url = BASE_URL + path
         resp = request_with_retry(
             self.session,
@@ -150,10 +159,14 @@ class LynkCoShareClient:
                     query=kwargs.get("params"),
                     accept="application/json",
                     content_type="application/json; charset=UTF-8",
+                    app_key=app_key,
+                    app_secret=app_secret,
                 ),
                 "ca_version": "1",
                 "appversion": APP_VERSION,
-                **build_native_app_headers(device_id=self.device_id, token=self.token),
+                **_build_client_native_headers(
+                    device_id=self.device_id, secrets=self.secrets, token=self.token
+                ),
                 **extra,
             },
             **kwargs,
@@ -214,10 +227,17 @@ class LynkCoShareClient:
             ensure_ascii=False,
             separators=(",", ":"),
         )
+        if self.secrets is None or (self.device_id and self.device_id.strip()):
+            security_info = build_ios_security_info(device_id=self.device_id)
+        else:
+            sec_payload = json.loads(build_ios_security_info(device_id="_"))
+            sec_payload["geelyDeviceId"] = ""
+            sec_payload["deviceUUID"] = ""
+            security_info = json.dumps(sec_payload, ensure_ascii=False, separators=(",", ":"))
         extra_headers = {
             "risk_type": "1",
             "risk_request_info": risk_request_info,
-            "sweet_security_info": build_ios_security_info(device_id=self.device_id),
+            "sweet_security_info": security_info,
             "os": "13",
         }
         if account_id:
@@ -349,10 +369,16 @@ class LynkCoShareClient:
         }
 
 
-def run_auto_share(token: str, *, session: requests.Session | None = None) -> dict[str, Any]:
+def run_auto_share(
+    token: str,
+    *,
+    session: requests.Session | None = None,
+    device_id: str | None = None,
+    secrets: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
     """执行一次分享并输出脱敏日志。"""
     logger.info("开始执行分享任务...")
-    client = LynkCoShareClient(token, session=session)
+    client = LynkCoShareClient(token, session=session, device_id=device_id, secrets=secrets)
     try:
         share_result = client.do_share()
         logger.info("分享结果: {}", json.dumps(mask_sensitive(share_result), ensure_ascii=False))

@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 import sys
 import time
-from typing import Any
+from typing import Any, Mapping
 
 from loguru import logger
 import requests
@@ -57,10 +57,15 @@ def run_daily_tasks(
     *,
     do_share: bool = True,
     session: requests.Session | None = None,
+    device_id: str | None = None,
+    secrets: Mapping[str, str] | None = None,
+    energy_delay: float | None = None,
 ) -> dict[str, Any]:
     """编排执行『查积分 -> 查签到状态 -> 签到 -> 分享 -> 延迟后复查积分』完整流程。"""
     result: dict[str, Any] = {}
-    sign_client = LynkCoSignClient(token, session=session)
+    sign_client = LynkCoSignClient(
+        token, session=session, device_id=device_id, secrets=secrets
+    )
 
     result["energy_before"] = get_my_energy(sign_client)
 
@@ -80,7 +85,9 @@ def run_daily_tasks(
     result["tasks_before"] = sign_client.get_task_list()
 
     if do_share:
-        share_client = LynkCoShareClient(token, session=session)
+        share_client = LynkCoShareClient(
+            token, session=session, device_id=device_id, secrets=secrets
+        )
         try:
             result["share_result"] = share_client.do_share()
         except Exception as exc:
@@ -88,7 +95,7 @@ def run_daily_tasks(
     else:
         result["share_result"] = None
 
-    delay = get_energy_delay()
+    delay = get_energy_delay() if energy_delay is None else float(energy_delay)
     if delay > 0 and (
         not already_signed or (do_share and (result.get("share_result") or {}).get("ok"))
     ):
@@ -105,13 +112,17 @@ def run_status_only(
     *,
     session: requests.Session | None = None,
     state_path: Path | str | None = None,
+    device_id: str | None = None,
+    secrets: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """
     只读状态查验模式：仅校验凭据续期并查询当前签到状态、积分、成长值与任务进度，
     绝不执行签到、分享写操作或推送通知。
     """
     active_token = token or load_token(session=session, state_path=state_path)
-    sign_client = LynkCoSignClient(active_token, session=session)
+    sign_client = LynkCoSignClient(
+        active_token, session=session, device_id=device_id, secrets=secrets
+    )
 
     energy = get_my_energy(sign_client)
     day_info = sign_client.get_sign_day_info()
