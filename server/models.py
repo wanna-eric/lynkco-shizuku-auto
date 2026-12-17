@@ -1,0 +1,749 @@
+# -*- coding: utf-8 -*-
+"""
+服务端输入校验与 Pydantic v2 请求模型：
+- 严格 SSRF 白名单（Webhook、Bark Icon、Geetest apiServer），阻断内网/元数据/userinfo@/非 443 端口/路径穿越；
+- 账号、凭据、合规与管理后台全量请求体 Schema。
+"""
+from __future__ import annotations
+
+import ipaddress
+import re
+import socket
+from typing import Literal
+from urllib.parse import parse_qs, unquote, urlparse
+
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+_MOBILE_RE = re.compile(r"^1[3-9]\d{9}$")
+_USERNAME_RE = re.compile(r"^[A-Za-z0-9_-]{4,32}$")
+_BARK_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+_TOKEN_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
+_INVITE_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+_SMS_CODE_RE = re.compile(r"^[A-Za-z0-9]{4,12}$")
+_HHMM_RE = re.compile(r"^(\d{2}):(\d{2})$")
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+_GEETEST_ALLOWED_DOMAINS = ("geely.com", "geetest.com", "lynkco.com")
+_WEBHOOK_ALLOWED_CHANNELS = ("feishu", "dingtalk", "wecom")
+_BLOCKED_HOSTNAMES = frozenset(
+    {
+        "localhost",
+        "local",
+        "internal",
+        "metadata",
+        "metadata.goog",
+        "metadata.google.internal",
+        "instance-data",
+    }
+)
+_BLOCKED_SUFFIXES = (
+    ".localhost",
+    ".local",
+    ".internal",
+    ".localdomain",
+    ".metadata.google.internal",
+)
+
+
+def _ensure_no_control_chars(value: str, *, field_name: str) -> None:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f"{field_name} 包含非法控制字符")
+
+
+def _validate_dns_hostname(hostname: str) -> str:
+    if not hostname or hostname.endswith(".") or "[" in hostname or "]" in hostname:
+        raise ValueError("URL 主机名格式非法")
+    lowered = hostname.lower()
+    labels = lowered.split(".")
+    if any(not _DNS_LABEL_RE.fullmatch(label) for label in labels):
+        raise ValueError(f"URL 主机名包含非法标签：{lowered}")
+    return lowered
+
+
+def _is_ip_literal(hostname: str) -> bool:
+    candidate = hostname.strip("[]")
+    try:
+        ipaddress.ip_address(candidate)
+        return True
+    except ValueError:
+        pass
+    try:
+        socket.inet_aton(candidate)
+        return True
+    except OSError:
+        return False
+
+
+def _validate_https_url_common(
+    url: str,
+    *,
+    field_name: str,
+    allow_port_443: bool,
+) -> tuple[str, str, int | None, object]:
+    if not isinstance(url, str):
+        raise ValueError(f"{field_name} 必须为字符串")
+    _ensure_no_control_chars(url, field_name=field_name)
+    cleaned = url.strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} 不能为空")
+    if any(ch.isspace() or ch == "\\" for ch in cleaned):
+        raise ValueError(f"{field_name} 不能包含空白或反斜杠")
+
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() != "https":
+        raise ValueError(f"{field_name} 仅允许 https:// 协议")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError(f"{field_name} 不允许包含内嵌凭据 userinfo@")
+    if parsed.params or parsed.fragment:
+        raise ValueError(f"{field_name} 不允许包含路径参数或片段")
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{field_name} 端口号非法") from exc
+
+    if allow_port_443:
+        if port is not None and port != 443:
+            raise ValueError(f"{field_name} 仅允许默认 443 端口")
+        if ":" in parsed.netloc and port is None:
+            raise ValueError(f"{field_name} 端口号格式非法")
+    else:
+        if port is not None or ":" in parsed.netloc:
+            raise ValueError(f"{field_name} 不允许指定端口")
+
+    raw_host = parsed.hostname or ""
+    host = _validate_dns_hostname(raw_host)
+    if _is_ip_literal(host):
+        raise ValueError(f"{field_name} 禁止使用 IP 字面量")
+
+    decoded_path = unquote(parsed.path)
+    if (
+        ".." in parsed.path
+        or ".." in decoded_path
+        or "\\" in decoded_path
+        or "//" in parsed.path
+        or "." in decoded_path.split("/")
+    ):
+        raise ValueError(f"{field_name} 存在非法路径穿越段")
+
+    return cleaned, host, port, parsed
+
+
+def validate_mobile(value: str) -> str:
+    """校验 11 位中国大陆手机号。"""
+    if not isinstance(value, str):
+        raise ValueError("手机号必须为字符串")
+    _ensure_no_control_chars(value, field_name="手机号")
+    cleaned = value.strip()
+    if not _MOBILE_RE.fullmatch(cleaned):
+        raise ValueError("手机号格式错误，请输入 11 位中国大陆手机号")
+    return cleaned
+
+
+def validate_username(value: str) -> str:
+    """校验站内用户名（4-32 位字母/数字/下划线/短横线）。"""
+    if not isinstance(value, str):
+        raise ValueError("用户名必须为字符串")
+    _ensure_no_control_chars(value, field_name="用户名")
+    cleaned = value.strip()
+    if not _USERNAME_RE.fullmatch(cleaned):
+        raise ValueError("用户名须为 4-32 位字母、数字、下划线或短横线")
+    return cleaned
+
+
+def validate_password(value: str) -> str:
+    """校验站内管理密码（8-64 位，禁止首尾空白与控制符）。"""
+    if not isinstance(value, str):
+        raise ValueError("密码必须为字符串")
+    _ensure_no_control_chars(value, field_name="密码")
+    if value != value.strip():
+        raise ValueError("密码首尾不能包含空白字符")
+    if not (8 <= len(value) <= 64):
+        raise ValueError("密码长度须为 8-64 个字符")
+    return value
+
+
+def validate_bark_key(value: str) -> str:
+    """校验 Bark Key（8-128 位安全字符，禁止空白/换行/路径分隔）。"""
+    if not isinstance(value, str):
+        raise ValueError("Bark Key 必须为字符串")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError("Bark Key 不能包含空白或控制字符")
+    if not _BARK_KEY_RE.fullmatch(value):
+        raise ValueError("Bark Key 格式非法，须为 8-128 位字母、数字、下划线或短横线")
+    return value
+
+
+def validate_bark_icon(value: str) -> str:
+    """校验 Bark 图标 URL：允许空串；非空必须为公网可信域名 https:// URL。"""
+    if not isinstance(value, str):
+        raise ValueError("Bark 图标地址必须为字符串")
+    _ensure_no_control_chars(value, field_name="Bark 图标地址")
+    if not value.strip():
+        return ""
+    cleaned, host, _, _ = _validate_https_url_common(
+        value,
+        field_name="Bark 图标地址",
+        allow_port_443=True,
+    )
+    if (
+        "." not in host
+        or host in _BLOCKED_HOSTNAMES
+        or host.endswith(_BLOCKED_SUFFIXES)
+    ):
+        raise ValueError("Bark 图标地址禁止使用内网或保留域名")
+    return cleaned
+
+
+def validate_webhook_url(channel: str, url: str) -> str:
+    """严格白名单校验飞书/钉钉/企业微信 Webhook URL。"""
+    chan = (channel or "").strip().lower()
+    if chan not in _WEBHOOK_ALLOWED_CHANNELS:
+        raise ValueError(f"不支持的 Webhook 渠道：{channel}")
+
+    cleaned, host, _, parsed = _validate_https_url_common(
+        url,
+        field_name=f"{chan} Webhook",
+        allow_port_443=True,
+    )
+
+    if chan == "feishu":
+        if host not in ("open.feishu.cn", "open.larksuite.com"):
+            raise ValueError("飞书 Webhook 仅允许 open.feishu.cn 或 open.larksuite.com")
+        if parsed.query:
+            raise ValueError("飞书 Webhook 不允许携带额外查询参数")
+        prefix = "/open-apis/bot/v2/hook/"
+        if not parsed.path.startswith(prefix):
+            raise ValueError("飞书 Webhook 路径必须以 /open-apis/bot/v2/hook/ 开头")
+        hook_id = parsed.path[len(prefix) :]
+        if not _TOKEN_SEGMENT_RE.fullmatch(hook_id):
+            raise ValueError("飞书 Webhook Hook ID 非法")
+        return cleaned
+
+    if chan == "dingtalk":
+        if host != "oapi.dingtalk.com":
+            raise ValueError("钉钉 Webhook 仅允许 oapi.dingtalk.com")
+        if parsed.path != "/robot/send":
+            raise ValueError("钉钉 Webhook 路径必须为 /robot/send")
+        qs = parse_qs(parsed.query, keep_blank_values=True)
+        token_vals = qs.get("access_token")
+        if set(qs.keys()) != {"access_token"} or not token_vals or len(token_vals) != 1:
+            raise ValueError("钉钉 Webhook 必须且仅能包含单个 access_token 参数")
+        if not _TOKEN_SEGMENT_RE.fullmatch(token_vals[0]):
+            raise ValueError("钉钉 Webhook access_token 非法")
+        return cleaned
+
+    # wecom
+    if host != "qyapi.weixin.qq.com":
+        raise ValueError("企业微信 Webhook 仅允许 qyapi.weixin.qq.com")
+    if parsed.path != "/cgi-bin/webhook/send":
+        raise ValueError("企业微信 Webhook 路径必须为 /cgi-bin/webhook/send")
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+    key_vals = qs.get("key")
+    if set(qs.keys()) != {"key"} or not key_vals or len(key_vals) != 1:
+        raise ValueError("企业微信 Webhook 必须且仅能包含单个 key 参数")
+    if not _TOKEN_SEGMENT_RE.fullmatch(key_vals[0]):
+        raise ValueError("企业微信 Webhook key 非法")
+    return cleaned
+
+
+def validate_geetest_api_server(url: str) -> str:
+    """
+    校验极验前端传回的 apiServer 地址，防止凭证/请求劫持：
+    仅允许 https:// 且主机属于 geely.com / geetest.com / lynkco.com 或其子域名，
+    禁止端口、@、路径与查询参数注入，规范化返回 `https://<host>`。
+    """
+    _, host, _, parsed = _validate_https_url_common(
+        url,
+        field_name="apiServer",
+        allow_port_443=False,
+    )
+    if parsed.query or parsed.path not in ("", "/"):
+        raise ValueError("apiServer 不允许包含路径或查询参数")
+    if not any(
+        host == allowed or host.endswith(f".{allowed}")
+        for allowed in _GEETEST_ALLOWED_DOMAINS
+    ):
+        raise ValueError(f"apiServer 主机不在官方白名单内：{host}")
+    return f"https://{host}"
+
+
+def validate_schedule_window(window: str, *, allow_custom: bool = False) -> str:
+    """校验每日调度时间窗口。"""
+    if not isinstance(window, str):
+        raise ValueError("schedule_window 必须为字符串")
+    cleaned = window.strip().lower()
+    allowed = {"early_morning", "morning", "noon"}
+    if allow_custom:
+        allowed.add("custom")
+    if cleaned not in allowed:
+        raise ValueError(f"不支持的调度窗口：{window}")
+    return cleaned
+
+
+def validate_custom_hhmm(hhmm: str) -> tuple[int, int]:
+    """校验 HH:MM 格式自定义调度时刻，返回 (hour, minute)。"""
+    if not isinstance(hhmm, str):
+        raise ValueError("custom_hhmm 必须为字符串")
+    _ensure_no_control_chars(hhmm, field_name="custom_hhmm")
+    cleaned = hhmm.strip()
+    match = _HHMM_RE.fullmatch(cleaned)
+    if not match:
+        raise ValueError("custom_hhmm 格式须为 HH:MM（例如 07:30）")
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError("custom_hhmm 小时须为 00-23，分钟须为 00-59")
+    return hour, minute
+
+
+def _strip_required_str(value: str, *, field_name: str, max_length: int) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} 必须为字符串")
+    _ensure_no_control_chars(value, field_name=field_name)
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} 不能为空")
+    if len(cleaned) > max_length:
+        raise ValueError(f"{field_name} 长度不能超过 {max_length}")
+    return cleaned
+
+
+def _format_hhmm_if_present(value: str | None) -> str | None:
+    if value is None:
+        return None
+    hour, minute = validate_custom_hhmm(value)
+    return f"{hour:02d}:{minute:02d}"
+
+
+class InviteCheckRequest(BaseModel):
+    code: str
+
+    @field_validator("code")
+    @classmethod
+    def _v_code(cls, v: str) -> str:
+        return _strip_required_str(v, field_name="邀请码", max_length=64)
+
+
+class GeetestInitRequest(BaseModel):
+    mobile: str
+    mode: Literal["register", "reset_password"] = "register"
+    invite_code: str = ""
+    legal_accepted: bool = False
+    legal_version: str = ""
+
+    @field_validator("mobile")
+    @classmethod
+    def _v_mobile(cls, v: str) -> str:
+        return validate_mobile(v)
+
+    @field_validator("invite_code", "legal_version")
+    @classmethod
+    def _v_optional_str(cls, v: str) -> str:
+        _ensure_no_control_chars(v, field_name="字段")
+        cleaned = v.strip()
+        if len(cleaned) > 64:
+            raise ValueError("字段长度不能超过 64")
+        return cleaned
+
+
+class SmsSendRequest(BaseModel):
+    geetest_session_id: str
+    mobile: str
+    lot_number: str
+    captcha_output: str
+    pass_token: str
+    gen_time: str
+    scene: str = "mobileLoginSendsms"
+
+    @field_validator("mobile")
+    @classmethod
+    def _v_mobile(cls, v: str) -> str:
+        return validate_mobile(v)
+
+    @field_validator("geetest_session_id")
+    @classmethod
+    def _v_sid(cls, v: str) -> str:
+        return _strip_required_str(v, field_name="geetest_session_id", max_length=128)
+
+    @field_validator("lot_number")
+    @classmethod
+    def _v_lot(cls, v: str) -> str:
+        return _strip_required_str(v, field_name="lot_number", max_length=256)
+
+    @field_validator("captcha_output")
+    @classmethod
+    def _v_output(cls, v: str) -> str:
+        return _strip_required_str(v, field_name="captcha_output", max_length=4096)
+
+    @field_validator("pass_token")
+    @classmethod
+    def _v_pass(cls, v: str) -> str:
+        return _strip_required_str(v, field_name="pass_token", max_length=1024)
+
+    @field_validator("gen_time", "scene")
+    @classmethod
+    def _v_short(cls, v: str) -> str:
+        return _strip_required_str(v, field_name="请求参数", max_length=64)
+
+
+class SmsCompleteRequest(BaseModel):
+    geetest_session_id: str
+    mobile: str
+    verification_code: str
+    password: str
+    schedule_window: str = "early_morning"
+    custom_hhmm: str | None = None
+    do_share: bool = True
+    energy_delay_sec: int = Field(default=5, ge=0, le=300)
+
+    @field_validator("geetest_session_id")
+    @classmethod
+    def _v_sid(cls, v: str) -> str:
+        return _strip_required_str(v, field_name="geetest_session_id", max_length=128)
+
+    @field_validator("mobile")
+    @classmethod
+    def _v_mobile(cls, v: str) -> str:
+        return validate_mobile(v)
+
+    @field_validator("verification_code")
+    @classmethod
+    def _v_sms_code(cls, v: str) -> str:
+        cleaned = _strip_required_str(v, field_name="短信验证码", max_length=16)
+        if not _SMS_CODE_RE.fullmatch(cleaned):
+            raise ValueError("短信验证码格式非法")
+        return cleaned
+
+    @field_validator("password")
+    @classmethod
+    def _v_password(cls, v: str) -> str:
+        return validate_password(v)
+
+    @field_validator("schedule_window")
+    @classmethod
+    def _v_window(cls, v: str) -> str:
+        return validate_schedule_window(v, allow_custom=True)
+
+    @field_validator("custom_hhmm")
+    @classmethod
+    def _v_hhmm(cls, v: str | None) -> str | None:
+        return _format_hhmm_if_present(v)
+
+    @model_validator(mode="after")
+    def _check_custom_window(self) -> "SmsCompleteRequest":
+        if self.schedule_window == "custom" and not self.custom_hhmm:
+            raise ValueError("custom 调度窗口必须提供 custom_hhmm")
+        return self
+
+
+class ImportJsonRequest(BaseModel):
+    username: str
+    password: str
+    raw_json: str
+    invite_code: str = ""
+    legal_accepted: bool = False
+    legal_version: str = ""
+    schedule_window: str = "early_morning"
+    custom_hhmm: str | None = None
+
+    @field_validator("username")
+    @classmethod
+    def _v_username(cls, v: str) -> str:
+        return validate_username(v)
+
+    @field_validator("password")
+    @classmethod
+    def _v_password(cls, v: str) -> str:
+        return validate_password(v)
+
+    @field_validator("raw_json")
+    @classmethod
+    def _v_raw_json(cls, v: str) -> str:
+        if not isinstance(v, str) or not v.strip():
+            raise ValueError("凭据 JSON 不能为空")
+        if len(v) > 32768:
+            raise ValueError("凭据 JSON 体积过大")
+        return v.strip()
+
+    @field_validator("invite_code", "legal_version")
+    @classmethod
+    def _v_opt(cls, v: str) -> str:
+        _ensure_no_control_chars(v, field_name="字段")
+        cleaned = v.strip()
+        if len(cleaned) > 64:
+            raise ValueError("字段长度不能超过 64")
+        return cleaned
+
+    @field_validator("schedule_window")
+    @classmethod
+    def _v_window(cls, v: str) -> str:
+        return validate_schedule_window(v, allow_custom=True)
+
+    @field_validator("custom_hhmm")
+    @classmethod
+    def _v_hhmm(cls, v: str | None) -> str | None:
+        return _format_hhmm_if_present(v)
+
+    @model_validator(mode="after")
+    def _check_custom_window(self) -> "ImportJsonRequest":
+        if self.schedule_window == "custom" and not self.custom_hhmm:
+            raise ValueError("custom 调度窗口必须提供 custom_hhmm")
+        return self
+
+
+class LoginRequest(BaseModel):
+    identifier: str
+    password: str
+
+    @field_validator("identifier")
+    @classmethod
+    def _v_identifier(cls, v: str) -> str:
+        return _strip_required_str(v, field_name="登录账号", max_length=64)
+
+    @field_validator("password")
+    @classmethod
+    def _v_password(cls, v: str) -> str:
+        if not isinstance(v, str) or not v:
+            raise ValueError("密码不能为空")
+        _ensure_no_control_chars(v, field_name="密码")
+        if len(v) > 128:
+            raise ValueError("密码长度过长")
+        return v
+
+
+class LegalAcceptRequest(BaseModel):
+    legal_version: str
+    accepted: bool = True
+
+    @field_validator("legal_version")
+    @classmethod
+    def _v_version(cls, v: str) -> str:
+        return _strip_required_str(v, field_name="legal_version", max_length=64)
+
+
+class AccountSettingsUpdateRequest(BaseModel):
+    do_share: bool | None = None
+    energy_delay_sec: int | None = Field(default=None, ge=0, le=300)
+    schedule_window: str | None = None
+    custom_hhmm: str | None = None
+    paused: bool | None = None
+    bark_key: str | None = None
+    bark_group: str | None = None
+    bark_method: Literal["get", "post"] | None = None
+    bark_ttl: int | None = Field(default=None, ge=0, le=86400)
+    bark_icon: str | None = None
+    feishu_webhook: str | None = None
+    dingtalk_webhook: str | None = None
+    wecom_webhook: str | None = None
+    clear_bark: bool = False
+    clear_feishu: bool = False
+    clear_dingtalk: bool = False
+    clear_wecom: bool = False
+
+    @field_validator("schedule_window")
+    @classmethod
+    def _v_window(cls, v: str | None) -> str | None:
+        return validate_schedule_window(v, allow_custom=True) if v is not None else None
+
+    @field_validator("custom_hhmm")
+    @classmethod
+    def _v_hhmm(cls, v: str | None) -> str | None:
+        return _format_hhmm_if_present(v)
+
+    @field_validator("bark_key")
+    @classmethod
+    def _v_bark_key(cls, v: str | None) -> str | None:
+        return validate_bark_key(v) if v is not None else None
+
+    @field_validator("bark_group")
+    @classmethod
+    def _v_bark_group(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        _ensure_no_control_chars(v, field_name="bark_group")
+        cleaned = v.strip()
+        if len(cleaned) > 64:
+            raise ValueError("bark_group 长度不能超过 64")
+        return cleaned
+
+    @field_validator("bark_icon")
+    @classmethod
+    def _v_bark_icon(cls, v: str | None) -> str | None:
+        return validate_bark_icon(v) if v is not None else None
+
+    @field_validator("feishu_webhook")
+    @classmethod
+    def _v_feishu(cls, v: str | None) -> str | None:
+        return validate_webhook_url("feishu", v) if v is not None else None
+
+    @field_validator("dingtalk_webhook")
+    @classmethod
+    def _v_dingtalk(cls, v: str | None) -> str | None:
+        return validate_webhook_url("dingtalk", v) if v is not None else None
+
+    @field_validator("wecom_webhook")
+    @classmethod
+    def _v_wecom(cls, v: str | None) -> str | None:
+        return validate_webhook_url("wecom", v) if v is not None else None
+
+    @model_validator(mode="after")
+    def _check_custom_window(self) -> "AccountSettingsUpdateRequest":
+        if self.schedule_window == "custom" and not self.custom_hhmm:
+            raise ValueError("切换到 custom 调度窗口时必须提供 custom_hhmm")
+        return self
+
+
+class ChangePasswordRequest(BaseModel):
+    old_password: str
+    new_password: str
+
+    @field_validator("old_password")
+    @classmethod
+    def _v_old(cls, v: str) -> str:
+        if not isinstance(v, str) or not v:
+            raise ValueError("旧密码不能为空")
+        _ensure_no_control_chars(v, field_name="旧密码")
+        if len(v) > 128:
+            raise ValueError("旧密码长度过长")
+        return v
+
+    @field_validator("new_password")
+    @classmethod
+    def _v_new(cls, v: str) -> str:
+        return validate_password(v)
+
+
+class RebindJsonRequest(BaseModel):
+    raw_json: str
+
+    @field_validator("raw_json")
+    @classmethod
+    def _v_raw_json(cls, v: str) -> str:
+        if not isinstance(v, str) or not v.strip():
+            raise ValueError("凭据 JSON 不能为空")
+        if len(v) > 32768:
+            raise ValueError("凭据 JSON 体积过大")
+        return v.strip()
+
+
+class PasswordConfirmRequest(BaseModel):
+    password: str
+
+    @field_validator("password")
+    @classmethod
+    def _v_password(cls, v: str) -> str:
+        if not isinstance(v, str) or not v:
+            raise ValueError("密码不能为空")
+        _ensure_no_control_chars(v, field_name="密码")
+        if len(v) > 128:
+            raise ValueError("密码长度过长")
+        return v
+
+
+class AdminLoginRequest(BaseModel):
+    token: str
+
+    @field_validator("token")
+    @classmethod
+    def _v_token(cls, v: str) -> str:
+        return _strip_required_str(v, field_name="管理员令牌", max_length=512)
+
+
+class AdminInviteCreateRequest(BaseModel):
+    code: str | None = None
+    note: str = ""
+    max_uses: int = Field(default=1, ge=1, le=10000)
+    expires_in_days: int | None = Field(default=None, ge=1, le=3650)
+
+    @field_validator("code")
+    @classmethod
+    def _v_code(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        _ensure_no_control_chars(v, field_name="邀请码")
+        cleaned = v.strip()
+        if not cleaned:
+            return None
+        if not _INVITE_CODE_RE.fullmatch(cleaned):
+            raise ValueError("自定义邀请码须为 4-64 位字母、数字、下划线或短横线")
+        return cleaned
+
+    @field_validator("note")
+    @classmethod
+    def _v_note(cls, v: str) -> str:
+        _ensure_no_control_chars(v, field_name="备注")
+        cleaned = v.strip()
+        if len(cleaned) > 200:
+            raise ValueError("备注长度不能超过 200")
+        return cleaned
+
+
+class AdminInvitePatchRequest(BaseModel):
+    enabled: bool | None = None
+    max_uses: int | None = Field(default=None, ge=1, le=10000)
+    note: str | None = None
+
+    @field_validator("note")
+    @classmethod
+    def _v_note(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        _ensure_no_control_chars(v, field_name="备注")
+        cleaned = v.strip()
+        if len(cleaned) > 200:
+            raise ValueError("备注长度不能超过 200")
+        return cleaned
+
+
+class AdminAccountPatchRequest(BaseModel):
+    status: Literal["active", "disabled_by_admin"]
+
+
+class AdminSettingsUpdateRequest(BaseModel):
+    max_accounts: int | None = Field(default=None, ge=1, le=100000)
+    scheduler_paused: bool | None = None
+    announcement: str | None = None
+    require_invite_code: bool | None = None
+
+    @field_validator("announcement")
+    @classmethod
+    def _v_announcement(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if any(ord(ch) < 32 and ch not in ("\n", "\r", "\t") for ch in cleaned):
+            raise ValueError("公告包含非法控制字符")
+        if len(cleaned) > 2000:
+            raise ValueError("公告长度不能超过 2000")
+        return cleaned
+
+
+class AdminSecretsManualRequest(BaseModel):
+    raw_json: str | None = None
+    nativeAppKey: str | None = None
+    nativeAppSecret: str | None = None
+    nativeAppCode: str | None = None
+    loginAppCode: str | None = None
+
+    @field_validator("raw_json")
+    @classmethod
+    def _v_raw_json(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            return None
+        if len(cleaned) > 32768:
+            raise ValueError("raw_json 体积过大")
+        return cleaned
+
+    @field_validator("nativeAppKey", "nativeAppSecret", "nativeAppCode", "loginAppCode")
+    @classmethod
+    def _v_secret_field(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        _ensure_no_control_chars(v, field_name="应用密钥字段")
+        cleaned = v.strip()
+        if len(cleaned) > 512:
+            raise ValueError("应用密钥字段长度过长")
+        return cleaned
