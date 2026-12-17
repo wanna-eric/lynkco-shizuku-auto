@@ -1,5 +1,6 @@
 # Python
 .venv/
+.venv-server/
 __pycache__/
 *.py[cod]
 *.egg-info/
@@ -7,6 +8,10 @@ __pycache__/
 
 # Environment & Secrets
 .env
+.env.server
+
+# Server Data
+data/
 
 # APK Analysis & Proxy Captures
 *.apk

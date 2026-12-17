@@ -1,0 +1,11 @@
+# Lynk & Co Web 服务端独立依赖清单（Python 3.12+）
+# 说明：
+# 1. 不包含 Windows 专用包（win32-setctime / colorama）及测试专用包（httpx）。
+# 2. 时区 Asia/Shanghai 在 server/config.py 中已内置固定 UTC+8 回退，Linux Docker 无需额外依赖 tzdata。
+fastapi==0.168.1
+uvicorn[standard]==0.58.0
+cryptography==51.0.1
+pydantic==2.14.4
+requests==2.34.2
+loguru==0.8.0
+python-dotenv==1.2.4
