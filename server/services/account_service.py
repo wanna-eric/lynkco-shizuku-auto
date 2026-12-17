@@ -1,0 +1,621 @@
+# -*- coding: utf-8 -*-
+"""
+用户账号与个人配置管理服务：
+- 个人仪表盘脱敏摘要（零推送密钥/Webhook 明文返回，含 `legal_reconsent_required`）；
+- 增量配置更新（留空保留原加密密钥，仅 `clear_* = True` 清空对应渠道；`paused` 仅在 `active <-> paused_by_user` 切换）；
+- 二次验密改密（递增 `token_version` 使旧 Cookie 失效）、迁移 JSON 重新绑定（核对同 `lynkco_user_id_hash`）；
+- 二次验密导出迁移 JSON（严格剔除服务端 `system_secrets`）与一键物理彻底销毁。
+"""
+from __future__ import annotations
+
+from datetime import datetime
+import hmac
+import json
+import random
+import sqlite3
+from typing import Any, Callable
+
+from server.config import ServerConfig, now_shanghai
+from server.crypto import CryptoBox
+from server.db import Database
+from server.legal import LEGAL_VERSION
+from server.models import (
+    AccountSettingsUpdateRequest,
+    validate_bark_icon,
+    validate_bark_key,
+    validate_password,
+    validate_webhook_url,
+)
+from server.services.app_secrets import AppSecretsService
+from server.services.errors import (
+    NOTIFY_CONFIG_COLUMN,
+    NOTIFY_CONFIG_TABLE,
+    ServiceError,
+    assign_schedule_minute,
+    encrypt_account_credentials,
+    parse_migration_json,
+    verify_migration_credentials_online,
+)
+from src.lynkco.common import redact_text, register_secret_value
+from src.lynkco.notify import (
+    BARK_DEFAULT_GROUP,
+    BARK_DEFAULT_METHOD,
+    BARK_DEFAULT_TTL,
+    send_notifications_for_account,
+)
+
+_NOTIFY_CHANNELS = ("bark", "feishu", "dingtalk", "wecom")
+_NOTIFY_SECRET_KEYS = ("barkKey", "feishuWebhook", "dingtalkWebhook", "wecomWebhook")
+
+
+def _format_minute_hhmm(minute_of_day: int) -> str:
+    clamped = max(0, min(1439, int(minute_of_day)))
+    return f"{clamped // 60:02d}:{clamped % 60:02d}"
+
+
+class AccountService:
+    """个人账号管理、增量设置、导出与物理销毁服务。"""
+
+    def __init__(
+        self,
+        config: ServerConfig,
+        db: Database,
+        crypto: CryptoBox,
+        secrets_svc: AppSecretsService,
+        *,
+        clock: Callable[[], datetime | float | int] | None = None,
+        rng: random.Random | None = None,
+    ) -> None:
+        self.config = config
+        self.db = db
+        self.crypto = crypto
+        self.secrets_svc = secrets_svc
+        self.clock = clock
+        self._rng = rng
+
+    def _now_iso(self) -> str:
+        return now_shanghai(self.clock).isoformat()
+
+    def get_account_row(
+        self,
+        account_id: str,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any] | None:
+        """读取账号完整数据库行（内部服务使用，绝不直接序列化返回前端）。"""
+        if not account_id:
+            return None
+        if conn is not None:
+            row = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+            return dict(row) if row is not None else None
+        with self.db.connect() as c:
+            row = c.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+            return dict(row) if row is not None else None
+
+    def _require_account(
+        self,
+        account_id: str,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any]:
+        row = self.get_account_row(account_id, conn=conn)
+        if row is None:
+            raise ServiceError(404, "account_not_found", "账号不存在或已销毁")
+        return row
+
+    def _verify_account_password(self, row: dict[str, Any], password: str) -> None:
+        if not isinstance(password, str) or not password:
+            raise ServiceError(401, "invalid_password", "管理密码错误")
+        if not self.crypto.verify_password(password, str(row.get("password_hash") or "")):
+            raise ServiceError(401, "invalid_password", "管理密码错误")
+
+    def _decrypt_notify_config(self, account_id: str, notify_config_enc: str) -> dict[str, Any]:
+        if not notify_config_enc:
+            return {}
+        plaintext = self.crypto.decrypt_field(
+            notify_config_enc,
+            table=NOTIFY_CONFIG_TABLE,
+            record_id=account_id,
+            column=NOTIFY_CONFIG_COLUMN,
+        )
+        if not plaintext:
+            return {}
+        try:
+            data = json.loads(plaintext)
+        except json.JSONDecodeError:
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        for key in _NOTIFY_SECRET_KEYS:
+            val = data.get(key)
+            if isinstance(val, str) and val.strip():
+                register_secret_value(val)
+        return dict(data)
+
+    def _encrypt_notify_config(self, account_id: str, notify_cfg: dict[str, Any]) -> str:
+        cleaned: dict[str, Any] = {}
+        for key, val in notify_cfg.items():
+            if val is None:
+                continue
+            if isinstance(val, str):
+                s = val.strip()
+                if s:
+                    cleaned[key] = s
+            else:
+                cleaned[key] = val
+        if not cleaned:
+            return ""
+        raw = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        return self.crypto.encrypt_field(
+            raw,
+            table=NOTIFY_CONFIG_TABLE,
+            record_id=account_id,
+            column=NOTIFY_CONFIG_COLUMN,
+        )
+
+    def _build_summary(self, row: dict[str, Any]) -> dict[str, Any]:
+        account_id = str(row["id"])
+        notify_cfg = self._decrypt_notify_config(account_id, str(row.get("notify_config_enc") or ""))
+        notify_channels = {
+            "bark": bool(str(notify_cfg.get("barkKey") or "").strip()),
+            "feishu": bool(str(notify_cfg.get("feishuWebhook") or "").strip()),
+            "dingtalk": bool(str(notify_cfg.get("dingtalkWebhook") or "").strip()),
+            "wecom": bool(str(notify_cfg.get("wecomWebhook") or "").strip()),
+        }
+        raw_ttl = notify_cfg.get("barkTtl")
+        bark_ttl = BARK_DEFAULT_TTL if raw_ttl is None else int(raw_ttl)
+        minute_of_day = int(row["assigned_minute_of_day"])
+        legal_ver = str(row.get("legal_accepted_version") or "")
+
+        return {
+            "account_id": account_id,
+            "login_type": str(row["login_type"]),
+            "mobile_verified": bool(row["mobile_verified"]),
+            "display_label": str(row["display_label"]),
+            "status": str(row["status"]),
+            "auth_invalid_reason": str(row.get("auth_invalid_reason") or ""),
+            "schedule_window": str(row["schedule_window"]),
+            "assigned_minute_of_day": minute_of_day,
+            "estimated_run_time": _format_minute_hhmm(minute_of_day),
+            "do_share": bool(row["do_share"]),
+            "energy_delay_sec": int(row["energy_delay_sec"]),
+            "last_success_date": row.get("last_success_date"),
+            "last_point": row.get("last_point"),
+            "last_growth_level": row.get("last_growth_level"),
+            "last_growth_value": row.get("last_growth_value"),
+            "last_continue_days": row.get("last_continue_days"),
+            "last_run_at": row.get("last_run_at"),
+            "last_run_status": row.get("last_run_status"),
+            "notify_channels": notify_channels,
+            "bark_group": str(notify_cfg.get("barkGroup") or BARK_DEFAULT_GROUP),
+            "bark_method": str(notify_cfg.get("barkMethod") or BARK_DEFAULT_METHOD),
+            "bark_ttl": bark_ttl,
+            "bark_icon": str(notify_cfg.get("barkIcon") or ""),
+            "legal_accepted_version": legal_ver,
+            "legal_reconsent_required": legal_ver != LEGAL_VERSION,
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def get_account_summary(self, account_id: str) -> dict[str, Any]:
+        """返回用户脱敏仪表盘摘要（绝不含任何 Token、密钥或 Webhook 明文）。"""
+        row = self._require_account(account_id)
+        return self._build_summary(row)
+
+    def accept_legal(self, account_id: str, legal_version: str) -> dict[str, Any]:
+        """老用户重新确认最新版合规与风险声明。"""
+        if str(legal_version or "").strip() != LEGAL_VERSION:
+            raise ServiceError(
+                400,
+                "legal_version_mismatch",
+                f"请确认最新合规声明版本（{LEGAL_VERSION}）",
+            )
+        now_iso = self._now_iso()
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE accounts
+                SET legal_accepted_version = ?,
+                    legal_accepted_at = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (LEGAL_VERSION, now_iso, now_iso, account_id),
+            )
+            if cur.rowcount == 0:
+                raise ServiceError(404, "account_not_found", "账号不存在或已销毁")
+            row = self._require_account(account_id, conn=conn)
+        return self._build_summary(row)
+
+    def update_settings(
+        self,
+        account_id: str,
+        req: AccountSettingsUpdateRequest,
+    ) -> dict[str, Any]:
+        """
+        增量更新用户偏好与通知配置：
+        - 推送密钥/Webhook 留空或传空串时完整保留原密文；
+        - 仅当显式传入 `clear_* = True` 时擦除对应渠道；
+        - `paused` 仅允许在 `active <-> paused_by_user` 间切换，严禁绕过 `auth_invalid` / `disabled_by_admin`；
+        - 变更调度窗口时按运行模式重算 `assigned_minute_of_day`。
+        """
+        now_iso = self._now_iso()
+        with self.db.transaction() as conn:
+            row = self._require_account(account_id, conn=conn)
+            cur_status = str(row["status"])
+
+            new_status = cur_status
+            if req.paused is not None:
+                if cur_status in ("auth_invalid", "disabled_by_admin"):
+                    raise ServiceError(
+                        409,
+                        "status_locked",
+                        "账号当前处于登录态失效或管理员禁用状态，无法通过暂停开关恢复",
+                    )
+                new_status = "paused_by_user" if req.paused else "active"
+
+            new_do_share = int(row["do_share"])
+            if req.do_share is not None:
+                new_do_share = 1 if req.do_share else 0
+
+            new_delay = int(row["energy_delay_sec"])
+            if req.energy_delay_sec is not None:
+                new_delay = int(req.energy_delay_sec)
+
+            cur_window = str(row["schedule_window"])
+            new_window = cur_window
+            new_minute = int(row["assigned_minute_of_day"])
+            if req.schedule_window is not None:
+                if req.schedule_window != cur_window or req.schedule_window == "custom":
+                    new_window, new_minute = assign_schedule_minute(
+                        self.config.run_mode,
+                        req.schedule_window,
+                        req.custom_hhmm,
+                        rng=self._rng,
+                    )
+            elif req.custom_hhmm is not None:
+                if cur_window != "custom":
+                    raise ServiceError(
+                        400,
+                        "invalid_schedule_window",
+                        "仅 custom 调度窗口支持直接修改 custom_hhmm",
+                    )
+                new_window, new_minute = assign_schedule_minute(
+                    self.config.run_mode,
+                    "custom",
+                    req.custom_hhmm,
+                    rng=self._rng,
+                )
+
+            notify_cfg = self._decrypt_notify_config(
+                account_id,
+                str(row.get("notify_config_enc") or ""),
+            )
+
+            # 按通道执行留空保留 / 显式 clear_* 擦除
+            try:
+                if req.clear_bark:
+                    for bark_field in ("barkKey", "barkGroup", "barkMethod", "barkTtl", "barkIcon"):
+                        notify_cfg.pop(bark_field, None)
+                else:
+                    if isinstance(req.bark_key, str) and req.bark_key.strip():
+                        register_secret_value(req.bark_key.strip())
+                        notify_cfg["barkKey"] = validate_bark_key(req.bark_key.strip())
+                    if isinstance(req.bark_group, str) and req.bark_group.strip():
+                        group_clean = req.bark_group.strip()
+                        if len(group_clean) > 64:
+                            raise ValueError("bark_group 长度不能超过 64")
+                        notify_cfg["barkGroup"] = group_clean
+                    if isinstance(req.bark_method, str) and req.bark_method.strip():
+                        method_clean = req.bark_method.strip().lower()
+                        if method_clean not in ("get", "post"):
+                            raise ValueError("bark_method 仅支持 get 或 post")
+                        notify_cfg["barkMethod"] = method_clean
+                    if req.bark_ttl is not None:
+                        if not (0 <= int(req.bark_ttl) <= 86400):
+                            raise ValueError("bark_ttl 必须在 0 到 86400 之间")
+                        notify_cfg["barkTtl"] = int(req.bark_ttl)
+                    if isinstance(req.bark_icon, str) and req.bark_icon.strip():
+                        notify_cfg["barkIcon"] = validate_bark_icon(req.bark_icon.strip())
+
+                if req.clear_feishu:
+                    notify_cfg.pop("feishuWebhook", None)
+                elif isinstance(req.feishu_webhook, str) and req.feishu_webhook.strip():
+                    val = req.feishu_webhook.strip()
+                    register_secret_value(val)
+                    notify_cfg["feishuWebhook"] = validate_webhook_url("feishu", val)
+
+                if req.clear_dingtalk:
+                    notify_cfg.pop("dingtalkWebhook", None)
+                elif isinstance(req.dingtalk_webhook, str) and req.dingtalk_webhook.strip():
+                    val = req.dingtalk_webhook.strip()
+                    register_secret_value(val)
+                    notify_cfg["dingtalkWebhook"] = validate_webhook_url("dingtalk", val)
+
+                if req.clear_wecom:
+                    notify_cfg.pop("wecomWebhook", None)
+                elif isinstance(req.wecom_webhook, str) and req.wecom_webhook.strip():
+                    val = req.wecom_webhook.strip()
+                    register_secret_value(val)
+                    notify_cfg["wecomWebhook"] = validate_webhook_url("wecom", val)
+            except ValueError as exc:
+                raise ServiceError(400, "invalid_notify_config", redact_text(str(exc))) from None
+
+            new_notify_enc = self._encrypt_notify_config(account_id, notify_cfg)
+
+            conn.execute(
+                """
+                UPDATE accounts
+                SET status = ?,
+                    do_share = ?,
+                    energy_delay_sec = ?,
+                    schedule_window = ?,
+                    assigned_minute_of_day = ?,
+                    notify_config_enc = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    new_status,
+                    new_do_share,
+                    new_delay,
+                    new_window,
+                    new_minute,
+                    new_notify_enc,
+                    now_iso,
+                    account_id,
+                ),
+            )
+            updated_row = self._require_account(account_id, conn=conn)
+        return self._build_summary(updated_row)
+
+    def change_password(self, account_id: str, old_password: str, new_password: str) -> int:
+        """二次校验旧管理密码后更新密码哈希，递增 `token_version` 使全部旧 Cookie 失效。"""
+        try:
+            validated_new = validate_password(new_password)
+        except ValueError as exc:
+            raise ServiceError(400, "invalid_password", str(exc)) from None
+
+        row = self._require_account(account_id)
+        self._verify_account_password(row, old_password)
+        old_hash = str(row.get("password_hash") or "")
+        new_hash = self.crypto.hash_password(validated_new)
+        now_iso = self._now_iso()
+
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE accounts
+                SET password_hash = ?,
+                    token_version = token_version + 1,
+                    updated_at = ?
+                WHERE id = ? AND password_hash = ?
+                """,
+                (new_hash, now_iso, account_id, old_hash),
+            )
+            if cur.rowcount == 0:
+                exists = conn.execute("SELECT 1 FROM accounts WHERE id = ?", (account_id,)).fetchone()
+                if exists is None:
+                    raise ServiceError(404, "account_not_found", "账号不存在或已销毁")
+                raise ServiceError(409, "password_changed_concurrently", "密码状态已变更，请重试")
+            tv_row = conn.execute(
+                "SELECT token_version FROM accounts WHERE id = ?",
+                (account_id,),
+            ).fetchone()
+            return int(tv_row["token_version"])
+
+    def rebind_migration_json(
+        self,
+        account_id: str,
+        raw_json: str,
+        *,
+        session: Any = None,
+    ) -> dict[str, Any]:
+        """重新绑定迁移 JSON：强制校验与当前账号同一 `lynkco_user_id_hash`，更新凭据并恢复活跃状态。"""
+        row = self._require_account(account_id)
+        parsed = parse_migration_json(raw_json)
+        secrets = self.secrets_svc.get_secrets()
+        if not secrets:
+            raise ServiceError(
+                503,
+                "system_secrets_not_configured",
+                "服务端尚未初始化领克应用签名密钥，请联系管理员配置",
+            )
+
+        refreshed, lynkco_uid = verify_migration_credentials_online(
+            parsed["refreshToken"],
+            parsed["deviceId"],
+            secrets=secrets,
+            session=session,
+        )
+        uid_hash = self.crypto.blind_index("uid", lynkco_uid)
+        now_iso = self._now_iso()
+
+        with self.db.transaction() as conn:
+            cur_row = self._require_account(account_id, conn=conn)
+            if not hmac.compare_digest(str(cur_row["lynkco_user_id_hash"]), uid_hash):
+                raise ServiceError(
+                    409,
+                    "lynkco_account_mismatch",
+                    "新凭据对应的领克账号与当前登录账号不一致，禁止跨号覆盖",
+                )
+
+            new_status = (
+                "disabled_by_admin"
+                if str(cur_row["status"]) == "disabled_by_admin"
+                else "active"
+            )
+            token_enc, rt_enc, dev_enc = encrypt_account_credentials(
+                self.crypto,
+                account_id,
+                token=str(refreshed["token"]),
+                refresh_token=str(refreshed.get("refreshToken") or parsed["refreshToken"]),
+                device_id=parsed["deviceId"],
+            )
+            conn.execute(
+                """
+                UPDATE accounts
+                SET token_enc = ?,
+                    refresh_token_enc = ?,
+                    device_id_enc = ?,
+                    token_expire_at = ?,
+                    refresh_expire_at = ?,
+                    status = ?,
+                    auth_invalid_reason = '',
+                    auth_invalid_notified = 0,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    token_enc,
+                    rt_enc,
+                    dev_enc,
+                    refreshed.get("expireAt"),
+                    refreshed.get("refreshExpireAt"),
+                    new_status,
+                    now_iso,
+                    account_id,
+                ),
+            )
+            updated = self._require_account(account_id, conn=conn)
+        return self._build_summary(updated)
+
+    def export_migration_json(self, account_id: str, password: str) -> dict[str, Any]:
+        """二次验密后导出用户自有迁移 JSON，严格不含服务端 `system_secrets`。"""
+        row = self._require_account(account_id)
+        self._verify_account_password(row, password)
+
+        refresh_token = self.crypto.decrypt_field(
+            str(row.get("refresh_token_enc") or ""),
+            table="accounts",
+            record_id=account_id,
+            column="refresh_token_enc",
+        )
+        device_id = self.crypto.decrypt_field(
+            str(row.get("device_id_enc") or ""),
+            table="accounts",
+            record_id=account_id,
+            column="device_id_enc",
+        )
+        register_secret_value(refresh_token)
+
+        notify_cfg = self._decrypt_notify_config(
+            account_id,
+            str(row.get("notify_config_enc") or ""),
+        )
+
+        exported: dict[str, Any] = {
+            "refreshToken": refresh_token,
+            "deviceId": device_id,
+            "doShare": bool(row["do_share"]),
+            "energyDelaySec": int(row["energy_delay_sec"]),
+        }
+        for key in (
+            "barkKey",
+            "barkGroup",
+            "barkMethod",
+            "barkTtl",
+            "barkIcon",
+            "feishuWebhook",
+            "dingtalkWebhook",
+            "wecomWebhook",
+        ):
+            if key in notify_cfg and notify_cfg[key] not in (None, ""):
+                exported[key] = notify_cfg[key]
+        return exported
+
+    def destroy_account(self, account_id: str, password: str) -> None:
+        """二次验密后在同一事务中覆写密文、清空日志并物理销毁账号。"""
+        row = self._require_account(account_id)
+        self._verify_account_password(row, password)
+        if not self.db.hard_delete_account(account_id):
+            raise ServiceError(404, "account_not_found", "账号不存在或已销毁")
+
+    def list_logs(self, account_id: str, limit: int = 30) -> list[dict[str, Any]]:
+        """返回该账号最近 N 条脱敏运行历史。"""
+        self._require_account(account_id)
+        safe_limit = max(1, min(100, int(limit)))
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, biz_date, trigger_source, status, sign_ok, share_ok,
+                       point_before, point_after, continue_days, summary, created_at
+                FROM run_logs
+                WHERE account_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (account_id, safe_limit),
+            ).fetchall()
+
+        return [
+            {
+                "id": int(r["id"]),
+                "biz_date": str(r["biz_date"]),
+                "trigger_source": str(r["trigger_source"]),
+                "status": str(r["status"]),
+                "sign_ok": bool(r["sign_ok"]),
+                "share_ok": bool(r["share_ok"]),
+                "point_before": r["point_before"],
+                "point_after": r["point_after"],
+                "continue_days": r["continue_days"],
+                "summary": redact_text(str(r["summary"] or "")),
+                "created_at": str(r["created_at"]),
+            }
+            for r in rows
+        ]
+
+    def test_notify(self, account_id: str, *, session: Any = None) -> dict[str, Any]:
+        """向用户当前已配置渠道发送脱敏测试推送，返回脱敏后的逐渠道状态。"""
+        row = self._require_account(account_id)
+        notify_cfg = self._decrypt_notify_config(
+            account_id,
+            str(row.get("notify_config_enc") or ""),
+        )
+        extra_secrets = tuple(
+            str(notify_cfg.get(k) or "").strip()
+            for k in _NOTIFY_SECRET_KEYS
+            if str(notify_cfg.get(k) or "").strip()
+        )
+        raw_results = send_notifications_for_account(
+            "领克签到服务 · 测试推送",
+            f"- 账号：{row['display_label']}\n- 这是一条测试通知，说明当前推送渠道配置正常。",
+            notify_cfg,
+            bark_base_url=self.config.self_hosted_bark_base_url or None,
+            session=session,
+        )
+
+        channels: dict[str, dict[str, Any]] = {}
+        for channel in _NOTIFY_CHANNELS:
+            ch_res = raw_results.get(channel) or {"skipped": True}
+            skipped = bool(ch_res.get("skipped"))
+            entry: dict[str, Any] = {
+                "ok": not skipped,
+                "skipped": skipped,
+            }
+            if "error" in ch_res and ch_res["error"]:
+                entry["error"] = redact_text(str(ch_res["error"]), extra_secrets=extra_secrets)
+            channels[channel] = entry
+
+        return {
+            "any_sent": any(item["ok"] for item in channels.values()),
+            "channels": channels,
+        }
+
+    def clear_today_lock(self, account_id: str) -> None:
+        """清除当日完成幂等锁与重试冷却时间戳。"""
+        now_iso = self._now_iso()
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE accounts
+                SET last_success_date = NULL,
+                    retry_after_ts = NULL,
+                    retry_date = NULL,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (now_iso, account_id),
+            )
+            if cur.rowcount == 0:
+                raise ServiceError(404, "account_not_found", "账号不存在或已销毁")
