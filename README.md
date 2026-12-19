@@ -75,6 +75,11 @@
   - **Quantumult X**：[`lynkco-auto.qx.conf`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto.qx.conf)
   - **BoxJS 订阅**：[`lynkco.boxjs.json`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco.boxjs.json)
 
+### 轻云签 CloudCheck · Windows 托盘便携版（`win-v1.0.0`）
+
+- **GitHub Releases 直链**：[`CloudCheck-win-v1.0.0-win64.exe`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.0.0/CloudCheck-win-v1.0.0-win64.exe)（查看 [Release 说明页](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v1.0.0) · [`SHA256SUMS.txt`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.0.0/SHA256SUMS.txt)）
+- **文件校验**：`30,329,093` 字节（`28.92 MB`，Windows 10/11 64 位单文件无黑框托盘版）｜ SHA-256：`0d7fab26fe5edaf70485171f0612a783143edaaf8d1622650b1d7ba3755c6c9f`
+
 ---
 
 ## Android 独立双模式 APK 使用指南
@@ -268,7 +273,7 @@ INSTALL_DIR=/opt/cloudcheck sudo -E bash scripts/vm/setup_linux_vm.sh
 
 ### 方式三：Windows 桌面托盘便携版（`.exe` · 双击即用）
 
-面向不想安装 Python / Docker / WSL2 的 Windows 10/11 用户，提供无黑框单文件 64 位系统托盘版（[`win-v1.0.0`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v1.0.0)），双击自动生成 `.env.server`、静默提取官方 CDN 签名密钥并弹出浏览器控制台，右键托盘支持局域网/家庭组访问热切换、一键复制管理员令牌与免 UAC 开机自启。
+面向不想安装 Python / Docker / WSL2 的 Windows 10/11 用户，提供无黑框单文件 64 位系统托盘版：[`CloudCheck-win-v1.0.0-win64.exe`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.0.0/CloudCheck-win-v1.0.0-win64.exe)（`30,329,093` 字节 ｜ SHA-256：`0d7fab26fe5edaf70485171f0612a783143edaaf8d1622650b1d7ba3755c6c9f` ｜ [Release 页](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v1.0.0)）。双击自动生成 `.env.server`、静默提取官方 CDN 签名密钥并弹出浏览器控制台，右键托盘支持局域网/家庭组访问热切换、一键复制管理员令牌与免 UAC 开机自启。
 
 - **本机一键源码打包（含自动真机 `.exe` 烟测）**：
 ```powershell
@@ -322,6 +327,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -TagNam
 ---
 
 ## 版本更新日志
+
+- **[`win-v1.0.0`（轻云签 CloudCheck · Windows 64 位无黑框系统托盘便携版）](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v1.0.0)**：基于 Python 3.12 + PyInstaller `--onefile --noconsole` 与 `pystray` 封装原生 Windows `.exe`（`30,329,093` 字节，`SHA-256: 0d7fab26fe5edaf70485171f0612a783143edaaf8d1622650b1d7ba3755c6c9f`）；配备超采样平滑渲染的蓝色双线云签 `.ico` 图标，支持零配置 `.env.server` 自动生成、后台静默提取 CDN 签名密钥、单实例互斥唤起、局域网/家庭组访问热切换、一键复制管理员令牌、免 UAC 开机自启及 GitHub Actions 自动构建发布。
 
 - **轻云签 · CloudCheck（开源个人与家庭组 Web 服务端升级）**：全面移除支付、订单与商业化模块，升级为面向个人/家庭组自用的纯净开源方案；重塑品牌名称与蓝色双线云签图标（`favicon.svg`）及灰白极简线条动效 UI；保留并强化 **20 位 Ed25519 + 秒级时间戳加密邀请码**、AES-256-GCM 字段加密、Co客积分/能量体准确术语与跳秒冷却/详尽诊断日志；新增 Linux 虚拟机 / Windows WSL2 `systemd` 一键部署脚本与模板（`deploy/systemd/`、`scripts/vm/`）。
 
