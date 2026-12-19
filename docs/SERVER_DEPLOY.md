@@ -7,6 +7,51 @@
 
 ---
 
+## 快速通道：AI 助手一键部署与配置提示词（复制即用）
+
+> 将下方代码块完整复制给支持终端/SSH 的 AI 编程助手（如 Antigravity、Claude Code、Cursor、Codex 等），先修改「我的部署参数」再发送即可自动完成拉取、配置、初始化与验收。
+
+```markdown
+请帮我一键部署并配置开源项目「轻云签 · CloudCheck」（https://github.com/zimiaonei/lynkco-shizuku-auto.git ）的个人/家庭组 Web 服务端，全程遵循安全红线，完成后输出脱敏验收结果。
+
+### 我的部署参数（执行前按需修改）
+- 部署方式：`Docker Compose`（可选：`Docker Compose` / `Linux 虚拟机 systemd` / `Windows WSL2 Ubuntu`）
+- 目标主机与目录：本机或 SSH 别名 `<host>`，安装目录 `/opt/cloudcheck`（端口 `8100`）
+- 对外访问地址：`http://127.0.0.1:8100`（若配置公网域名 HTTPS，改为 `https://your.domain.com` 并注明启用 Nginx + Certbot）
+- 运行模式 `RUN_MODE`：`self_hosted`（公网多用户可改为 `public`）
+- 邀请码准入 `REQUIRE_INVITE_CODE`：`true`（推荐家庭组保持开启）
+- 国内 PyPI 镜像：`https://mirrors.aliyun.com/pypi/simple/`（海外服务器可留空走默认源）
+- 可选配置：
+  - 是否自动生成首批 20 位 Ed25519 加密邀请码：`是（1 枚永久成员）` / `否`
+  - 是否配置管理员运维告警（Bark / 飞书 / 钉钉 / 企微 Webhook）：`否`（若需配置请提示我单独安全填入，勿写进公开记录）
+
+### 执行步骤要求
+1. **拉取代码并先读真实模板**：克隆或更新仓库（`git clone https://github.com/zimiaonei/lynkco-shizuku-auto.git` 或 `git pull --ff-only`），先阅读仓内真实配置与脚本：`docker-compose.yml`、`.env.server.example`、`deploy/nginx/lynkco-web.conf.example`、`deploy/systemd/cloudcheck.service.example`、`scripts/vm/setup_linux_vm.sh`、`scripts/vm/setup_wsl_from_windows.ps1` 与 `docs/SERVER_DEPLOY.md`，严禁凭记忆猜参数。
+2. **安全生成或保留环境文件 `.env.server`**：
+   - 若目录已有 `.env.server`，**严禁覆盖或重置**（`SERVER_MASTER_KEY` 丢失会导致数据库密文永久不可解密）。
+   - 若不存在，从 `.env.server.example` 复制创建，使用 `openssl rand -base64 32` 生成 `SERVER_MASTER_KEY`、使用 `openssl rand -hex 24` 生成 `SERVER_ADMIN_TOKEN`，并设置 `chmod 600 .env.server`。
+   - 按我的参数设置 `RUN_MODE`、`PUBLIC_BASE_URL`、`REQUIRE_INVITE_CODE`；仅本机明文 HTTP 调试时设 `COOKIE_SECURE=false`，HTTPS 反代场景设 `COOKIE_SECURE=true`。
+3. **按所选方式幂等部署**：
+   - **Docker Compose**：创建 `data/` 并执行 `chmod 700 data && chown -R 10001:10001 data`；若已有 `data/lynkco_server.db` 须先在线热备份至 `backups/`；执行 `docker compose up -d --build`（国内服务器附带 `PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/`）并等待容器状态变为 `healthy`。
+   - **Linux 虚拟机 / Ubuntu `systemd`**：使用 `INSTALL_DIR=/opt/cloudcheck`（国内按需附带 `PIP_INDEX_URL`）运行 `sudo -E bash scripts/vm/setup_linux_vm.sh`，确认 `cloudcheck.service` 处于 `active`。
+   - **Windows WSL2 Ubuntu**：先运行 `powershell -ExecutionPolicy Bypass -File .\scripts\vm\setup_wsl_from_windows.ps1 -Preview` 核对参数，再去掉 `-Preview` 执行（该脚本会自动通过 Base64 传输规避 CRLF 换行问题），并在 Windows 宿主机校验 `http://127.0.0.1:8100/api/health`。
+4. **初始化应用签名密钥**：确认 `/api/health` 中 `secrets_ready` 为 `true`（若为 `false`，在服务环境内调用 `AppSecretsService.refresh_from_cdn()` 或提醒我登录 `/admin` 点击「一键从官方 CDN 切片提取」）。
+5. **按需收尾配置**：
+   - 若指定了公网域名与 HTTPS，基于 `deploy/nginx/lynkco-web.conf.example` 配置 Nginx + Certbot 证书（替换所有 `cloudcheck.example.com`），执行 `nginx -t && systemctl reload nginx` 后重启服务使 `COOKIE_SECURE=true` 生效。
+   - 若需要首批邀请码或运维告警，优先引导或调用对应 `/api/admin/*` 接口加密写入数据库（不要明文打印在日志里）。
+6. **端到端验收**：
+   - 验证 `/api/health` 返回 `200` 且包含 `"ok": true`、`"db_ok": true`、`"scheduler_running": true`、`"secrets_ready": true`；
+   - 验证 `/`、`/admin` 返回 `200` 且包含「轻云签」与 `favicon.svg`；
+   - 验证 `/static/favicon.svg` 返回 `200`（`image/svg+xml`），确认无残余支付路由（`/pricing` 与 `/api/public/plans` 均返回 `404`）。
+
+### 严格安全红线
+- **严禁**在回复、终端日志或文件中明文打印 `SERVER_MASTER_KEY`、`SERVER_ADMIN_TOKEN`、用户 Token、`INVITE_ED25519_PRIVATE_KEY`、Bark Key 或 Webhook URL；仅提示我本机查看 `.env.server` 的路径。
+- **严禁**把 `.env`、`.env.server`、`data/`、`backups/` 纳入 Git 跟踪或推送至远端仓库。
+- **严禁**未经确认删除已有数据库或覆盖现有 `.env.server`；升级前务必先做 SQLite 热备份。
+```
+
+---
+
 ## 一、使用前必读：单设备互斥登录与隐私架构
 
 > [!WARNING]
