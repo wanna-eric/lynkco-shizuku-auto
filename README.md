@@ -5,7 +5,7 @@
 > 1. **单设备互斥登录风险**：领克官方同一手机号账号仅允许**单设备在线**。使用 **直连协议方案**（Android 直连协议模式 / 全部 iOS 方案 / 自部署 Web 服务端）完成短信登录或 Token 续期后，会**顶掉**本机或其他设备上已登录的领克官方 App（影响远程控车、蓝牙钥匙、数字钥匙）；反之在官方 App 重新登录也会导致协议端失效。**主力控车安卓机请优先选择「Shizuku 控屏模式」（绝不互踢）**。
 > 2. **合规与责任边界**：本项目仅用于个人学习、移动端自动化技术研究与自用设备日常效率体验，与领克（Lynk & Co）及任何相关官方均无关联，严禁商用、代签牟利或闭源收费分发。**使用前请完整阅读文末[风险提示、免责声明、用户协议与开源声明](#风险提示免责声明用户协议与开源声明)**。
 
-领克 App 每日签到与帖子分享自动化开源工具集，全面覆盖 **Android 独立双模式正式签名 APK（`v1.1.0` · Shizuku 控屏 + 直连协议 + 多镜像在线 OTA）**、**iOS 零编译跨宿主全生态套件（`ios-v1.0.0` 正式版 · 免 Mac / 免开发者账号 / 永不掉签）**、**轻云签 · CloudCheck 开源自部署 Web 服务端（个人与家庭组方案 · Windows 独立窗口版 `win-v1.1.0` + Docker + Linux 虚拟机/WSL2 · 无支付商业模块 · 20 位 Ed25519 加密邀请码）** 以及 **Python 与 Termux 自动化脚本链路**。
+领克 App 每日签到与帖子分享自动化开源工具集，全面覆盖 **Android 独立双模式正式签名 APK（`v1.1.0` · Shizuku 控屏 + 直连协议 + 多镜像在线 OTA）**、**iOS 零编译跨宿主全生态套件（`ios-v1.0.0` 正式版 · 免 Mac / 免开发者账号 / 永不掉签）**、**轻云签 · CloudCheck 开源自部署 Web 服务端（个人与家庭组方案 · Windows 独立窗口版 `win-v1.1.1` + Docker + Linux 虚拟机/WSL2 · 无支付商业模块 · 20 位 Ed25519 加密邀请码）** 以及 **Python 与 Termux 自动化脚本链路**。
 
 > **快速导航**：[一分钟选型速查](#一分钟看懂我该选哪套方案) · [立即下载与校验](#立即下载与校验清单) · [Android 使用手册](#android-独立双模式-apk-使用指南) · [iOS 使用手册](#ios-零编译全生态套件使用指南) · [高频排错 FAQ](#高频问题快速排错) · [Python 与 Termux](#python-与-termux-脚本链路) · [Web 服务端自部署与 AI 一键提示词](#轻云签-cloudcheck--开源自部署-web-服务端docker--linux-虚拟机--wsl2) · [更新日志](#版本更新日志) · [源码构建](#从源码构建与测试) · [风险与合规声明](#风险提示免责声明用户协议与开源声明)
 
@@ -75,10 +75,10 @@
   - **Quantumult X**：[`lynkco-auto.qx.conf`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto.qx.conf)
   - **BoxJS 订阅**：[`lynkco.boxjs.json`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco.boxjs.json)
 
-### 轻云签 CloudCheck · Windows 独立窗口版（`win-v1.1.0`）
+### 轻云签 CloudCheck · Windows 独立窗口版（`win-v1.1.1`）
 
-- **GitHub Releases 直链**：[`CloudCheck-win-v1.1.0-win64.exe`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.0/CloudCheck-win-v1.1.0-win64.exe)（查看 [Release 说明页](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v1.1.0) · [`SHA256SUMS.txt`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.0/SHA256SUMS.txt)）
-- **文件校验**：`32,242,689` 字节（`30.75 MB`，Windows 10/11 64 位原生 Edge WebView2 独立窗口 + 托盘常驻）｜ SHA-256：`1eb895ce33dcd2e906947f0125e9aada1a06b1d3162ca2852e1b02047551fa45`
+- **GitHub Releases 直链**：[`CloudCheck-win-v1.1.1-win64.exe`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.1/CloudCheck-win-v1.1.1-win64.exe)（查看 [Release 说明页](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v1.1.1) · [`SHA256SUMS.txt`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.1/SHA256SUMS.txt)）
+- **文件校验**：`32,259,849` 字节（`30.77 MB`，Windows 10/11 64 位原生 Edge WebView2 独立窗口 + 托盘常驻）｜ SHA-256：`b96dc407220b2774bf494593570eb7f751c586acd1e02a7cc10115ae6e649d6e`
 
 ---
 
@@ -273,11 +273,11 @@ INSTALL_DIR=/opt/cloudcheck sudo -E bash scripts/vm/setup_linux_vm.sh
 
 ### 方式三：Windows 独立窗口版（`.exe` · Edge WebView2 + 托盘常驻）
 
-面向不想安装 Python / Docker / WSL2 的 Windows 10/11 用户，提供原生 **Edge WebView2** 独立桌面窗口 + 系统托盘常驻便携版：[`CloudCheck-win-v1.1.0-win64.exe`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.0/CloudCheck-win-v1.1.0-win64.exe)（`32,242,689` 字节 ｜ SHA-256：`1eb895ce33dcd2e906947f0125e9aada1a06b1d3162ca2852e1b02047551fa45` ｜ [Release 页](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v1.1.0)）。双击即打开 `1180×780` 独立应用窗口，自动生成 `.env.server`、静默提取官方 CDN 签名密钥并持久化会话到 `data/webview_data`；托盘支持开机静默自启（`--silent`）、启动时静默到托盘、关闭窗口最小化到托盘、重复双击唤醒已隐藏窗口与局域网/家庭组访问热切换。
+面向不想安装 Python / Docker / WSL2 的 Windows 10/11 用户，提供原生 **Edge WebView2** 独立桌面窗口 + 系统托盘常驻便携版：[`CloudCheck-win-v1.1.1-win64.exe`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.1/CloudCheck-win-v1.1.1-win64.exe)（`32,259,849` 字节 ｜ SHA-256：`b96dc407220b2774bf494593570eb7f751c586acd1e02a7cc10115ae6e649d6e` ｜ [Release 页](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v1.1.1)）。双击即打开 `1180×780` 独立应用窗口，自动生成 `.env.server`、静默提取官方 CDN 签名密钥并持久化会话到 `data/webview_data`；托盘支持开机静默自启（`--silent`）、启动时静默到托盘、关闭窗口最小化到托盘、重复双击唤醒已隐藏窗口与局域网/家庭组访问热切换。
 
 - **本机一键源码打包（含 `--check-runtime` 与真机 `.exe` 烟测）**：
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Version 1.1.0 -TagName win-v1.1.0
+powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Version 1.1.1 -TagName win-v1.1.1
 # 国内网络加速安装打包依赖：附加 -PipIndexUrl https://mirrors.aliyun.com/pypi/simple/
 ```
 
@@ -327,6 +327,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Versio
 ---
 
 ## 版本更新日志
+
+- **[`win-v1.1.1`（轻云签 CloudCheck · 领克 App 登录态只读校验与手动登出/重登管控）](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v1.1.1)**：同步 Web 与 Windows 桌面版（`32,259,849` 字节，`SHA-256: b96dc407220b2774bf494593570eb7f751c586acd1e02a7cc10115ae6e649d6e`），新增登录平台时的单次只读领克登录态校验（零写操作、不触发签到与推送）；检测到被官方 App 顶下线或手动登出时在登录页直接弹出领克极验滑块短信 / 迁移 JSON 登录弹窗；控制台与「安全与账号」页新增「检测领克登录态」「登录领克 App」「登出领克 App」独立管控，手动登出物理清空云端凭据且保留平台密码、调度与推送配置。
 
 - **[`win-v1.1.0`（轻云签 CloudCheck · Windows 原生独立窗口版）](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v1.1.0)**：基于 `pywebview` / Edge WebView2 新增 `1180×780` 独立桌面应用窗口（`32,242,689` 字节，`SHA-256: 1eb895ce33dcd2e906947f0125e9aada1a06b1d3162ca2852e1b02047551fa45`），持久化 Cookie 与 7 天管理会话至便携目录 `data/webview_data`；支持免 UAC 开机静默自启动（`--silent`）、启动时静默到托盘、关闭窗口最小化到托盘、Win32 命名事件重复双击唤醒已隐藏窗口、无 WebView2 时优雅降级至默认浏览器，以及 `--check-runtime` 运行时自检。
 
