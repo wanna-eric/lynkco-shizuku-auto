@@ -11,6 +11,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
+import sys
 import threading
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -41,7 +42,17 @@ from server.services.scheduler import StaggeredScheduler
 from server.services.task_executor import TaskExecutor
 from src.lynkco.common import _redact_log_record, redact_text
 
-STATIC_DIR = Path(__file__).resolve().parent / "static"
+def _resolve_static_dir() -> Path:
+    """兼容源码运行与 PyInstaller `--onefile` 解包目录（`sys._MEIPASS`）。"""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bundled = Path(meipass) / "server" / "static"
+        if bundled.is_dir():
+            return bundled
+    return Path(__file__).resolve().parent / "static"
+
+
+STATIC_DIR = _resolve_static_dir()
 
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _GEETEST_DOMAINS = (

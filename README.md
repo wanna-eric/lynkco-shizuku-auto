@@ -5,7 +5,7 @@
 > 1. **单设备互斥登录风险**：领克官方同一手机号账号仅允许**单设备在线**。使用 **直连协议方案**（Android 直连协议模式 / 全部 iOS 方案 / 自部署 Web 服务端）完成短信登录或 Token 续期后，会**顶掉**本机或其他设备上已登录的领克官方 App（影响远程控车、蓝牙钥匙、数字钥匙）；反之在官方 App 重新登录也会导致协议端失效。**主力控车安卓机请优先选择「Shizuku 控屏模式」（绝不互踢）**。
 > 2. **合规与责任边界**：本项目仅用于个人学习、移动端自动化技术研究与自用设备日常效率体验，与领克（Lynk & Co）及任何相关官方均无关联，严禁商用、代签牟利或闭源收费分发。**使用前请完整阅读文末[风险提示、免责声明、用户协议与开源声明](#风险提示免责声明用户协议与开源声明)**。
 
-领克 App 每日签到与帖子分享自动化开源工具集，全面覆盖 **Android 独立双模式正式签名 APK（`v1.1.0` · Shizuku 控屏 + 直连协议 + 多镜像在线 OTA）**、**iOS 零编译跨宿主全生态套件（`ios-v1.0.0` 正式版 · 免 Mac / 免开发者账号 / 永不掉签）**、**轻云签 · CloudCheck 开源自部署 Web 服务端（个人与家庭组方案 · Docker + Linux 虚拟机/WSL2 一键部署 · 无支付商业模块 · 20 位 Ed25519 加密邀请码）** 以及 **Python 与 Termux 自动化脚本链路**。
+领克 App 每日签到与帖子分享自动化开源工具集，全面覆盖 **Android 独立双模式正式签名 APK（`v1.1.0` · Shizuku 控屏 + 直连协议 + 多镜像在线 OTA）**、**iOS 零编译跨宿主全生态套件（`ios-v1.0.0` 正式版 · 免 Mac / 免开发者账号 / 永不掉签）**、**轻云签 · CloudCheck 开源自部署 Web 服务端（个人与家庭组方案 · Windows 托盘 `.exe` 便携版 `win-v1.0.0` + Docker + Linux 虚拟机/WSL2 · 无支付商业模块 · 20 位 Ed25519 加密邀请码）** 以及 **Python 与 Termux 自动化脚本链路**。
 
 > **快速导航**：[一分钟选型速查](#一分钟看懂我该选哪套方案) · [立即下载与校验](#立即下载与校验清单) · [Android 使用手册](#android-独立双模式-apk-使用指南) · [iOS 使用手册](#ios-零编译全生态套件使用指南) · [高频排错 FAQ](#高频问题快速排错) · [Python 与 Termux](#python-与-termux-脚本链路) · [Web 服务端自部署与 AI 一键提示词](#轻云签-cloudcheck--开源自部署-web-服务端docker--linux-虚拟机--wsl2) · [更新日志](#版本更新日志) · [源码构建](#从源码构建与测试) · [风险与合规声明](#风险提示免责声明用户协议与开源声明)
 
@@ -21,6 +21,7 @@
 | **Android · 直连协议**（备用机推荐） | 安卓备用机 / 无需常驻官方 App | **会单设备互踢** | **无**（免 Shizuku / 免微信 / 免亮屏） | 精确闹钟后台秒级静默执行 | 免微信转发直拿分享分、一键提密钥 + 内置滑块登录、被顶告警防惊扰 |
 | **iOS · Scriptable 脚本**（iOS 免费主推） | 所有 iPhone 车主（无代理也能用） | **会单设备互踢** | 免费 Scriptable + 系统「快捷指令」 | 「快捷指令」锁屏静默自动执行 | 完全免费、永不掉签、不占 VPN、桌面小组件、8 路国内镜像自更 |
 | **iOS · 小火箭 / Loon / Surge / Stash / 圈X** | 已安装主流代理客户端的 iPhone | **会单设备互踢** | 对应代理客户端 | Loon/Surge/Stash/圈X 原生 Cron；小火箭配快捷指令 | 内置 `http://lynkco.auto/` 图形控制台 + 可选 MITM 捕获 + 无损迁移 |
+| **轻云签 CloudCheck · Windows 托盘 `.exe`**（电脑零配置推荐） | Windows 10/11 个人电脑 / 家庭局域网主机 | **会单设备互踢** | **无**（双击即用，单文件便携） | 系统托盘常驻 + 免 UAC 开机自启 | 无黑框蓝云签图标、自动生成密钥与 CDN 提密、局域网热切换、复制令牌 |
 | **轻云签 CloudCheck · Web 服务端**（个人 / 家庭组推荐） | 自有云服务器 / VPS / NAS / 本地 Linux 虚拟机或 WSL2 | **会单设备互踢** | Docker 或 Ubuntu `systemd` 一键脚本 | 东八区错峰后台调度 + 全局熔断保护 | 零支付纯净开源、20 位 Ed25519 加密邀请码、AES-256-GCM 加密、无明文手机号、一键物理销毁 |
 
 ### 隐私与安全架构（本地客户端 vs. 开源自部署 Web 服务端）
@@ -265,7 +266,17 @@ powershell -ExecutionPolicy Bypass -File .\scripts\vm\setup_wsl_from_windows.ps1
 INSTALL_DIR=/opt/cloudcheck sudo -E bash scripts/vm/setup_linux_vm.sh
 ```
 
-### 方式三：AI 助手一键部署与配置提示词（复制即用）
+### 方式三：Windows 桌面托盘便携版（`.exe` · 双击即用）
+
+面向不想安装 Python / Docker / WSL2 的 Windows 10/11 用户，提供无黑框单文件 64 位系统托盘版（[`win-v1.0.0`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v1.0.0)），双击自动生成 `.env.server`、静默提取官方 CDN 签名密钥并弹出浏览器控制台，右键托盘支持局域网/家庭组访问热切换、一键复制管理员令牌与免 UAC 开机自启。
+
+- **本机一键源码打包（含自动真机 `.exe` 烟测）**：
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -TagName win-v1.0.0
+# 国内网络加速安装打包依赖：附加 -PipIndexUrl https://mirrors.aliyun.com/pypi/simple/
+```
+
+### 方式四：AI 助手一键部署与配置提示词（复制即用）
 
 > 将下方代码块完整复制给支持终端/SSH 的 AI 编程助手（如 Antigravity、Claude Code、Cursor、Codex 等），先修改「我的部署参数」再发送即可自动完成拉取、配置、初始化与验收。
 
@@ -368,13 +379,14 @@ python -m unittest tests.test_keyvault tests.test_protocol_reentrant -v
 
 ```text
 .
-├── .github/workflows/       # Android 多镜像 OTA 发布与 iOS 镜像同步/CDN 刷新工作流
+├── .github/workflows/       # Android OTA、iOS 镜像同步与 Windows EXE 自动发布工作流
 ├── android/                 # Android 独立双模式 APK（Kotlin + Jetpack Compose + ML Kit OCR + OTA）
 │   └── update-manifest.json # Android 在线 OTA 版本与校验清单
 ├── ios/                     # iOS 零编译跨宿主套件（Scriptable / 小火箭 / Loon / Surge / Stash / 圈X）
 │   ├── dist/                # 零依赖构建产物与 8 路更新清单（update-manifest.json）
 │   └── modules/             # 各代理客户端一键订阅模块与 BoxJS 订阅
 ├── server/                  # 轻云签 CloudCheck 开源自部署 Web 服务端（FastAPI + SQLite WAL + AES-256-GCM）
+│   ├── desktop_win.py       # Windows 64 位无黑框系统托盘桌面版入口
 │   ├── invite_crypto.py     # 20 位 Ed25519 + 秒级时间戳 SIV 加密邀请码引擎
 │   ├── routers/             # 公开健康检查、认证登录、个人面板与零明文 /admin 路由
 │   ├── services/            # 加密账号、CDN 提密钥、调度熔断与管理员运维告警服务
@@ -382,12 +394,14 @@ python -m unittest tests.test_keyvault tests.test_protocol_reentrant -v
 │   └── tests/               # Web 服务端全离线单元测试套件
 ├── deploy/
 │   ├── nginx/               # 通用 Nginx HTTPS 反向代理配置模板（lynkco-web.conf.example）
-│   └── systemd/             # Linux 虚拟机 / WSL2 systemd 服务模板（cloudcheck.service.example）
+│   ├── systemd/             # Linux 虚拟机 / WSL2 systemd 服务模板（cloudcheck.service.example）
+│   └── windows/             # Windows 桌面版图标资源（cloudcheck.ico / cloudcheck_tray.png）
 ├── docs/                    # 部署教程（SERVER_DEPLOY.md）、设计文档与实现计划
 ├── scripts/
 │   ├── android/             # OTA 清单生成与 CNB Release 发布脚本
 │   ├── termux/              # Termux 脱机部署与定时调度脚本
 │   ├── vm/                  # Linux 虚拟机与 Windows WSL2 一键部署脚本
+│   ├── windows/             # Windows 图标生成与 PyInstaller 一键打包烟测脚本
 │   └── *.ps1                # Windows 计划任务注册/卸载脚本
 ├── src/
 │   ├── lynkco/              # Python 协议 API 签到、分享与多渠道通知模块
@@ -398,8 +412,9 @@ python -m unittest tests.test_keyvault tests.test_protocol_reentrant -v
 ├── .env.example             # 本地脚本环境变量配置模板
 ├── .env.server.example      # Web 服务端容器环境变量配置模板
 ├── requirements.txt         # 桌面端 Python 依赖清单
-├── requirements-server.txt  # Web 服务端独立依赖清单（Python 3.12+）
-└── requirements-termux.txt  # Termux 精简依赖清单
+├── requirements-server.txt          # Web 服务端独立依赖清单（Python 3.12+）
+├── requirements-windows-desktop.txt # Windows 桌面托盘版打包依赖清单（pystray + Pillow + PyInstaller）
+└── requirements-termux.txt          # Termux 精简依赖清单
 ```
 
 ---

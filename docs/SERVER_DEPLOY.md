@@ -169,7 +169,24 @@ sudo systemctl status cloudcheck.service --no-pager
 
 ---
 
-## 四、首次初始化、20 位加密邀请码与运维告警
+## 四、方案三：Windows 桌面托盘便携版（`.exe` · 双击即用）
+
+无需安装 Docker、Python 或 WSL2，下载 [GitHub Releases](https://github.com/zimiaonei/lynkco-shizuku-auto/releases) 中的 `CloudCheck-win-v1.0.0-win64.exe` 直接双击即可运行：
+
+- **便携数据目录**：优先级为 `--data-dir` > `.exe` 同级目录（若可写） > `%LOCALAPPDATA%\CloudCheck`。
+- **零配置初始化**：首次启动自动生成强随机 `.env.server`（绝不覆盖已有文件）并在后台静默从官方 CDN 提取应用签名密钥。
+- **托盘菜单功能**：打开主控制台（默认单击/双击）、打开管理后台（`/admin`）、一键复制管理员令牌、局域网/家庭组访问（`0.0.0.0` 热切换重启）、复制局域网访问地址、免 UAC 开机自启（`HKCU\...\Run`）、刷新应用签名密钥、打开配置/日志目录与安全退出。
+- **支持 CLI 参数**：`--minimized`、`--no-browser`、`--headless`、`--lan`、`--port <N>`、`--data-dir <PATH>`、`--version`。
+- **源码自行打包与烟测**：
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -TagName win-v1.0.0
+# 国内网络加速安装依赖：
+powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -TagName win-v1.0.0 -PipIndexUrl https://mirrors.aliyun.com/pypi/simple/
+```
+
+---
+
+## 五、首次初始化、20 位加密邀请码与运维告警
 
 ### 1. 登录 `/admin` 并初始化应用签名密钥
 1. 访问 `https://你的域名/admin`（本地虚拟机 / WSL2 为 `http://127.0.0.1:8100/admin`）。
@@ -201,7 +218,7 @@ sudo systemctl status cloudcheck.service --no-pager
 
 ---
 
-## 五、数据备份、恢复与版本升级
+## 六、数据备份、恢复与版本升级
 
 > [!CAUTION]
 > **必须同时备份 `.env.server`（含 `SERVER_MASTER_KEY`）与 `data/lynkco_server.db`！**
@@ -232,7 +249,7 @@ docker compose up -d --build
 
 ---
 
-## 六、常见排错 FAQ
+## 七、常见排错 FAQ
 
 - **Q1：本机 `http://127.0.0.1:8100` 登录成功却立即提示未登录 / CSRF 校验失败？**
   - 本地明文 HTTP 调试必须设置 `RUN_MODE=self_hosted` 且 `COOKIE_SECURE=false`。

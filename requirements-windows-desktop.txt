@@ -1,0 +1,5 @@
+# 轻云签 · CloudCheck Windows 64 位系统托盘桌面版打包依赖（Python 3.12+）
+-r requirements-server.txt
+pystray==0.19.5
+pillow>=11.0.0,<14.0.0
+pyinstaller>=6.10.0

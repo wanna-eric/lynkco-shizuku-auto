@@ -1,6 +1,10 @@
 # Python
 .venv/
 .venv-server/
+.venv-winbuild/
+build/
+dist/
+*.spec
 __pycache__/
 *.py[cod]
 *.egg-info/
