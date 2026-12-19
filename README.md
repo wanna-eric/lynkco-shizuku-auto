@@ -75,10 +75,10 @@
   - **Quantumult X**：[`lynkco-auto.qx.conf`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto.qx.conf)
   - **BoxJS 订阅**：[`lynkco.boxjs.json`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco.boxjs.json)
 
-### 轻云签 CloudCheck · Windows 托盘便携版（`win-v1.0.0`）
+### 轻云签 CloudCheck · Windows 独立窗口版（`win-v1.1.0`）
 
-- **GitHub Releases 直链**：[`CloudCheck-win-v1.0.0-win64.exe`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.0.0/CloudCheck-win-v1.0.0-win64.exe)（查看 [Release 说明页](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v1.0.0) · [`SHA256SUMS.txt`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.0.0/SHA256SUMS.txt)）
-- **文件校验**：`30,329,093` 字节（`28.92 MB`，Windows 10/11 64 位单文件无黑框托盘版）｜ SHA-256：`0d7fab26fe5edaf70485171f0612a783143edaaf8d1622650b1d7ba3755c6c9f`
+- **GitHub Releases 直链**：[`CloudCheck-win-v1.1.0-win64.exe`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.0/CloudCheck-win-v1.1.0-win64.exe)（查看 [Release 说明页](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v1.1.0) · [`SHA256SUMS.txt`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.0/SHA256SUMS.txt)）
+- **文件校验**：`32,242,689` 字节（`30.75 MB`，Windows 10/11 64 位原生 Edge WebView2 独立窗口 + 托盘常驻）｜ SHA-256：`1eb895ce33dcd2e906947f0125e9aada1a06b1d3162ca2852e1b02047551fa45`
 
 ---
 
@@ -273,7 +273,7 @@ INSTALL_DIR=/opt/cloudcheck sudo -E bash scripts/vm/setup_linux_vm.sh
 
 ### 方式三：Windows 独立窗口版（`.exe` · Edge WebView2 + 托盘常驻）
 
-面向不想安装 Python / Docker / WSL2 的 Windows 10/11 用户，提供原生 **Edge WebView2** 独立桌面窗口 + 系统托盘常驻便携版（[`win-v1.1.0`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v1.1.0)），双击即打开 `1180×780` 独立应用窗口，自动生成 `.env.server`、静默提取官方 CDN 签名密钥并持久化会话到 `data/webview_data`；托盘支持开机静默自启（`--silent`）、启动时静默到托盘、关闭窗口最小化到托盘、重复双击唤醒已隐藏窗口与局域网/家庭组访问热切换。
+面向不想安装 Python / Docker / WSL2 的 Windows 10/11 用户，提供原生 **Edge WebView2** 独立桌面窗口 + 系统托盘常驻便携版：[`CloudCheck-win-v1.1.0-win64.exe`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.0/CloudCheck-win-v1.1.0-win64.exe)（`32,242,689` 字节 ｜ SHA-256：`1eb895ce33dcd2e906947f0125e9aada1a06b1d3162ca2852e1b02047551fa45` ｜ [Release 页](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v1.1.0)）。双击即打开 `1180×780` 独立应用窗口，自动生成 `.env.server`、静默提取官方 CDN 签名密钥并持久化会话到 `data/webview_data`；托盘支持开机静默自启（`--silent`）、启动时静默到托盘、关闭窗口最小化到托盘、重复双击唤醒已隐藏窗口与局域网/家庭组访问热切换。
 
 - **本机一键源码打包（含 `--check-runtime` 与真机 `.exe` 烟测）**：
 ```powershell
@@ -327,6 +327,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Versio
 ---
 
 ## 版本更新日志
+
+- **[`win-v1.1.0`（轻云签 CloudCheck · Windows 原生独立窗口版）](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v1.1.0)**：基于 `pywebview` / Edge WebView2 新增 `1180×780` 独立桌面应用窗口（`32,242,689` 字节，`SHA-256: 1eb895ce33dcd2e906947f0125e9aada1a06b1d3162ca2852e1b02047551fa45`），持久化 Cookie 与 7 天管理会话至便携目录 `data/webview_data`；支持免 UAC 开机静默自启动（`--silent`）、启动时静默到托盘、关闭窗口最小化到托盘、Win32 命名事件重复双击唤醒已隐藏窗口、无 WebView2 时优雅降级至默认浏览器，以及 `--check-runtime` 运行时自检。
 
 - **[`win-v1.0.0`（轻云签 CloudCheck · Windows 64 位无黑框系统托盘便携版）](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v1.0.0)**：基于 Python 3.12 + PyInstaller `--onefile --noconsole` 与 `pystray` 封装原生 Windows `.exe`（`30,329,093` 字节，`SHA-256: 0d7fab26fe5edaf70485171f0612a783143edaaf8d1622650b1d7ba3755c6c9f`）；配备超采样平滑渲染的蓝色双线云签 `.ico` 图标，支持零配置 `.env.server` 自动生成、后台静默提取 CDN 签名密钥、单实例互斥唤起、局域网/家庭组访问热切换、一键复制管理员令牌、免 UAC 开机自启及 GitHub Actions 自动构建发布。
 
