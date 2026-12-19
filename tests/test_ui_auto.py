@@ -1305,7 +1305,7 @@ class TestLoopbackAndTermuxCompat(unittest.TestCase):
 
         fake_sock = mock.MagicMock()
         fake_sock.recvfrom.side_effect = [
-            (pkt, ("192.168.50.254", 5353)),
+            (pkt, ("192.168.1.254", 5353)),
             _sock.timeout(),
         ]
         ports = mdns_adb.discover_adb_tls_ports(

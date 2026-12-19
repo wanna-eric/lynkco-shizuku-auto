@@ -340,7 +340,7 @@
 
 ### 6.1 GitHub 开源自部署（B）
 - 仓库提供 `Dockerfile`、`docker-compose.yml`、`.env.server.example`、`deploy/nginx/lynkco-web.conf.example`（占位域名 `lynkco.example.com`）与 `docs/SERVER_DEPLOY.md`。
-- 同步更新仓库 [README.md](file:///d:/Antigravity%20work/lky/README.md)：保留「本地零服务器客户端（Android / iOS / Python / Termux）」的原有隐私承诺，单列「开源自部署 Web 服务端（Docker 一键部署）」入口与安全提示，**不泄露任何作者个人服务器 IP、域名或内部站点信息**。
+- 同步更新仓库 [README.md](../../../README.md)：保留「本地零服务器客户端（Android / iOS / Python / Termux）」的原有隐私承诺，单列「开源自部署 Web 服务端（Docker 一键部署）」入口与安全提示，**不泄露任何作者个人服务器 IP、域名或内部站点信息**。
 
 ### 6.2 个人云服务器公网加固部署（C · 仅落盘远端，不入 Git）
 - 在个人目标云服务器独立目录 `/opt/lynkco-web/` 部署：

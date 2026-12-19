@@ -413,7 +413,7 @@ git commit -m "feat(server): add task executor, error taxonomy, and staggered sc
 
 - [ ] **Step 1: 查阅 `modern-web-guidance` 技能（遵循前端编写前置规范）**
 
-读取 `C:\Users\21517\.gemini\config\plugins\modern-web-guidance-plugin\skills\modern-web-guidance\SKILL.md`，确保静态 HTML/CSS/JS 使用现代语义化元素（`<dialog>`、表单校验、移动端安全视口、高对比暗色主题、无障碍标签）。
+读取 modern-web-guidance 技能规范，确保静态 HTML/CSS/JS 使用现代语义化元素（`<dialog>`、表单校验、移动端安全视口、高对比暗色主题、无障碍标签）。
 
 - [ ] **Step 2: 编写端到端失败测试 `server/tests/test_server_api.py`**
 

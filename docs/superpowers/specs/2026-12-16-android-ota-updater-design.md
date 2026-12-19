@@ -30,7 +30,7 @@
 ## 3. 核心设计
 
 ### 3.1 固定 Release 签名基线
-- 本机使用 JDK `keytool` 在仓库外生成永久 Release Keystore（`C:\Users\21517\.android\lynkco-release.jks`，绝不入库）。
+- 本机使用 JDK `keytool` 在仓库外生成永久 Release Keystore（`~/.android/lynkco-release.jks`，绝不入库）。
 - 写入本地 Git 忽略的 `android/local.properties`（`RELEASE_STORE_FILE` / `RELEASE_STORE_PASSWORD` / `RELEASE_KEY_ALIAS` / `RELEASE_KEY_PASSWORD`），并通过 `gh secret set` 同步 4 个 GitHub Actions Secrets（`RELEASE_KEYSTORE_BASE64` 等）。
 - **迁移说明**：`v1.0.0–v1.0.4` 为本机 Debug 签名（~77 MB）；首次切至 Release 签名（~16.4 MB）需卸载重装 1 次，此后所有版本均可无损覆盖 OTA。
 

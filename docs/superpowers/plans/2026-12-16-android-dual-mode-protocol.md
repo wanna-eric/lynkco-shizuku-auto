@@ -8,7 +8,7 @@
 
 **Tech Stack:** Kotlin (JVM 17), Android SDK 29–35, Jetpack Compose + Material 3, existing `okhttp:4.12.0`, `kotlinx-serialization-json:1.7.3`, `kotlinx-coroutines-android:1.9.0`, JDK `javax.crypto.Mac` / `MessageDigest` / `java.util.zip.Inflater` / `ZipFile`, Android `WebView`, JUnit 4 + `okhttp3:mockwebserver:4.12.0` + `kotlinx-coroutines-test`.
 
-**Spec:** [2026-12-16-android-dual-mode-protocol-design.md](file:///d:/Antigravity%20work/lky/docs/superpowers/specs/2026-12-16-android-dual-mode-protocol-design.md)
+**Spec:** [2026-12-16-android-dual-mode-protocol-design.md](../specs/2026-12-16-android-dual-mode-protocol-design.md)
 
 ## Global Constraints
 
@@ -484,7 +484,7 @@ Expected: `BUILD SUCCESSFUL` with all existing + new JVM unit tests passing and 
 
 - [ ] **Step 5: Run full repository regression checks (Python + iOS)**
 
-Run (from repo root `d:\Antigravity work\lky`):
+Run (from repo root `<repo-root>`):
 - Python: `.\.venv\Scripts\python.exe -m compileall -q src tests; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v`
 - iOS: `node ios/scripts/build.mjs --check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; node --test ios/tests/crypto_and_signature.test.mjs ios/tests/state_and_redact.test.mjs ios/tests/client_and_runner.test.mjs ios/tests/hosts_and_capture.test.mjs ios/tests/keyvault.test.mjs ios/tests/dist_and_modules.test.mjs`
 Expected: All suites 100% PASS, zero regressions.

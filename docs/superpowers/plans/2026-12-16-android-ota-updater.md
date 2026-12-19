@@ -11,7 +11,7 @@
 ---
 
 ### Task 1: Permanent Release Keystore & GitHub Actions Secrets
-- Generate 2048-bit RSA Release Keystore (`C:\Users\21517\.android\lynkco-release.jks`, alias `lynkco-release`, 10000 days) outside repository.
+- Generate 2048-bit RSA Release Keystore (`~/.android/lynkco-release.jks`, alias `lynkco-release`, 10000 days) outside repository.
 - Record public certificate SHA-256 fingerprint (for verification & manifest baseline).
 - Append `RELEASE_STORE_FILE`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD` to Git-ignored `android/local.properties` without disturbing `sdk.dir`.
 - Push `RELEASE_KEYSTORE_BASE64`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD` via `gh secret set` (stdin, never echoed).

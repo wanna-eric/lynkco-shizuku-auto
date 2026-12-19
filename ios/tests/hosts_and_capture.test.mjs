@@ -536,7 +536,7 @@ test("Scriptable self-update validates syntax/headers, falls back across mirrors
       checkAndSelfUpdateScript(
         { Script: { name: () => "领克自动签到" }, FileManager: { iCloud: () => flakyFm } },
         {
-          config: { updateUrl: "http://192.168.50.154:8765/dist/lynkco-scriptable.js" },
+          config: { updateUrl: "http://192.168.1.100:8765/dist/lynkco-scriptable.js" },
           httpRequest: async ({ url }) => {
             if (url.includes("update-manifest.json")) return { status: 404, text: "" };
             return { status: 200, text: validRemoteV2 };
