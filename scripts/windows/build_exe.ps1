@@ -6,8 +6,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "1.0.0",
-    [string]$TagName = "win-v1.0.0",
+    [string]$Version = "1.1.0",
+    [string]$TagName = "win-v1.1.0",
     [string]$VenvPath = ".venv-winbuild",
     [string]$PipIndexUrl = "",
     [switch]$SkipSmokeTest,
@@ -75,7 +75,12 @@ try {
         "--icon", "deploy/windows/cloudcheck.ico",
         "--add-data", "server/static;server/static",
         "--add-data", "deploy/windows/cloudcheck_tray.png;deploy/windows",
+        "--add-data", "deploy/windows/cloudcheck.ico;deploy/windows",
         "--collect-submodules", "cryptography",
+        "--collect-all", "webview",
+        "--collect-all", "pythonnet",
+        "--collect-all", "clr_loader",
+        "--hidden-import", "clr",
         "--hidden-import", "uvicorn.logging",
         "--hidden-import", "uvicorn.loops.auto",
         "--hidden-import", "uvicorn.loops.asyncio",
@@ -98,9 +103,13 @@ try {
 
     if (-not $SkipSmokeTest) {
         Write-Host "== [5/5] Running real .exe smoke test =="
-        $VerOut = & $ExePath --version
-        if ($LASTEXITCODE -ne 0) { throw "--version failed ($LASTEXITCODE)" }
-        Write-Host "Version check: $VerOut"
+        $VerProc = Start-Process -FilePath $ExePath -ArgumentList @("--version") -Wait -PassThru
+        if ($VerProc.ExitCode -ne 0) { throw "--version failed ($($VerProc.ExitCode))" }
+        Write-Host "Version check exit code: $($VerProc.ExitCode)"
+
+        $RtProc = Start-Process -FilePath $ExePath -ArgumentList @("--check-runtime") -Wait -PassThru
+        if ($RtProc.ExitCode -ne 0) { throw "--check-runtime failed ($($RtProc.ExitCode))" }
+        Write-Host "Runtime check OK (exit 0)"
 
         $TempData = Join-Path ([System.IO.Path]::GetTempPath()) ("cloudcheck_smoke_" + [guid]::NewGuid().ToString("N"))
         New-Item -ItemType Directory -Path $TempData -Force | Out-Null
@@ -150,8 +159,13 @@ assert st == 404, f'/pricing expected 404, got {st}'
 print('SMOKE_HTTP_OK')
 "@
             if ($LASTEXITCODE -ne 0) { throw "HTTP smoke assertions failed ($LASTEXITCODE)" }
-            if (-not (Test-Path (Join-Path $TempData ".env.server"))) {
+            $EnvFilePath = Join-Path $TempData ".env.server"
+            if (-not (Test-Path $EnvFilePath)) {
                 throw "Smoke test expected auto-generated .env.server in $TempData"
+            }
+            $EnvRaw = Get-Content -Path $EnvFilePath -Raw -Encoding utf8
+            if ($EnvRaw -notmatch "DESKTOP_START_SILENT=" -or $EnvRaw -notmatch "DESKTOP_MINIMIZE_TO_TRAY=") {
+                throw "Auto-generated .env.server missing DESKTOP_START_SILENT or DESKTOP_MINIMIZE_TO_TRAY"
             }
             Write-Host "Smoke test PASSED!"
         } finally {

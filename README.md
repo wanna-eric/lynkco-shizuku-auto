@@ -5,7 +5,7 @@
 > 1. **单设备互斥登录风险**：领克官方同一手机号账号仅允许**单设备在线**。使用 **直连协议方案**（Android 直连协议模式 / 全部 iOS 方案 / 自部署 Web 服务端）完成短信登录或 Token 续期后，会**顶掉**本机或其他设备上已登录的领克官方 App（影响远程控车、蓝牙钥匙、数字钥匙）；反之在官方 App 重新登录也会导致协议端失效。**主力控车安卓机请优先选择「Shizuku 控屏模式」（绝不互踢）**。
 > 2. **合规与责任边界**：本项目仅用于个人学习、移动端自动化技术研究与自用设备日常效率体验，与领克（Lynk & Co）及任何相关官方均无关联，严禁商用、代签牟利或闭源收费分发。**使用前请完整阅读文末[风险提示、免责声明、用户协议与开源声明](#风险提示免责声明用户协议与开源声明)**。
 
-领克 App 每日签到与帖子分享自动化开源工具集，全面覆盖 **Android 独立双模式正式签名 APK（`v1.1.0` · Shizuku 控屏 + 直连协议 + 多镜像在线 OTA）**、**iOS 零编译跨宿主全生态套件（`ios-v1.0.0` 正式版 · 免 Mac / 免开发者账号 / 永不掉签）**、**轻云签 · CloudCheck 开源自部署 Web 服务端（个人与家庭组方案 · Windows 托盘 `.exe` 便携版 `win-v1.0.0` + Docker + Linux 虚拟机/WSL2 · 无支付商业模块 · 20 位 Ed25519 加密邀请码）** 以及 **Python 与 Termux 自动化脚本链路**。
+领克 App 每日签到与帖子分享自动化开源工具集，全面覆盖 **Android 独立双模式正式签名 APK（`v1.1.0` · Shizuku 控屏 + 直连协议 + 多镜像在线 OTA）**、**iOS 零编译跨宿主全生态套件（`ios-v1.0.0` 正式版 · 免 Mac / 免开发者账号 / 永不掉签）**、**轻云签 · CloudCheck 开源自部署 Web 服务端（个人与家庭组方案 · Windows 独立窗口版 `win-v1.1.0` + Docker + Linux 虚拟机/WSL2 · 无支付商业模块 · 20 位 Ed25519 加密邀请码）** 以及 **Python 与 Termux 自动化脚本链路**。
 
 > **快速导航**：[一分钟选型速查](#一分钟看懂我该选哪套方案) · [立即下载与校验](#立即下载与校验清单) · [Android 使用手册](#android-独立双模式-apk-使用指南) · [iOS 使用手册](#ios-零编译全生态套件使用指南) · [高频排错 FAQ](#高频问题快速排错) · [Python 与 Termux](#python-与-termux-脚本链路) · [Web 服务端自部署与 AI 一键提示词](#轻云签-cloudcheck--开源自部署-web-服务端docker--linux-虚拟机--wsl2) · [更新日志](#版本更新日志) · [源码构建](#从源码构建与测试) · [风险与合规声明](#风险提示免责声明用户协议与开源声明)
 
@@ -21,7 +21,7 @@
 | **Android · 直连协议**（备用机推荐） | 安卓备用机 / 无需常驻官方 App | **会单设备互踢** | **无**（免 Shizuku / 免微信 / 免亮屏） | 精确闹钟后台秒级静默执行 | 免微信转发直拿分享分、一键提密钥 + 内置滑块登录、被顶告警防惊扰 |
 | **iOS · Scriptable 脚本**（iOS 免费主推） | 所有 iPhone 车主（无代理也能用） | **会单设备互踢** | 免费 Scriptable + 系统「快捷指令」 | 「快捷指令」锁屏静默自动执行 | 完全免费、永不掉签、不占 VPN、桌面小组件、8 路国内镜像自更 |
 | **iOS · 小火箭 / Loon / Surge / Stash / 圈X** | 已安装主流代理客户端的 iPhone | **会单设备互踢** | 对应代理客户端 | Loon/Surge/Stash/圈X 原生 Cron；小火箭配快捷指令 | 内置 `http://lynkco.auto/` 图形控制台 + 可选 MITM 捕获 + 无损迁移 |
-| **轻云签 CloudCheck · Windows 托盘 `.exe`**（电脑零配置推荐） | Windows 10/11 个人电脑 / 家庭局域网主机 | **会单设备互踢** | **无**（双击即用，单文件便携） | 系统托盘常驻 + 免 UAC 开机自启 | 无黑框蓝云签图标、自动生成密钥与 CDN 提密、局域网热切换、复制令牌 |
+| **轻云签 CloudCheck · Windows 独立窗口 `.exe`**（电脑零配置推荐） | Windows 10/11 个人电脑 / 家庭局域网主机 | **会单设备互踢** | **无**（Edge WebView2 原生窗口，双击即用） | 系统托盘常驻 + 免 UAC 开机静默自启 | 独立应用窗口、静默启动/关闭最小化到托盘、重复双击唤醒、局域网热切换 |
 | **轻云签 CloudCheck · Web 服务端**（个人 / 家庭组推荐） | 自有云服务器 / VPS / NAS / 本地 Linux 虚拟机或 WSL2 | **会单设备互踢** | Docker 或 Ubuntu `systemd` 一键脚本 | 东八区错峰后台调度 + 全局熔断保护 | 零支付纯净开源、20 位 Ed25519 加密邀请码、AES-256-GCM 加密、无明文手机号、一键物理销毁 |
 
 ### 隐私与安全架构（本地客户端 vs. 开源自部署 Web 服务端）
@@ -271,13 +271,13 @@ powershell -ExecutionPolicy Bypass -File .\scripts\vm\setup_wsl_from_windows.ps1
 INSTALL_DIR=/opt/cloudcheck sudo -E bash scripts/vm/setup_linux_vm.sh
 ```
 
-### 方式三：Windows 桌面托盘便携版（`.exe` · 双击即用）
+### 方式三：Windows 独立窗口版（`.exe` · Edge WebView2 + 托盘常驻）
 
-面向不想安装 Python / Docker / WSL2 的 Windows 10/11 用户，提供无黑框单文件 64 位系统托盘版：[`CloudCheck-win-v1.0.0-win64.exe`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.0.0/CloudCheck-win-v1.0.0-win64.exe)（`30,329,093` 字节 ｜ SHA-256：`0d7fab26fe5edaf70485171f0612a783143edaaf8d1622650b1d7ba3755c6c9f` ｜ [Release 页](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v1.0.0)）。双击自动生成 `.env.server`、静默提取官方 CDN 签名密钥并弹出浏览器控制台，右键托盘支持局域网/家庭组访问热切换、一键复制管理员令牌与免 UAC 开机自启。
+面向不想安装 Python / Docker / WSL2 的 Windows 10/11 用户，提供原生 **Edge WebView2** 独立桌面窗口 + 系统托盘常驻便携版（[`win-v1.1.0`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v1.1.0)），双击即打开 `1180×780` 独立应用窗口，自动生成 `.env.server`、静默提取官方 CDN 签名密钥并持久化会话到 `data/webview_data`；托盘支持开机静默自启（`--silent`）、启动时静默到托盘、关闭窗口最小化到托盘、重复双击唤醒已隐藏窗口与局域网/家庭组访问热切换。
 
-- **本机一键源码打包（含自动真机 `.exe` 烟测）**：
+- **本机一键源码打包（含 `--check-runtime` 与真机 `.exe` 烟测）**：
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -TagName win-v1.0.0
+powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Version 1.1.0 -TagName win-v1.1.0
 # 国内网络加速安装打包依赖：附加 -PipIndexUrl https://mirrors.aliyun.com/pypi/simple/
 ```
 

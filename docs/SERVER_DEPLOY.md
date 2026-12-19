@@ -169,19 +169,24 @@ sudo systemctl status cloudcheck.service --no-pager
 
 ---
 
-## 四、方案三：Windows 桌面托盘便携版（`.exe` · 双击即用）
+## 四、方案三：Windows 独立窗口桌面版（`.exe` · Edge WebView2 + 托盘常驻）
 
-无需安装 Docker、Python 或 WSL2，下载 [GitHub Releases](https://github.com/zimiaonei/lynkco-shizuku-auto/releases) 中的 `CloudCheck-win-v1.0.0-win64.exe` 直接双击即可运行：
+无需安装 Docker、Python 或 WSL2，下载 [GitHub Releases](https://github.com/zimiaonei/lynkco-shizuku-auto/releases) 中的 `CloudCheck-win-v1.1.0-win64.exe` 直接双击即可运行：
 
+- **独立桌面窗口**：基于 Windows 原生 Edge WebView2（`pywebview`），`1180×780` 独立应用窗口并持久化登录 Cookie 到便携目录 `data/webview_data`；若本机缺少 WebView2 Runtime 或传入 `--browser`，自动优雅降级为默认浏览器模式。
 - **便携数据目录**：优先级为 `--data-dir` > `.exe` 同级目录（若可写） > `%LOCALAPPDATA%\CloudCheck`。
-- **零配置初始化**：首次启动自动生成强随机 `.env.server`（绝不覆盖已有文件）并在后台静默从官方 CDN 提取应用签名密钥。
-- **托盘菜单功能**：打开主控制台（默认单击/双击）、打开管理后台（`/admin`）、一键复制管理员令牌、局域网/家庭组访问（`0.0.0.0` 热切换重启）、复制局域网访问地址、免 UAC 开机自启（`HKCU\...\Run`）、刷新应用签名密钥、打开配置/日志目录与安全退出。
-- **支持 CLI 参数**：`--minimized`、`--no-browser`、`--headless`、`--lan`、`--port <N>`、`--data-dir <PATH>`、`--version`。
+- **零配置初始化**：首次启动自动生成强随机 `.env.server`（绝不覆盖已有文件，新增 `DESKTOP_START_SILENT=false`、`DESKTOP_MINIMIZE_TO_TRAY=true`）并在后台静默从官方 CDN 提取应用签名密钥。
+- **开机自启、静默启动与唤醒**：
+  - 右键托盘一键开启 **开机自动启动（静默）**，写入免 UAC `HKCU\...\Run` 并自动附带 `--silent`；
+  - 勾选 **启动时静默到托盘** 后手动双击也无弹窗后台运行；
+  - 勾选 **关闭窗口最小化到托盘** 后点击右上角 `×` 隐藏至托盘继续跑定时任务，再次双击 `.exe` 通过 Win32 命名唤醒事件自动恢复并置顶窗口。
+- **托盘菜单功能**：显示主窗口（默认单击/双击）、切换至管理后台（`/admin`）、在系统浏览器中打开、复制管理员令牌、局域网/家庭组访问（`0.0.0.0` 热切换重启）、复制局域网访问地址、开机自动启动（静默）、启动时静默到托盘、关闭窗口最小化到托盘、刷新应用签名密钥、打开配置/日志目录与安全退出。
+- **支持 CLI 参数**：`--silent`（兼容别名 `--minimized`）、`--browser`、`--no-browser`、`--headless`、`--lan`、`--port <N>`、`--data-dir <PATH>`、`--check-runtime`、`--version`。
 - **源码自行打包与烟测**：
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -TagName win-v1.0.0
+powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Version 1.1.0 -TagName win-v1.1.0
 # 国内网络加速安装依赖：
-powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -TagName win-v1.0.0 -PipIndexUrl https://mirrors.aliyun.com/pypi/simple/
+powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Version 1.1.0 -TagName win-v1.1.0 -PipIndexUrl https://mirrors.aliyun.com/pypi/simple/
 ```
 
 ---

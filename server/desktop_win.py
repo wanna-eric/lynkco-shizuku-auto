@@ -1,13 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-轻云签 · CloudCheck Windows 64 位系统托盘桌面版入口：
+轻云签 · CloudCheck Windows 64 位独立桌面窗口 + 系统托盘常驻版入口：
 - 无黑框（PyInstaller `--noconsole`）安全重定向标准流；
-- 便携数据目录解析（`--data-dir` > exe 同级可写目录 > `%LOCALAPPDATA%\\CloudCheck`）；
-- 首次启动自动生成高熵 `.env.server`（绝不覆盖既有配置，绝不打印明文密钥）；
-- 内嵌 Uvicorn + FastAPI（支持本地 `127.0.0.1` 与局域网 `0.0.0.0` 热切换重启）；
-- 后台静默从官方 CDN 初始化应用签名密钥（失败不阻塞启动）；
-- 单实例互斥锁（同目录防双开，重复启动自动唤起浏览器）；
-- 原生 `pystray` 系统托盘、Win32 Unicode 剪贴板、HKCU 免 UAC 开机自启。
+- 原生 Edge WebView2 (`pywebview`) 独立桌面窗口，持久化 Cookie 到便携目录 `data/webview_data`；
+- 支持开机自启动（免 UAC HKCU Run，默认静默启动 `--silent`）、启动静默到托盘、关闭窗口最小化到托盘；
+- Win32 命名唤醒事件：重复双击 EXE 自动恢复并置顶已隐藏窗口；
+- 无 WebView2 Runtime 或传入 `--browser` 时自动优雅降级为系统托盘 + 默认浏览器模式；
+- 首次启动自动生成高熵 `.env.server`（绝不覆盖既有配置，绝不打印明文密钥）并在后台静默提取 CDN 应用签名密钥。
 """
 from __future__ import annotations
 
@@ -30,7 +29,7 @@ import webbrowser
 from dotenv import dotenv_values
 from loguru import logger
 
-DESKTOP_VERSION = "1.0.0"
+DESKTOP_VERSION = "1.1.0"
 APP_NAME = "轻云签 · CloudCheck"
 DEFAULT_PORT = 8100
 PORT_SCAN_SPAN = 20
@@ -39,6 +38,8 @@ URL_MARKER_NAME = ".desktop_url"
 AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_VALUE_NAME = "CloudCheckDesktop"
 _ERROR_ALREADY_EXISTS = 183
+_EVENT_MODIFY_STATE = 0x0002
+_WAIT_OBJECT_0 = 0x00000000
 _CF_UNICODETEXT = 13
 _GMEM_MOVEABLE = 0x0002
 
@@ -159,6 +160,8 @@ def ensure_env_file(
             f"SERVER_DATA_DIR={data_dir}",
             f"DESKTOP_PORT={int(port)}",
             f"DESKTOP_LAN_ACCESS={'true' if lan_access else 'false'}",
+            "DESKTOP_START_SILENT=false",
+            "DESKTOP_MINIMIZE_TO_TRAY=true",
             "",
         ]
     )
@@ -239,11 +242,12 @@ def detect_lan_ipv4() -> str:
 
 
 def build_autostart_command(exe_path: str | Path | None = None) -> str:
+    """生成开机自启动命令（统一附带 `--silent` 静默启动到托盘）。"""
     target = Path(exe_path or sys.executable).resolve()
     if getattr(sys, "frozen", False) or exe_path is not None:
-        return f'"{target}" --minimized'
+        return f'"{target}" --silent'
     script = Path(__file__).resolve()
-    return f'"{target}" "{script}" --minimized'
+    return f'"{target}" "{script}" --silent'
 
 
 def get_autostart_enabled(*, winreg_mod: Any = None) -> bool:
@@ -344,10 +348,101 @@ def copy_to_clipboard(text: str) -> bool:
         user32.CloseClipboard()
 
 
-def compute_mutex_name(base_dir: Path) -> str:
+def _dir_hash16(base_dir: Path) -> str:
     norm = os.path.normcase(str(base_dir.resolve()))
-    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
-    return f"Local\\CloudCheckDesktop_{digest}"
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def compute_mutex_name(base_dir: Path) -> str:
+    return f"Local\\CloudCheckDesktop_{_dir_hash16(base_dir)}"
+
+
+def compute_wake_event_name(base_dir: Path) -> str:
+    return f"Local\\CloudCheckDesktopWake_{_dir_hash16(base_dir)}"
+
+
+def signal_existing_instance(base_dir: Path) -> bool:
+    """触发已运行实例的 Win32 命名唤醒事件，返回是否成功发送信号。"""
+    if os.name != "nt":
+        return False
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenEventW.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_wchar_p]
+    kernel32.OpenEventW.restype = ctypes.c_void_p
+    kernel32.SetEvent.argtypes = [ctypes.c_void_p]
+    kernel32.SetEvent.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+
+    handle = kernel32.OpenEventW(_EVENT_MODIFY_STATE, False, compute_wake_event_name(base_dir))
+    if not handle:
+        return False
+    try:
+        return bool(kernel32.SetEvent(handle))
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+class WakeEventListener:
+    """后台监听 Win32 命名唤醒事件，收到重复启动信号时回调恢复窗口。"""
+
+    def __init__(self, base_dir: Path, on_wake: Callable[[], None]) -> None:
+        self.name = compute_wake_event_name(base_dir)
+        self._on_wake = on_wake
+        self._handle: Any = None
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if os.name != "nt":
+            return
+        if self._thread is not None and self._thread.is_alive():
+            return
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_wchar_p]
+        kernel32.CreateEventW.restype = ctypes.c_void_p
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        kernel32.WaitForSingleObject.restype = ctypes.c_ulong
+        kernel32.SetEvent.argtypes = [ctypes.c_void_p]
+        kernel32.SetEvent.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+
+        handle = kernel32.CreateEventW(None, False, False, self.name)
+        if not handle:
+            return
+        self._handle = handle
+        self._stop_event.clear()
+
+        def _loop() -> None:
+            while not self._stop_event.is_set():
+                res = kernel32.WaitForSingleObject(handle, 500)
+                if self._stop_event.is_set():
+                    break
+                if res == _WAIT_OBJECT_0:
+                    try:
+                        self._on_wake()
+                    except Exception as exc:
+                        logger.warning("唤醒桌面窗口回调异常: {}", exc)
+
+        self._thread = threading.Thread(target=_loop, name="cloudcheck-wake", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        handle = self._handle
+        if handle and os.name == "nt":
+            kernel32 = ctypes.windll.kernel32
+            kernel32.SetEvent.argtypes = [ctypes.c_void_p]
+            kernel32.SetEvent.restype = ctypes.c_int
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+            kernel32.SetEvent(handle)
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        if handle and os.name == "nt":
+            ctypes.windll.kernel32.CloseHandle(handle)
+        self._handle = None
+        self._thread = None
 
 
 class SingleInstanceLock:
@@ -424,7 +519,7 @@ def _safe_notify(tray_icon: Any, message: str, title: str = APP_NAME) -> None:
 
 
 class EmbeddedServerController:
-    """管理内嵌 Uvicorn + FastAPI 实例的启停、局域网热切换与 CDN 密钥静默初始化。"""
+    """管理内嵌 Uvicorn + FastAPI 实例的启停、桌面偏好持久化、局域网热切换与 CDN 密钥静默初始化。"""
 
     def __init__(
         self,
@@ -433,6 +528,8 @@ class EmbeddedServerController:
         *,
         port: int,
         lan_enabled: bool,
+        start_silent: bool = False,
+        minimize_to_tray: bool = True,
     ) -> None:
         self.base_dir = base_dir
         self.env_path = base_dir / ENV_FILENAME
@@ -441,6 +538,8 @@ class EmbeddedServerController:
         self.env_map = dict(env_map)
         self.port = int(port)
         self.lan_enabled = bool(lan_enabled)
+        self.start_silent = bool(start_silent)
+        self.minimize_to_tray = bool(minimize_to_tray)
 
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -556,7 +655,6 @@ class EmbeddedServerController:
         if self._last_error:
             raise RuntimeError(f"启动本地服务失败：{self._last_error}")
 
-        # 轮询确认健康接口就绪
         import urllib.request
 
         deadline = time.monotonic() + wait_ready_sec
@@ -596,6 +694,24 @@ class EmbeddedServerController:
         self.start()
         return self.lan_enabled
 
+    def toggle_start_silent(self) -> bool:
+        target = not self.start_silent
+        self.start_silent = target
+        self.env_map = update_env_keys(
+            self.env_path,
+            {"DESKTOP_START_SILENT": "true" if target else "false"},
+        )
+        return self.start_silent
+
+    def toggle_minimize_to_tray(self) -> bool:
+        target = not self.minimize_to_tray
+        self.minimize_to_tray = target
+        self.env_map = update_env_keys(
+            self.env_path,
+            {"DESKTOP_MINIMIZE_TO_TRAY": "true" if target else "false"},
+        )
+        return self.minimize_to_tray
+
     def ensure_app_secrets_async(self, *, force: bool = False) -> None:
         def _worker() -> None:
             with self._lock:
@@ -634,15 +750,58 @@ def _load_tray_image():
     return img
 
 
-def run_tray(controller: EmbeddedServerController, *, open_browser: bool = True) -> int:
-    import pystray
+def show_and_focus_window(window: Any, *, url: str | None = None) -> None:
+    """恢复、显示并短暂置顶独立桌面窗口（可选切换 URL）。"""
+    if url:
+        try:
+            window.load_url(url)
+        except Exception:
+            pass
+    try:
+        window.show()
+    except Exception:
+        pass
+    try:
+        window.restore()
+    except Exception:
+        pass
+    try:
+        window.on_top = True
+        window.on_top = False
+    except Exception:
+        pass
 
-    def _open_home(_icon=None, _item=None) -> None:
-        webbrowser.open(controller.local_url)
 
-    def _open_admin(_icon=None, _item=None) -> None:
-        webbrowser.open(controller.admin_url)
+def create_window_closing_handler(
+    window: Any,
+    state: dict[str, Any],
+    *,
+    notify_fn: Callable[[str], None] | None = None,
+    hide_async: bool = True,
+) -> Callable[[], bool]:
+    """
+    构建 `pywebview` `window.events.closing` 拦截器：
+    - 返回 `False` 会取消销毁并隐藏到托盘；
+    - 返回 `True` 放行销毁并退出进程。
+    """
 
+    def _on_closing() -> bool:
+        if not state.get("exiting") and state.get("minimize_to_tray", True):
+            if hide_async:
+                threading.Thread(target=window.hide, daemon=True).start()
+            else:
+                window.hide()
+            if not state.get("notified_minimized"):
+                state["notified_minimized"] = True
+                if notify_fn is not None:
+                    notify_fn("已最小化到系统托盘，后台定时任务继续运行")
+            return False
+        return True
+
+    return _on_closing
+
+
+def _build_common_tray_items(controller: EmbeddedServerController, pystray_mod: Any, *, is_window_mode: bool):
     def _copy_token(icon, _item=None) -> None:
         if copy_to_clipboard(controller.admin_token):
             _safe_notify(icon, "已复制管理员令牌到剪贴板，请前往 /admin 登录")
@@ -669,9 +828,21 @@ def run_tray(controller: EmbeddedServerController, *, open_browser: bool = True)
             target = not get_autostart_enabled()
             set_autostart_enabled(target)
             icon.update_menu()
-            _safe_notify(icon, "已开启开机自动启动" if target else "已关闭开机自动启动")
+            _safe_notify(icon, "已开启开机自动静默启动" if target else "已关闭开机自动启动")
         except Exception as exc:
             _safe_notify(icon, f"修改开机自启失败：{exc}")
+
+    def _toggle_start_silent(icon, _item=None) -> None:
+        enabled = controller.toggle_start_silent()
+        icon.update_menu()
+        _safe_notify(icon, "已设为启动时静默到托盘" if enabled else "已设为启动时直接显示窗口")
+
+    def _toggle_min_to_tray(icon, _item=None, state_ref: dict[str, Any] | None = None) -> None:
+        enabled = controller.toggle_minimize_to_tray()
+        if state_ref is not None:
+            state_ref["minimize_to_tray"] = enabled
+        icon.update_menu()
+        _safe_notify(icon, "关闭窗口时将最小化到托盘" if enabled else "关闭窗口时将直接退出服务")
 
     def _refresh_secrets(icon, _item=None) -> None:
         _safe_notify(icon, "正在后台从官方 CDN 提取应用签名密钥…")
@@ -683,6 +854,33 @@ def run_tray(controller: EmbeddedServerController, *, open_browser: bool = True)
     def _open_log_dir(_icon=None, _item=None) -> None:
         _open_path_in_shell(controller.log_dir)
 
+    return {
+        "copy_token": _copy_token,
+        "toggle_lan": _toggle_lan,
+        "copy_lan_url": _copy_lan_url,
+        "toggle_autostart": _toggle_autostart,
+        "toggle_start_silent": _toggle_start_silent,
+        "toggle_min_to_tray": _toggle_min_to_tray,
+        "refresh_secrets": _refresh_secrets,
+        "open_data_dir": _open_data_dir,
+        "open_log_dir": _open_log_dir,
+        "is_window_mode": is_window_mode,
+        "pystray": pystray_mod,
+    }
+
+
+def run_tray(controller: EmbeddedServerController, *, open_browser: bool = True) -> int:
+    """回退模式：系统托盘常驻 + 使用默认浏览器打开控制台。"""
+    import pystray
+
+    actions = _build_common_tray_items(controller, pystray, is_window_mode=False)
+
+    def _open_home(_icon=None, _item=None) -> None:
+        webbrowser.open(controller.local_url)
+
+    def _open_admin(_icon=None, _item=None) -> None:
+        webbrowser.open(controller.admin_url)
+
     def _quit(icon, _item=None) -> None:
         controller.stop()
         icon.stop()
@@ -691,26 +889,31 @@ def run_tray(controller: EmbeddedServerController, *, open_browser: bool = True)
         pystray.MenuItem("打开主控制台", _open_home, default=True),
         pystray.MenuItem("打开管理后台 (/admin)", _open_admin),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem("复制管理员令牌", _copy_token),
+        pystray.MenuItem("复制管理员令牌", actions["copy_token"]),
         pystray.MenuItem(
             "局域网 / 家庭组访问",
-            _toggle_lan,
+            actions["toggle_lan"],
             checked=lambda _item: controller.lan_enabled,
         ),
         pystray.MenuItem(
             "复制局域网访问地址",
-            _copy_lan_url,
+            actions["copy_lan_url"],
             enabled=lambda _item: controller.lan_enabled,
         ),
         pystray.MenuItem(
-            "开机自动启动",
-            _toggle_autostart,
+            "开机自动启动（静默）",
+            actions["toggle_autostart"],
             checked=lambda _item: get_autostart_enabled(),
         ),
+        pystray.MenuItem(
+            "启动时静默到托盘",
+            actions["toggle_start_silent"],
+            checked=lambda _item: controller.start_silent,
+        ),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem("刷新应用签名密钥（官方 CDN）", _refresh_secrets),
-        pystray.MenuItem("打开数据与配置目录", _open_data_dir),
-        pystray.MenuItem("查看运行日志", _open_log_dir),
+        pystray.MenuItem("刷新应用签名密钥（官方 CDN）", actions["refresh_secrets"]),
+        pystray.MenuItem("打开数据与配置目录", actions["open_data_dir"]),
+        pystray.MenuItem("查看运行日志", actions["open_log_dir"]),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("退出轻云签", _quit),
     )
@@ -729,10 +932,182 @@ def run_tray(controller: EmbeddedServerController, *, open_browser: bool = True)
         if open_browser:
             webbrowser.open(controller.local_url)
         else:
-            _safe_notify(tray_obj, f"已在后台启动：{controller.local_url}")
+            _safe_notify(tray_obj, f"已在后台静默启动：{controller.local_url}")
 
     icon.run(setup=_setup)
     controller.stop()
+    return 0
+
+
+def run_desktop_window(
+    controller: EmbeddedServerController,
+    *,
+    start_silent: bool = False,
+) -> int:
+    """
+    主模式：主线程运行 Edge WebView2 (`pywebview`) 独立桌面窗口 + 后台线程运行 `pystray` 系统托盘。
+    若缺少 WebView2 Runtime 或导入/初始化失败，自动优雅降级至 `run_tray`。
+    """
+    try:
+        import pystray
+        import webview
+    except Exception as exc:
+        logger.warning("无法加载 pywebview 独立窗口组件，自动降级为浏览器模式: {}", exc)
+        return run_tray(controller, open_browser=not start_silent)
+
+    storage_dir = controller.data_dir / "webview_data"
+    storage_dir.mkdir(parents=True, exist_ok=True)
+    ico_path = resolve_resource_path("deploy/windows/cloudcheck.ico")
+    icon_arg = str(ico_path) if ico_path.is_file() else None
+
+    win_state: dict[str, Any] = {
+        "exiting": False,
+        "minimize_to_tray": controller.minimize_to_tray,
+        "notified_minimized": False,
+    }
+
+    try:
+        window = webview.create_window(
+            title=APP_NAME,
+            url=controller.local_url,
+            width=1180,
+            height=780,
+            min_size=(920, 620),
+            resizable=True,
+            hidden=bool(start_silent),
+            background_color="#f4f6f9",
+            text_select=True,
+            zoomable=True,
+        )
+    except Exception as exc:
+        logger.warning("创建 WebView2 窗口失败，降级为浏览器模式: {}", exc)
+        return run_tray(controller, open_browser=not start_silent)
+
+    if window is None:
+        logger.warning("pywebview 返回空窗口句柄，降级为浏览器模式")
+        return run_tray(controller, open_browser=not start_silent)
+
+    actions = _build_common_tray_items(controller, pystray, is_window_mode=True)
+    tray_ref: dict[str, Any] = {"icon": None}
+
+    def _notify(msg: str) -> None:
+        _safe_notify(tray_ref.get("icon"), msg)
+
+    def _show_home(_icon=None, _item=None) -> None:
+        show_and_focus_window(window, url=controller.local_url)
+
+    def _show_admin(_icon=None, _item=None) -> None:
+        show_and_focus_window(window, url=controller.admin_url)
+
+    def _open_in_browser(_icon=None, _item=None) -> None:
+        webbrowser.open(controller.local_url)
+
+    def _toggle_min(icon, _item=None) -> None:
+        actions["toggle_min_to_tray"](icon, _item, state_ref=win_state)
+
+    def _quit(icon, _item=None) -> None:
+        win_state["exiting"] = True
+        try:
+            window.destroy()
+        except Exception:
+            pass
+        try:
+            icon.stop()
+        except Exception:
+            pass
+
+    menu = pystray.Menu(
+        pystray.MenuItem("显示主窗口", _show_home, default=True),
+        pystray.MenuItem("切换至管理后台 (/admin)", _show_admin),
+        pystray.MenuItem("在系统浏览器中打开", _open_in_browser),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("复制管理员令牌", actions["copy_token"]),
+        pystray.MenuItem(
+            "局域网 / 家庭组访问",
+            actions["toggle_lan"],
+            checked=lambda _item: controller.lan_enabled,
+        ),
+        pystray.MenuItem(
+            "复制局域网访问地址",
+            actions["copy_lan_url"],
+            enabled=lambda _item: controller.lan_enabled,
+        ),
+        pystray.MenuItem(
+            "开机自动启动（静默）",
+            actions["toggle_autostart"],
+            checked=lambda _item: get_autostart_enabled(),
+        ),
+        pystray.MenuItem(
+            "启动时静默到托盘",
+            actions["toggle_start_silent"],
+            checked=lambda _item: controller.start_silent,
+        ),
+        pystray.MenuItem(
+            "关闭窗口最小化到托盘",
+            _toggle_min,
+            checked=lambda _item: bool(win_state["minimize_to_tray"]),
+        ),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("刷新应用签名密钥（官方 CDN）", actions["refresh_secrets"]),
+        pystray.MenuItem("打开数据与配置目录", actions["open_data_dir"]),
+        pystray.MenuItem("查看运行日志", actions["open_log_dir"]),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("退出轻云签", _quit),
+    )
+
+    icon = pystray.Icon(
+        "cloudcheck_desktop",
+        _load_tray_image(),
+        f"{APP_NAME} ({controller.local_url})",
+        menu,
+    )
+    tray_ref["icon"] = icon
+    controller.on_notify = _notify
+
+    window.events.closing += create_window_closing_handler(
+        window,
+        win_state,
+        notify_fn=_notify,
+        hide_async=True,
+    )
+
+    wake_listener = WakeEventListener(
+        controller.base_dir,
+        on_wake=lambda: show_and_focus_window(window),
+    )
+
+    def _setup_tray(tray_obj) -> None:
+        tray_obj.visible = True
+        if start_silent:
+            _safe_notify(tray_obj, f"已在后台静默启动：{controller.local_url}")
+
+    icon.run_detached(setup=_setup_tray)
+    wake_listener.start()
+    controller.ensure_app_secrets_async(force=False)
+
+    try:
+        webview.start(
+            gui="edgechromium",
+            private_mode=False,
+            storage_path=str(storage_dir),
+            icon=icon_arg,
+        )
+    except Exception as exc:
+        logger.warning("Edge WebView2 初始化失败，自动降级为系统浏览器模式: {}", exc)
+        wake_listener.stop()
+        try:
+            icon.stop()
+        except Exception:
+            pass
+        return run_tray(controller, open_browser=not start_silent)
+    finally:
+        win_state["exiting"] = True
+        wake_listener.stop()
+        try:
+            icon.stop()
+        except Exception:
+            pass
+        controller.stop()
     return 0
 
 
@@ -760,14 +1135,50 @@ def run_headless(controller: EmbeddedServerController) -> int:
     return 0
 
 
+def check_runtime_dependencies() -> tuple[bool, list[str]]:
+    """自检桌面打包运行时所需的全部依赖模块与静态/图标资源。"""
+    import importlib
+
+    issues: list[str] = []
+    required_modules = ("fastapi", "uvicorn", "cryptography", "pystray", "PIL", "webview")
+    if os.name == "nt":
+        required_modules = (*required_modules, "clr")
+    for mod_name in required_modules:
+        try:
+            importlib.import_module(mod_name)
+        except Exception as exc:
+            issues.append(f"module:{mod_name} ({exc.__class__.__name__}: {exc})")
+
+    required_resources = (
+        "server/static/index.html",
+        "server/static/admin.html",
+        "server/static/favicon.svg",
+        "deploy/windows/cloudcheck_tray.png",
+        "deploy/windows/cloudcheck.ico",
+    )
+    for rel in required_resources:
+        if not resolve_resource_path(rel).is_file():
+            issues.append(f"resource:{rel} missing")
+
+    return (len(issues) == 0), issues
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=f"{APP_NAME} Windows 桌面版")
-    parser.add_argument("--minimized", action="store_true", help="后台最小化到托盘，不自动打开浏览器")
-    parser.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
-    parser.add_argument("--headless", action="store_true", help="无托盘模式运行（用于自动化烟测）")
+    parser.add_argument(
+        "--silent",
+        "--minimized",
+        dest="silent",
+        action="store_true",
+        help="后台静默启动到系统托盘，不弹出窗口或浏览器",
+    )
+    parser.add_argument("--browser", action="store_true", help="强制使用系统浏览器模式而非独立窗口")
+    parser.add_argument("--no-browser", action="store_true", help="浏览器模式下启动后不自动打开浏览器")
+    parser.add_argument("--headless", action="store_true", help="无窗口无托盘模式运行（用于自动化烟测）")
     parser.add_argument("--lan", action="store_true", help="临时开启局域网 0.0.0.0 监听")
     parser.add_argument("--port", type=int, default=0, help="指定监听端口（默认读取 .env.server 或 8100）")
     parser.add_argument("--data-dir", type=str, default="", help="指定便携配置与数据目录")
+    parser.add_argument("--check-runtime", action="store_true", help="自检桌面版运行依赖与打包资源并退出")
     parser.add_argument("--version", action="store_true", help="输出版本号并退出")
     return parser
 
@@ -778,12 +1189,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.version:
         print(f"CloudCheck Desktop {DESKTOP_VERSION}")
         return 0
+    if args.check_runtime:
+        ok, issues = check_runtime_dependencies()
+        if ok:
+            print("RUNTIME_OK")
+            return 0
+        for item in issues:
+            print(f"MISSING: {item}")
+        return 1
 
     base_dir = resolve_base_dir(args.data_dir or None)
     lock = SingleInstanceLock(base_dir)
     if not lock.acquire():
-        if not args.no_browser and not args.headless:
-            webbrowser.open(read_running_url(base_dir))
+        if not args.no_browser and not args.headless and not args.silent:
+            if not signal_existing_instance(base_dir):
+                webbrowser.open(read_running_url(base_dir))
         return 0
 
     try:
@@ -799,6 +1219,8 @@ def main(argv: list[str] | None = None) -> int:
                 configured_port = DEFAULT_PORT
 
         lan_enabled = bool(args.lan) or _parse_bool(env_map.get("DESKTOP_LAN_ACCESS"), False)
+        start_silent = bool(args.silent) or _parse_bool(env_map.get("DESKTOP_START_SILENT"), False)
+        minimize_to_tray = _parse_bool(env_map.get("DESKTOP_MINIMIZE_TO_TRAY"), True)
         bind_host = "0.0.0.0" if lan_enabled else "127.0.0.1"
         actual_port = find_available_port(configured_port, host=bind_host)
 
@@ -807,13 +1229,17 @@ def main(argv: list[str] | None = None) -> int:
             env_map,
             port=actual_port,
             lan_enabled=lan_enabled,
+            start_silent=start_silent,
+            minimize_to_tray=minimize_to_tray,
         )
         controller.start()
 
         if args.headless:
             return run_headless(controller)
-        open_browser = not args.minimized and not args.no_browser
-        return run_tray(controller, open_browser=open_browser)
+        if args.browser:
+            open_browser = not start_silent and not args.no_browser
+            return run_tray(controller, open_browser=open_browser)
+        return run_desktop_window(controller, start_silent=start_silent)
     finally:
         lock.release()
 

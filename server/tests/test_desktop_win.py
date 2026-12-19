@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import base64
+import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -91,6 +93,8 @@ class TestDesktopWin(unittest.TestCase):
         self.assertEqual(env1["REQUIRE_INVITE_CODE"], "false")
         self.assertEqual(env1["DESKTOP_PORT"], "8123")
         self.assertEqual(env1["DESKTOP_LAN_ACCESS"], "false")
+        self.assertEqual(env1["DESKTOP_START_SILENT"], "false")
+        self.assertEqual(env1["DESKTOP_MINIMIZE_TO_TRAY"], "true")
         self.assertEqual(len(base64.b64decode(env1["SERVER_MASTER_KEY"])), 32)
         self.assertGreaterEqual(len(env1["SERVER_ADMIN_TOKEN"]), 48)
 
@@ -128,7 +132,7 @@ class TestDesktopWin(unittest.TestCase):
         )
         self.assertTrue(desktop_win.get_autostart_enabled(winreg_mod=fake_reg))
         stored = fake_reg.values[desktop_win.AUTOSTART_VALUE_NAME]
-        self.assertIn("--minimized", stored)
+        self.assertIn("--silent", stored)
         self.assertIn("CloudCheck.exe", stored)
 
         self.assertFalse(desktop_win.set_autostart_enabled(False, winreg_mod=fake_reg))
@@ -189,6 +193,85 @@ class TestDesktopWin(unittest.TestCase):
         self.assertEqual(ctrl.env_map["DESKTOP_LAN_ACCESS"], "true")
         mock_stop.assert_called_once()
         mock_start.assert_called_once()
+
+        self.assertTrue(ctrl.toggle_start_silent())
+        self.assertEqual(ctrl.env_map["DESKTOP_START_SILENT"], "true")
+        self.assertFalse(ctrl.toggle_minimize_to_tray())
+        self.assertEqual(ctrl.env_map["DESKTOP_MINIMIZE_TO_TRAY"], "false")
+
+    def test_cli_flags_silent_alias_and_browser(self) -> None:
+        parser = desktop_win.build_arg_parser()
+        a1 = parser.parse_args(["--silent"])
+        a2 = parser.parse_args(["--minimized"])
+        a3 = parser.parse_args(["--browser", "--check-runtime"])
+        self.assertTrue(a1.silent)
+        self.assertTrue(a2.silent)
+        self.assertTrue(a3.browser)
+        self.assertTrue(a3.check_runtime)
+
+    def test_wake_event_isolation_and_roundtrip(self) -> None:
+        e1 = desktop_win.compute_wake_event_name(self.tmp_path / "dir_a")
+        e2 = desktop_win.compute_wake_event_name(self.tmp_path / "dir_b")
+        self.assertTrue(e1.startswith("Local\\CloudCheckDesktopWake_"))
+        self.assertNotEqual(e1, e2)
+        if os.name != "nt":
+            self.skipTest("Win32 WakeEventListener requires Windows")
+
+        woke = threading.Event()
+        listener = desktop_win.WakeEventListener(self.tmp_path / "dir_a", on_wake=woke.set)
+        listener.start()
+        try:
+            self.assertTrue(desktop_win.signal_existing_instance(self.tmp_path / "dir_a"))
+            self.assertTrue(woke.wait(timeout=3.0))
+        finally:
+            listener.stop()
+
+    def test_window_closing_handler_minimizes_or_exits(self) -> None:
+        fake_win = MagicMock()
+        notified: list[str] = []
+        state = {"exiting": False, "minimize_to_tray": True, "notified_minimized": False}
+        handler = desktop_win.create_window_closing_handler(
+            fake_win,
+            state,
+            notify_fn=notified.append,
+            hide_async=False,
+        )
+        # 第一次点击 X：拦截关闭、隐藏窗口、弹出一次提示
+        self.assertFalse(handler())
+        fake_win.hide.assert_called_once()
+        self.assertEqual(len(notified), 1)
+        # 第二次点击 X：仍拦截但不重复打扰通知
+        self.assertFalse(handler())
+        self.assertEqual(len(notified), 1)
+        # 关闭 minimize_to_tray 或正在退出时放行销毁
+        state["minimize_to_tray"] = False
+        self.assertTrue(handler())
+        state["minimize_to_tray"] = True
+        state["exiting"] = True
+        self.assertTrue(handler())
+
+    def test_run_desktop_window_falls_back_when_webview_missing(self) -> None:
+        base_dir = self.tmp_path / "fb"
+        env_map = desktop_win.ensure_env_file(base_dir, port=8100, lan_access=False)
+        ctrl = desktop_win.EmbeddedServerController(base_dir, env_map, port=8100, lan_enabled=False)
+        with patch.dict(sys.modules, {"webview": None}), patch.object(
+            desktop_win, "run_tray", return_value=0
+        ) as mock_tray:
+            rc = desktop_win.run_desktop_window(ctrl, start_silent=True)
+        self.assertEqual(rc, 0)
+        mock_tray.assert_called_once_with(ctrl, open_browser=False)
+
+    def test_check_runtime_flag_when_full_deps_installed(self) -> None:
+        try:
+            import PIL  # noqa: F401
+            import pystray  # noqa: F401
+            import webview  # noqa: F401
+        except ImportError:
+            self.skipTest("桌面完整依赖未安装在当前纯服务端虚拟环境中（.venv-winbuild 与 CI 会完整覆盖）")
+        with patch("builtins.print") as mock_print:
+            rc = desktop_win.main(["--check-runtime"])
+        self.assertEqual(rc, 0)
+        mock_print.assert_called_once_with("RUNTIME_OK")
 
 
 if __name__ == "__main__":
