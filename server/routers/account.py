@@ -12,15 +12,19 @@ from server.models import (
     AccountSettingsUpdateRequest,
     ChangePasswordRequest,
     LegalAcceptRequest,
+    LynkcoGeetestInitRequest,
+    LynkcoSmsCompleteRequest,
     PasswordConfirmRequest,
     RebindJsonRequest,
     RedeemCodeRequest,
+    SmsSendRequest,
 )
 from server.routers import (
     clear_user_session_cookie,
     get_http_session,
     require_user_any_legal,
     require_user_latest_legal,
+    resolve_client_ip,
     set_user_session_cookie,
 )
 from server.services.errors import ServiceError
@@ -162,6 +166,128 @@ async def rebind_json(
     )
 
 
+@router.post("/lynkco/logout")
+def lynkco_logout(
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_any_legal),
+) -> dict[str, Any]:
+    """手动登出领克 App 托管凭据（保留平台账号、通知配置与历史日志，后台自动暂停）。"""
+    st = request.app.state
+    account_id = str(account["id"])
+    summary = st.account_svc.logout_lynkco(account_id)
+    summary["cooldowns"] = _build_cooldowns(st, account_id)
+    return {"ok": True, "account": summary}
+
+
+@router.post("/lynkco/check")
+async def lynkco_check(
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_any_legal),
+) -> dict[str, Any]:
+    """只读校验当前托管的领克 App 登录态是否仍在线（不签到、不发推送、不写运行日志）。"""
+    st = request.app.state
+    account_id = str(account["id"])
+    now_ts = float(now_shanghai(st.clock).timestamp())
+    allowed, retry_after = st.limiter.check_and_hit(
+        f"lynkco_probe:{account_id}",
+        limit=20,
+        window_sec=3600,
+        now_ts=now_ts,
+    )
+    if not allowed:
+        raise ServiceError(
+            429,
+            "rate_limited",
+            f"领克登录态检测过于频繁，请在 {retry_after} 秒后再试",
+            detail={"retry_after": retry_after, "server_now_ts": int(now_ts)},
+        )
+    probe = await st.executor.probe_lynkco_session(account_id)
+    summary = st.account_svc.get_account_summary(account_id)
+    summary["cooldowns"] = _build_cooldowns(st, account_id)
+    return {"lynkco_check": probe, "account": summary}
+
+
+@router.post("/lynkco/geetest/init")
+async def lynkco_geetest_init(
+    req: LynkcoGeetestInitRequest,
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_any_legal),
+) -> dict[str, Any]:
+    """已登录平台用户发起领克 App 极验 v4 滑块初始化（免邀请码、不重置平台密码）。"""
+    st = request.app.state
+    client_ip = resolve_client_ip(request)
+    http_sess = get_http_session(request)
+    return await asyncio.to_thread(
+        st.auth_svc.init_geetest_for_account,
+        str(account["id"]),
+        req,
+        client_ip,
+        session=http_sess,
+    )
+
+
+@router.post("/lynkco/sms/send")
+async def lynkco_sms_send(
+    req: SmsSendRequest,
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_any_legal),
+) -> dict[str, Any]:
+    """已登录平台用户完成滑块并发送领克 App 登录短信验证码。"""
+    st = request.app.state
+    client_ip = resolve_client_ip(request)
+    http_sess = get_http_session(request)
+    return await asyncio.to_thread(
+        st.auth_svc.send_sms_for_account,
+        str(account["id"]),
+        req,
+        client_ip,
+        session=http_sess,
+    )
+
+
+@router.post("/lynkco/sms/complete")
+async def lynkco_sms_complete(
+    req: LynkcoSmsCompleteRequest,
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_any_legal),
+) -> dict[str, Any]:
+    """已登录平台用户提交领克短信验证码并恢复领克 App 托管（强制核对同一领克 UID）。"""
+    st = request.app.state
+    account_id = str(account["id"])
+    client_ip = resolve_client_ip(request)
+    http_sess = get_http_session(request)
+    await asyncio.to_thread(
+        st.auth_svc.complete_sms_relogin_for_account,
+        account_id,
+        req,
+        client_ip,
+        session=http_sess,
+    )
+    summary = st.account_svc.get_account_summary(account_id)
+    summary["cooldowns"] = _build_cooldowns(st, account_id)
+    return {"ok": True, "account": summary}
+
+
+@router.post("/lynkco/rebind-json")
+async def lynkco_rebind_json(
+    req: RebindJsonRequest,
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_any_legal),
+) -> dict[str, Any]:
+    """已登录平台用户通过迁移 JSON 恢复领克 App 登录态（登录页弹窗/控制台通用）。"""
+    st = request.app.state
+    account_id = str(account["id"])
+    http_sess = get_http_session(request)
+    summary = await asyncio.to_thread(
+        st.account_svc.rebind_migration_json,
+        account_id,
+        req.raw_json,
+        session=http_sess,
+    )
+    summary["cooldowns"] = _build_cooldowns(st, account_id)
+    return {"ok": True, "account": summary}
+
+
 @router.post("/test-notify")
 async def test_notify(
     request: Request,
@@ -222,6 +348,12 @@ async def run_now(
     st = request.app.state
     account_id = str(account["id"])
     acct_status = str(account.get("status") or "")
+    if acct_status == "lynkco_logged_out":
+        raise ServiceError(
+            409,
+            "lynkco_logged_out",
+            "当前已手动登出领克 App，请先点击「登录领克 App」后再执行手动任务",
+        )
     if acct_status in ("auth_invalid", "disabled_by_admin"):
         raise ServiceError(
             409,

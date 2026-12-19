@@ -2051,6 +2051,51 @@ dialog[open]:where(:not([data-closing]))::backdrop {
   margin: 0;
 }
 
+.btn-warning-outline {
+  border-color: rgba(217, 119, 6, 0.45);
+  color: var(--warning-text, #b45309);
+  background: transparent;
+}
+
+.btn-warning-outline:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(217, 119, 6, 0.65);
+}
+
+:root[data-theme="dark"] .btn-warning-outline {
+  color: #fbbf24;
+  border-color: rgba(251, 191, 36, 0.4);
+}
+
+/* 非顶层覆盖弹层：与 dialog.show() 搭配，确保第三方极验 v4 滑块（挂载在 document.body）始终位于其上方 */
+.sheet-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 400;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  background-color: rgba(15, 23, 42, 0.42);
+  backdrop-filter: blur(6px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.sheet-overlay[hidden] {
+  display: none;
+}
+
+dialog.sheet-dialog[open] {
+  position: static;
+  margin: 0;
+  inline-size: min(94vw, 540px);
+  max-inline-size: min(94vw, 540px);
+  max-block-size: min(90dvh, 760px);
+  opacity: 1;
+  transform: none;
+  overscroll-behavior: contain;
+}
+
 .legal-section {
   padding: 0.85rem 0.95rem;
   border-radius: var(--radius-sm);

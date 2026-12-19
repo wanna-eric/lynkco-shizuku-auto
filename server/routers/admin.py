@@ -237,6 +237,7 @@ def admin_overview(
         "stats": {
             "active": status_counts.get("active", 0),
             "paused_by_user": status_counts.get("paused_by_user", 0),
+            "lynkco_logged_out": status_counts.get("lynkco_logged_out", 0),
             "disabled_by_admin": status_counts.get("disabled_by_admin", 0),
             "auth_invalid": status_counts.get("auth_invalid", 0),
             "today_success": today_success,
@@ -551,6 +552,17 @@ def patch_admin_account(
     now_iso = now_shanghai(st.clock).isoformat()
     with st.db.transaction() as conn:
         if req.status == "active":
+            cred_row = conn.execute(
+                "SELECT token_enc, refresh_token_enc FROM accounts WHERE id = ?",
+                (account_id,),
+            ).fetchone()
+            if cred_row is None:
+                raise ServiceError(404, "account_not_found", "账号不存在或已销毁")
+            has_creds = bool(
+                str(cred_row["token_enc"] or "").strip()
+                or str(cred_row["refresh_token_enc"] or "").strip()
+            )
+            target_status = "active" if has_creds else "lynkco_logged_out"
             cur = conn.execute(
                 """
                 UPDATE accounts
@@ -559,7 +571,7 @@ def patch_admin_account(
                     updated_at = ?
                 WHERE id = ?
                 """,
-                (req.status, now_iso, account_id),
+                (target_status, now_iso, account_id),
             )
         else:
             cur = conn.execute(

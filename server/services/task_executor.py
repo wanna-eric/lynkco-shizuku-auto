@@ -44,6 +44,7 @@ from src.lynkco.notify import (
     format_task_progress,
     send_notifications_for_account,
 )
+from src.lynkco.sign import LynkCoSignClient
 
 _RUN_LOGS_RETENTION = 30
 _RETRY_DELAY_SEC = 1800
@@ -773,6 +774,250 @@ class TaskExecutor:
                 return err_kind, reason
         return None, ""
 
+    async def probe_lynkco_session(self, account_id: str) -> dict[str, Any]:
+        """
+        平台登录后的轻量只读领克登录态校验（单次 GET /sign/day/info，不签到、不分享、不写 run_logs、不发推送）：
+        - 若当前已手动登出（`lynkco_logged_out`）或已判定 `auth_invalid`，零外网直返 `need_lynkco_login=True`；
+        - 若缓存 token 已被官方 App 顶下线且 refreshToken 同样失效，原子将状态置为 `auth_invalid` 并返回 `need_lynkco_login=True`；
+        - 若缓存 token 本地过期但 refreshToken 有效，顺带静默轮换落库并校验通过；
+        - 若遇到上游网关/网络瞬时抖动，保持原状态不变并返回 `state="check_failed"`（不误判登出）。
+        """
+        async with self._get_account_lock(account_id):
+            row = self._load_account_row(account_id)
+            if row is None:
+                return {
+                    "state": "account_not_found",
+                    "need_lynkco_login": False,
+                    "checked": False,
+                    "status": "",
+                    "message": "账号不存在或已销毁",
+                }
+
+            acct_status = str(row.get("status") or "")
+            if acct_status == "disabled_by_admin":
+                return {
+                    "state": "disabled_by_admin",
+                    "need_lynkco_login": False,
+                    "checked": False,
+                    "status": acct_status,
+                    "message": "当前账号已被管理员禁用",
+                }
+            if acct_status == "lynkco_logged_out":
+                return {
+                    "state": "logged_out",
+                    "need_lynkco_login": True,
+                    "checked": False,
+                    "status": acct_status,
+                    "message": "当前已手动登出领克 App，请重新登录领克账号以恢复自动签到",
+                }
+            if acct_status == "auth_invalid":
+                reason = str(row.get("auth_invalid_reason") or "").strip()
+                return {
+                    "state": "auth_invalid",
+                    "need_lynkco_login": True,
+                    "checked": False,
+                    "status": acct_status,
+                    "message": reason or "检测到领克账号登录态已失效，请重新登录领克账号",
+                }
+
+            cached_token, refresh_tok, device_id, notify_cfg = self._decrypt_account_fields(
+                account_id, row
+            )
+            if not cached_token and (not refresh_tok or not device_id):
+                return {
+                    "state": "logged_out",
+                    "need_lynkco_login": True,
+                    "checked": False,
+                    "status": acct_status,
+                    "message": "未检测到已保存的领克登录凭据，请登录领克账号以开启自动签到",
+                }
+
+            secrets = self.secrets_svc.get_secrets()
+            if not secrets:
+                return {
+                    "state": "skipped",
+                    "need_lynkco_login": False,
+                    "checked": False,
+                    "status": acct_status,
+                    "message": "服务端尚未配置领克应用签名密钥，已跳过领克登录态校验",
+                }
+
+            extra_secrets = _collect_account_secrets(
+                secrets, token=cached_token, refresh_token=refresh_tok, notify_cfg=notify_cfg
+            )
+            now_dt = self._now_dt()
+            now_ts = now_dt.timestamp()
+            now_iso = now_dt.isoformat()
+            token_expire_at = row.get("token_expire_at")
+
+            def _mark_probe_auth_invalid(raw_detail: str) -> dict[str, Any]:
+                detail_clean = redact_text(raw_detail, extra_secrets=extra_secrets)[:180]
+                reason = (
+                    f"检测到领克账号已在官方 App 登录被顶下线或已登出，请重新登录领克账号"
+                    + (f"（{detail_clean}）" if detail_clean else "")
+                )[:300]
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        """
+                        UPDATE accounts
+                        SET status = 'auth_invalid',
+                            auth_invalid_reason = ?,
+                            retry_after_ts = NULL,
+                            updated_at = ?
+                        WHERE id = ? AND status != 'disabled_by_admin'
+                        """,
+                        (reason, now_iso, account_id),
+                    )
+                return {
+                    "state": "auth_invalid",
+                    "need_lynkco_login": True,
+                    "checked": True,
+                    "status": "auth_invalid",
+                    "token_refreshed": False,
+                    "message": reason,
+                }
+
+            async def _probe_day_info(tok: str) -> dict[str, Any]:
+                return await asyncio.to_thread(
+                    lambda: self._call_with_session(
+                        lambda sess: LynkCoSignClient(
+                            tok,
+                            session=sess,
+                            device_id=device_id,
+                            secrets=secrets,
+                        ).get_sign_day_info(),
+                        observe_gateway=True,
+                    )
+                )
+
+            valid_cached = lynkco_login._cached_token_valid(
+                cached_token, token_expire_at, now_ms=now_ts * 1000.0
+            )
+            used_cached = bool(valid_cached)
+            token_refreshed = False
+            active_token = valid_cached
+
+            if not active_token:
+                if not refresh_tok or not device_id:
+                    return _mark_probe_auth_invalid("缺少有效 refreshToken")
+                try:
+                    refreshed = await self._refresh_and_persist(
+                        account_id, refresh_tok, device_id, secrets=secrets
+                    )
+                except _AccountDeletedDuringExecution:
+                    return {
+                        "state": "account_not_found",
+                        "need_lynkco_login": False,
+                        "checked": False,
+                        "status": "",
+                        "message": "账号不存在或已销毁",
+                    }
+                except Exception as exc:
+                    err_kind, safe_msg = _classify_exception(exc, extra_secrets)
+                    if err_kind == "gateway_error":
+                        return {
+                            "state": "check_failed",
+                            "need_lynkco_login": False,
+                            "checked": True,
+                            "status": acct_status,
+                            "token_refreshed": False,
+                            "message": f"领克登录态只读校验暂时不可用（{safe_msg}），已保留原状态",
+                        }
+                    return _mark_probe_auth_invalid(safe_msg)
+                active_token = refreshed["token"]
+                token_refreshed = True
+                extra_secrets = _collect_account_secrets(
+                    secrets,
+                    token=active_token,
+                    refresh_token=refreshed["refreshToken"],
+                    notify_cfg=notify_cfg,
+                )
+
+            async def _try_probe_or_refresh(tok: str, allow_refresh: bool) -> dict[str, Any]:
+                nonlocal token_refreshed, extra_secrets
+                need_retry_refresh = False
+                auth_err_msg = ""
+                try:
+                    day_info = await _probe_day_info(tok)
+                except Exception as exc:
+                    err_kind, safe_msg = _classify_exception(exc, extra_secrets)
+                    if err_kind == "gateway_error":
+                        return {
+                            "state": "check_failed",
+                            "need_lynkco_login": False,
+                            "checked": True,
+                            "status": acct_status,
+                            "token_refreshed": token_refreshed,
+                            "message": f"领克登录态只读校验暂时不可用（{safe_msg}），已保留原状态",
+                        }
+                    need_retry_refresh = True
+                    auth_err_msg = safe_msg
+                else:
+                    p_kind, p_msg = _classify_payload_dict(day_info, extra_secrets)
+                    if p_kind is None:
+                        return {
+                            "state": "valid",
+                            "need_lynkco_login": False,
+                            "checked": True,
+                            "status": acct_status,
+                            "token_refreshed": token_refreshed,
+                            "message": (
+                                "领克登录态校验正常（已静默续期凭据）"
+                                if token_refreshed
+                                else "领克登录态校验正常"
+                            ),
+                        }
+                    if p_kind == "gateway_error":
+                        return {
+                            "state": "check_failed",
+                            "need_lynkco_login": False,
+                            "checked": True,
+                            "status": acct_status,
+                            "token_refreshed": token_refreshed,
+                            "message": f"领克登录态只读校验暂时不可用（{p_msg}），已保留原状态",
+                        }
+                    need_retry_refresh = True
+                    auth_err_msg = p_msg
+
+                if need_retry_refresh and allow_refresh and refresh_tok and device_id:
+                    try:
+                        refreshed2 = await self._refresh_and_persist(
+                            account_id, refresh_tok, device_id, secrets=secrets
+                        )
+                    except _AccountDeletedDuringExecution:
+                        return {
+                            "state": "account_not_found",
+                            "need_lynkco_login": False,
+                            "checked": False,
+                            "status": "",
+                            "message": "账号不存在或已销毁",
+                        }
+                    except Exception as r_exc:
+                        r_kind, r_msg = _classify_exception(r_exc, extra_secrets)
+                        if r_kind == "gateway_error":
+                            return {
+                                "state": "check_failed",
+                                "need_lynkco_login": False,
+                                "checked": True,
+                                "status": acct_status,
+                                "token_refreshed": token_refreshed,
+                                "message": f"领克登录态只读校验暂时不可用（{r_msg}），已保留原状态",
+                            }
+                        return _mark_probe_auth_invalid(r_msg)
+                    token_refreshed = True
+                    new_tok = refreshed2["token"]
+                    extra_secrets = _collect_account_secrets(
+                        secrets,
+                        token=new_tok,
+                        refresh_token=refreshed2["refreshToken"],
+                        notify_cfg=notify_cfg,
+                    )
+                    return await _try_probe_or_refresh(new_tok, allow_refresh=False)
+
+                return _mark_probe_auth_invalid(auth_err_msg)
+
+            return await _try_probe_or_refresh(active_token, allow_refresh=used_cached)
+
     async def status_check(self, account_id: str) -> dict[str, Any]:
         """
         只读查验线上签到状态、Co客积分、能量体与签到任务进度：
@@ -783,6 +1028,12 @@ class TaskExecutor:
             row = self._load_account_row(account_id)
             if row is None:
                 raise ServiceError(404, "account_not_found", "账号不存在或已销毁")
+            if str(row.get("status") or "") == "lynkco_logged_out":
+                raise ServiceError(
+                    409,
+                    "lynkco_logged_out",
+                    "当前已手动登出领克 App，请先点击「登录领克 App」后再进行只读检查",
+                )
 
             secrets = self.secrets_svc.get_secrets()
             if not secrets:
@@ -1101,6 +1352,12 @@ class TaskExecutor:
             acct_status = str(row.get("status") or "")
             if acct_status != "active":
                 if trigger_source == "manual":
+                    if acct_status == "lynkco_logged_out":
+                        raise ServiceError(
+                            409,
+                            "lynkco_logged_out",
+                            "当前已手动登出领克 App，请先点击「登录领克 App」后再执行任务",
+                        )
                     if acct_status in ("auth_invalid", "disabled_by_admin") or not force:
                         raise ServiceError(
                             409,

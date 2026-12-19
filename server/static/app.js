@@ -13,6 +13,13 @@
     geetestObj: null,
     loadedScriptServer: "",
     smsCooldownDeadline: 0,
+    lynkcoAuthOpen: false,
+    lynkcoAuthFromLogin: false,
+    lynkcoAuthMethod: "sms",
+    lynkcoGeetestSessionId: "",
+    lynkcoGeetestActiveMobile: "",
+    lynkcoGeetestObj: null,
+    lynkcoSmsCooldownDeadline: 0,
     otpAbortController: null,
     clearChannels: new Set(),
     confirmMode: "",
@@ -358,9 +365,12 @@
         }
       }
       const lockedByStatus =
-        action === "run_now" &&
         state.account &&
-        (state.account.status === "auth_invalid" || state.account.status === "disabled_by_admin");
+        ((action === "run_now" &&
+          (state.account.status === "auth_invalid" ||
+            state.account.status === "lynkco_logged_out" ||
+            state.account.status === "disabled_by_admin")) ||
+          (action === "status_check" && state.account.status === "lynkco_logged_out"));
       if (!btn.dataset.busy) {
         btn.disabled = Boolean(lockedByStatus);
       }
@@ -388,6 +398,19 @@
       }
     }
 
+    const lynkcoSmsBtn = document.getElementById("btn-lynkco-geetest-sms");
+    if (lynkcoSmsBtn && state.lynkcoSmsCooldownDeadline > 0) {
+      const left = Math.ceil((state.lynkcoSmsCooldownDeadline - nowMs) / 1000);
+      if (left > 0) {
+        lynkcoSmsBtn.disabled = true;
+        lynkcoSmsBtn.textContent = `短信已发送（${left}s 后可重试）`;
+      } else {
+        state.lynkcoSmsCooldownDeadline = 0;
+        lynkcoSmsBtn.disabled = false;
+        lynkcoSmsBtn.textContent = "1. 完成滑块验证并发送短信";
+      }
+    }
+
     if (!state.account) return;
 
     // 2. 北京时间实时时钟 & 下次自动签到跳秒倒计时
@@ -408,11 +431,14 @@
       if (acc.subscription_expired && state.publicInfo?.run_mode === "public") {
         todayBadgeEl.textContent = "已到期暂停";
         todayBadgeEl.classList.add("pill-warning");
+      } else if (acc.status === "lynkco_logged_out") {
+        todayBadgeEl.textContent = "领克已登出";
+        todayBadgeEl.classList.add("pill-warning");
       } else if (acc.status === "paused_by_user") {
         todayBadgeEl.textContent = "已手动暂停";
         todayBadgeEl.classList.add("pill-warning");
       } else if (acc.status === "auth_invalid") {
-        todayBadgeEl.textContent = "待重登";
+        todayBadgeEl.textContent = "待重登领克";
         todayBadgeEl.classList.add("pill-danger");
       } else if (doneToday) {
         todayBadgeEl.textContent = "✓ 今日已完成";
@@ -428,8 +454,13 @@
         acc.status !== "active" ||
         (acc.subscription_expired && state.publicInfo?.run_mode === "public")
       ) {
-        nextCdEl.textContent = "已暂停";
-        nextHintEl.textContent = "恢复正常状态后将自动恢复东八区定时执行";
+        nextCdEl.textContent = acc.status === "lynkco_logged_out" ? "已登出领克" : "已暂停";
+        nextHintEl.textContent =
+          acc.status === "lynkco_logged_out"
+            ? "当前已手动登出领克 App，重新登录后恢复东八区定时执行"
+            : acc.status === "auth_invalid"
+            ? "领克登录态已失效，点击「登录领克 App」后恢复自动签到"
+            : "恢复正常状态后将自动恢复东八区定时执行";
       } else {
         let deltaSec;
         if (doneToday) {
@@ -1062,12 +1093,50 @@
     const statusMap = {
       active: ["✓ 正常运行中", "pill-success"],
       paused_by_user: ["⏸ 已手动暂停", "pill-warning"],
-      auth_invalid: ["✗ 登录态失效", "pill-danger"],
+      lynkco_logged_out: ["○ 领克已登出", "pill-warning"],
+      auth_invalid: ["✗ 领克登录态失效", "pill-danger"],
       disabled_by_admin: ["✗ 管理员已禁用", "pill-danger"],
     };
     const [label, cls] = statusMap[acc.status] || [acc.status, ""];
     statusPill.textContent = label;
     if (cls) statusPill.classList.add(cls);
+
+    // 顶部栏与安全页：领克 App 连接态按钮联动
+    const isLynkcoConnected = Boolean(acc.lynkco_connected);
+    const isLynkcoLoggedOut = acc.status === "lynkco_logged_out";
+    const isAdminDisabled = acc.status === "disabled_by_admin";
+    const heroLoginBtn = document.getElementById("btn-lynkco-login-hero");
+    const heroLogoutBtn = document.getElementById("btn-lynkco-logout-hero");
+    const heroCheckBtn = document.getElementById("btn-lynkco-check");
+    if (heroLoginBtn) heroLoginBtn.hidden = isLynkcoConnected || isAdminDisabled;
+    if (heroLogoutBtn) heroLogoutBtn.hidden = !isLynkcoConnected;
+    if (heroCheckBtn) heroCheckBtn.hidden = isLynkcoLoggedOut || isAdminDisabled;
+
+    const secConnPill = document.getElementById("sec-lynkco-conn-pill");
+    if (secConnPill) {
+      secConnPill.className = "pill";
+      if (isLynkcoConnected) {
+        secConnPill.textContent = "✓ 领克已连接托管";
+        secConnPill.classList.add("pill-success");
+      } else if (isLynkcoLoggedOut) {
+        secConnPill.textContent = "○ 领克已手动登出";
+        secConnPill.classList.add("pill-warning");
+      } else if (acc.status === "auth_invalid") {
+        secConnPill.textContent = "✗ 领克登录态已失效";
+        secConnPill.classList.add("pill-danger");
+      } else {
+        secConnPill.textContent = label;
+      }
+    }
+    const secLogoutBtn = document.getElementById("btn-sec-lynkco-logout");
+    if (secLogoutBtn) secLogoutBtn.disabled = isLynkcoLoggedOut || !isLynkcoConnected;
+    const secCheckBtn = document.getElementById("btn-sec-lynkco-check");
+    if (secCheckBtn) secCheckBtn.disabled = isLynkcoLoggedOut || isAdminDisabled;
+    const secLoginBtn = document.getElementById("btn-sec-lynkco-login");
+    if (secLoginBtn) {
+      secLoginBtn.disabled = isAdminDisabled;
+      secLoginBtn.textContent = isLynkcoConnected ? "重新登录领克 App" : "登录领克 App";
+    }
 
     // 套餐权益胶囊与详情
     const planPill = document.getElementById("dash-plan-pill");
@@ -1099,6 +1168,8 @@
     if (acc.auth_invalid_reason) {
       document.getElementById("dash-auth-invalid-reason").textContent = acc.auth_invalid_reason;
     }
+    const loggedOutAlert = document.getElementById("dash-lynkco-logged-out-alert");
+    if (loggedOutAlert) loggedOutAlert.hidden = acc.status !== "lynkco_logged_out";
     document.getElementById("dash-sub-expired-alert").hidden = !(
       acc.subscription_expired && state.publicInfo?.run_mode === "public"
     );
@@ -1117,11 +1188,19 @@
         ? `${acc.last_continue_days} 天`
         : "--";
     document.getElementById("stat-last-run-status").textContent = `最近结果：${formatRunStatusLabel(acc.last_run_status)}`;
-    document.getElementById("stat-token-health").textContent = `Token 寿命：${formatDurationHuman(acc.token_expires_in_sec)}`;
+    const tokenHealthText =
+      acc.status === "lynkco_logged_out"
+        ? "已手动登出领克"
+        : acc.status === "auth_invalid"
+        ? "已失效 · 待重登"
+        : formatDurationHuman(acc.token_expires_in_sec);
+    document.getElementById("stat-token-health").textContent = `领克凭据：${tokenHealthText}`;
 
     // 安全页健康指标
-    document.getElementById("sec-token-ttl").textContent = formatDurationHuman(acc.token_expires_in_sec);
-    document.getElementById("sec-refresh-ttl").textContent = formatDurationHuman(acc.refresh_expires_in_sec);
+    document.getElementById("sec-token-ttl").textContent =
+      acc.status === "lynkco_logged_out" ? "已清空（未登录）" : formatDurationHuman(acc.token_expires_in_sec);
+    document.getElementById("sec-refresh-ttl").textContent =
+      acc.status === "lynkco_logged_out" ? "已清空（未登录）" : formatDurationHuman(acc.refresh_expires_in_sec);
     document.getElementById("sec-login-type").textContent = acc.login_type === "mobile" ? "手机号短信托管" : "迁移 JSON 托管";
     document.getElementById("sec-legal-ver").textContent = acc.legal_accepted_version || "--";
 
@@ -1139,7 +1218,10 @@
 
     const pauseBtn = document.getElementById("btn-toggle-pause");
     pauseBtn.textContent = acc.status === "paused_by_user" ? "恢复定时" : "暂停定时";
-    pauseBtn.disabled = acc.status === "auth_invalid" || acc.status === "disabled_by_admin";
+    pauseBtn.disabled =
+      acc.status === "auth_invalid" ||
+      acc.status === "lynkco_logged_out" ||
+      acc.status === "disabled_by_admin";
 
     // 同步调度设置
     const winVal = acc.schedule_window || "early_morning";
@@ -1461,6 +1543,239 @@
     }
   }
 
+  /* ---------- Authenticated Lynk & Co Login Modal (Non-Top-Layer for Geetest v4) ---------- */
+
+  function setLynkcoAuthMethod(method) {
+    state.lynkcoAuthMethod = method === "json" ? "json" : "sms";
+    const tabSms = document.getElementById("tab-lynkco-sms");
+    const tabJson = document.getElementById("tab-lynkco-json");
+    const panelSms = document.getElementById("panel-lynkco-sms");
+    const panelJson = document.getElementById("panel-lynkco-json");
+    const isSms = state.lynkcoAuthMethod === "sms";
+    tabSms.setAttribute("aria-selected", isSms ? "true" : "false");
+    tabJson.setAttribute("aria-selected", isSms ? "false" : "true");
+    panelSms.hidden = !isSms;
+    panelJson.hidden = isSms;
+  }
+
+  function resetLynkcoAuthModalFields() {
+    const codeInput = document.getElementById("lynkco-sms-code");
+    const jsonInput = document.getElementById("lynkco-rebind-json-input");
+    const completeForm = document.getElementById("lynkco-sms-complete-form");
+    const captchaBox = document.getElementById("lynkco-captcha-box");
+    const reloadBtn = document.getElementById("btn-lynkco-geetest-reload");
+    const statusBox = document.getElementById("lynkco-geetest-status");
+    const submitBtn = document.getElementById("btn-lynkco-geetest-sms");
+    if (codeInput) codeInput.value = "";
+    if (jsonInput) jsonInput.value = "";
+    if (completeForm) completeForm.hidden = true;
+    if (captchaBox) captchaBox.replaceChildren();
+    if (reloadBtn) reloadBtn.hidden = true;
+    if (statusBox) statusBox.textContent = "点击下方按钮加载极验 v4 滑块并发送领克登录短信验证码。";
+    if (submitBtn && state.lynkcoSmsCooldownDeadline <= Date.now()) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "1. 完成滑块验证并发送短信";
+    }
+    state.lynkcoGeetestSessionId = "";
+    state.lynkcoGeetestActiveMobile = "";
+    state.lynkcoGeetestObj = null;
+  }
+
+  function openLynkcoAuthModal({
+    fromLogin = false,
+    title = "登录领克 App",
+    reason = "检测到领克账号当前未登录或已被官方 App 顶下线，请重新登录领克 App 以恢复自动签到。",
+    level = "warning",
+    prefillMobile = "",
+  } = {}) {
+    const overlay = document.getElementById("lynkco-auth-overlay");
+    const dialog = document.getElementById("lynkco-auth-dialog");
+    const titleEl = document.getElementById("lynkco-auth-title");
+    const reasonEl = document.getElementById("lynkco-auth-reason");
+    const skipBtn = document.getElementById("btn-lynkco-auth-skip");
+    const mobileInput = document.getElementById("lynkco-sms-mobile");
+    if (!overlay || !dialog) return;
+
+    state.lynkcoAuthOpen = true;
+    state.lynkcoAuthFromLogin = Boolean(fromLogin);
+    resetLynkcoAuthModalFields();
+    setLynkcoAuthMethod("sms");
+
+    if (titleEl) titleEl.textContent = title;
+    if (reasonEl) {
+      reasonEl.className = "alert";
+      if (level === "danger") reasonEl.classList.add("alert-danger");
+      else if (level === "success") reasonEl.classList.add("alert-success");
+      else reasonEl.classList.add("alert-warning");
+      reasonEl.textContent = reason;
+    }
+    if (skipBtn) {
+      skipBtn.textContent = fromLogin ? "暂不登录领克，先进入控制台" : "取消";
+    }
+    if (mobileInput && prefillMobile && /^1[3-9]\d{9}$/.test(prefillMobile)) {
+      mobileInput.value = prefillMobile;
+    }
+
+    overlay.hidden = false;
+    if (!dialog.open) dialog.show();
+    if (mobileInput) mobileInput.focus();
+  }
+
+  async function closeLynkcoAuthModal({ enterDashboard = false } = {}) {
+    const overlay = document.getElementById("lynkco-auth-overlay");
+    const dialog = document.getElementById("lynkco-auth-dialog");
+    const wasFromLogin = state.lynkcoAuthFromLogin;
+    state.lynkcoAuthOpen = false;
+    state.lynkcoAuthFromLogin = false;
+    resetLynkcoAuthModalFields();
+    if (dialog && dialog.open) dialog.close();
+    if (overlay) overlay.hidden = true;
+    if (enterDashboard || wasFromLogin) {
+      await refreshSessionAndPublic();
+    }
+  }
+
+  async function triggerLynkcoGeetestAndSendSms() {
+    const form = document.getElementById("lynkco-sms-init-form");
+    const mobile = document.getElementById("lynkco-sms-mobile").value.trim();
+    const statusBox = document.getElementById("lynkco-geetest-status");
+    const captchaBox = document.getElementById("lynkco-captcha-box");
+    const reloadBtn = document.getElementById("btn-lynkco-geetest-reload");
+    const submitBtn = document.getElementById("btn-lynkco-geetest-sms");
+
+    if (!form.reportValidity()) return;
+
+    submitBtn.disabled = true;
+    reloadBtn.hidden = true;
+    if (captchaBox) captchaBox.replaceChildren();
+    statusBox.textContent = "正在请求极验安全配置…";
+
+    try {
+      const initRes = await apiFetch("/api/account/lynkco/geetest/init", {
+        method: "POST",
+        body: JSON.stringify({ mobile }),
+      });
+      state.lynkcoGeetestSessionId = initRes.geetest_session_id;
+      state.lynkcoGeetestActiveMobile = mobile;
+
+      statusBox.textContent = "正在加载极验 v4 滑块组件…";
+      await loadGeetestScript(initRes.apiServer);
+
+      const useLegacyV4 = typeof window.initGeetest !== "function" && typeof window.initGeetest4 === "function";
+      const initGeetestFn = getGeetestInitFn();
+      if (!initGeetestFn) throw new Error("极验验证组件尚未就绪，请重试");
+
+      const apiServerHost = new URL(initRes.apiServer).hostname;
+      const gtConfig = {
+        captchaId: initRes.captchaId,
+        apiServers: [apiServerHost],
+        protocol: "https://",
+      };
+      if (useLegacyV4) {
+        gtConfig.product = "bind";
+        gtConfig.language = "zho";
+      }
+
+      if (captchaBox) captchaBox.replaceChildren();
+      statusBox.textContent = "请在弹出的滑块组件中完成拼图验证…";
+      initGeetestFn(gtConfig, (captchaObj) => {
+        state.lynkcoGeetestObj = captchaObj;
+        let verificationSubmitted = false;
+        captchaObj.onSuccess(async () => {
+          const val = captchaObj.getValidate();
+          if (!val) {
+            statusBox.textContent = "未获取到滑块校验参数，请重试";
+            submitBtn.disabled = false;
+            reloadBtn.hidden = false;
+            return;
+          }
+          verificationSubmitted = true;
+          statusBox.textContent = "滑块校验完成，正在发送短信验证码…";
+          try {
+            const smsRes = await apiFetch("/api/account/lynkco/sms/send", {
+              method: "POST",
+              body: JSON.stringify({
+                geetest_session_id: state.lynkcoGeetestSessionId,
+                mobile: state.lynkcoGeetestActiveMobile,
+                lot_number: val.lot_number,
+                captcha_output: val.captcha_output,
+                pass_token: val.pass_token,
+                gen_time: val.gen_time,
+                scene: initRes.scene || "mobileLoginSendsms",
+              }),
+            });
+            statusBox.textContent = `短信已发送至 ${smsRes.mobile_masked}，请填写验证码完成领克 App 登录。`;
+            document.getElementById("lynkco-sms-complete-form").hidden = false;
+            document.getElementById("lynkco-sms-code").focus();
+            state.lynkcoSmsCooldownDeadline = Date.now() + 60 * 1000;
+            ensureTickerRunning();
+            renderLiveTimers();
+            showToast("领克登录短信验证码已发送", "success");
+          } catch (err) {
+            statusBox.textContent = err.message;
+            submitBtn.disabled = false;
+            reloadBtn.hidden = false;
+            showToast(err.message, "danger");
+          }
+        });
+        captchaObj.onError((geErr) => {
+          const msg = geErr?.msg || "极验滑块加载或校验出错，请重新加载滑块";
+          statusBox.textContent = msg;
+          submitBtn.disabled = false;
+          reloadBtn.hidden = false;
+          showToast(msg, "danger");
+        });
+        captchaObj.onClose(() => {
+          if (!verificationSubmitted) {
+            statusBox.textContent = "滑块验证已关闭，请点击下方按钮重试";
+            submitBtn.disabled = false;
+            reloadBtn.hidden = false;
+          }
+        });
+        if (typeof captchaObj.appendTo === "function" && typeof captchaObj.showBox === "function") {
+          captchaObj.appendTo("#lynkco-captcha-box");
+          captchaObj.showBox();
+        } else if (typeof captchaObj.showCaptcha === "function") {
+          captchaObj.onReady(() => captchaObj.showCaptcha());
+        }
+      });
+    } catch (err) {
+      statusBox.textContent = err.message;
+      submitBtn.disabled = false;
+      reloadBtn.hidden = false;
+      showToast(err.message, "danger");
+    }
+  }
+
+  async function runManualLynkcoSessionCheck(triggerBtn) {
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+    }
+    showToast("正在只读校验领克 App 登录态…", "info");
+    try {
+      const res = await apiFetch("/api/account/lynkco/check", { method: "POST" });
+      if (res.account) renderAccountDashboard(res.account);
+      const chk = res.lynkco_check || {};
+      if (chk.need_lynkco_login) {
+        showToast(chk.message || "检测到领克账号已离线，请重新登录领克 App", "warning");
+        openLynkcoAuthModal({
+          fromLogin: false,
+          title: chk.state === "auth_invalid" ? "领克账号已被顶下线 · 请重新登录" : "登录领克 App",
+          reason: chk.message || "检测到领克账号已登出或失效，请重新登录以恢复自动签到。",
+          level: chk.state === "auth_invalid" ? "danger" : "warning",
+        });
+      } else if (chk.state === "valid") {
+        showToast(chk.message || "领克 App 登录态在线正常", "success");
+      } else {
+        showToast(chk.message || "领克登录态检测暂未完成", "warning");
+      }
+    } catch (err) {
+      showToast(err.message, "danger");
+    } finally {
+      if (triggerBtn) triggerBtn.disabled = false;
+    }
+  }
+
   /* ---------- Session Lifecycle & Sensitive Field Cleanup ---------- */
 
   function clearConfirmDialogSensitiveFields() {
@@ -1485,6 +1800,9 @@
       "pw-old",
       "pw-new",
       "rebind-json-input",
+      "lynkco-sms-mobile",
+      "lynkco-sms-code",
+      "lynkco-rebind-json-input",
       "confirm-password",
       "export-json-output",
       "set-bark-key",
@@ -1604,8 +1922,139 @@
     wireDialogAnimatedCancel(document.getElementById("legal-dialog"));
     wireDialogAnimatedCancel(document.getElementById("confirm-dialog"));
     wireDialogAnimatedCancel(document.getElementById("log-detail-dialog"));
+    wireDialogAnimatedCancel(document.getElementById("lynkco-logout-dialog"));
     document.getElementById("btn-log-detail-close").addEventListener("click", () => {
       closeDialogSmooth(document.getElementById("log-detail-dialog"));
+    });
+
+    // Lynk & Co App Login Modal bindings
+    document.getElementById("tab-lynkco-sms").addEventListener("click", () => setLynkcoAuthMethod("sms"));
+    document.getElementById("tab-lynkco-json").addEventListener("click", () => setLynkcoAuthMethod("json"));
+    document.getElementById("btn-lynkco-auth-close").addEventListener("click", () => {
+      closeLynkcoAuthModal();
+    });
+    document.getElementById("btn-lynkco-auth-skip").addEventListener("click", () => {
+      closeLynkcoAuthModal();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && state.lynkcoAuthOpen) {
+        const gtBox = document.querySelector(".geetest_box_wrap, .geetest_panel");
+        const gtVisible = Boolean(gtBox && gtBox.offsetParent !== null);
+        if (!gtVisible) {
+          closeLynkcoAuthModal();
+        }
+      }
+    });
+    document.getElementById("lynkco-sms-init-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      triggerLynkcoGeetestAndSendSms();
+    });
+    document.getElementById("btn-lynkco-geetest-reload").addEventListener("click", () => {
+      triggerLynkcoGeetestAndSendSms();
+    });
+    document.getElementById("lynkco-sms-complete-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const form = e.currentTarget;
+      if (!form.reportValidity()) return;
+      const btn = document.getElementById("btn-lynkco-sms-complete");
+      btn.disabled = true;
+      try {
+        const res = await apiFetch("/api/account/lynkco/sms/complete", {
+          method: "POST",
+          body: JSON.stringify({
+            geetest_session_id: state.lynkcoGeetestSessionId,
+            mobile: state.lynkcoGeetestActiveMobile || document.getElementById("lynkco-sms-mobile").value.trim(),
+            verification_code: document.getElementById("lynkco-sms-code").value.trim(),
+          }),
+        });
+        const fromLogin = state.lynkcoAuthFromLogin;
+        await closeLynkcoAuthModal({ enterDashboard: fromLogin });
+        if (!fromLogin && res.account) {
+          renderAccountDashboard(res.account);
+        }
+        showToast("领克 App 登录成功，云端自动签到已恢复", "success");
+      } catch (err) {
+        showToast(err.message, "danger");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+    document.getElementById("lynkco-rebind-json-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const form = e.currentTarget;
+      if (!form.reportValidity()) return;
+      const btn = document.getElementById("btn-lynkco-rebind-submit");
+      btn.disabled = true;
+      try {
+        const res = await apiFetch("/api/account/lynkco/rebind-json", {
+          method: "POST",
+          body: JSON.stringify({
+            raw_json: document.getElementById("lynkco-rebind-json-input").value.trim(),
+          }),
+        });
+        const fromLogin = state.lynkcoAuthFromLogin;
+        await closeLynkcoAuthModal({ enterDashboard: fromLogin });
+        if (!fromLogin && res.account) {
+          renderAccountDashboard(res.account);
+        }
+        showToast("领克凭据已恢复，云端自动签到已启用", "success");
+      } catch (err) {
+        showToast(err.message, "danger");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    // Dashboard Lynk & Co manual Login / Logout / Check controls
+    const openDashboardLynkcoLogin = () => {
+      const acc = state.account;
+      const isInvalid = acc?.status === "auth_invalid";
+      const isLoggedOut = acc?.status === "lynkco_logged_out";
+      openLynkcoAuthModal({
+        fromLogin: false,
+        title: isInvalid ? "重新登录领克 App" : "登录领克 App",
+        reason: isInvalid
+          ? acc.auth_invalid_reason || "领克登录态已失效，请重新登录领克 App 恢复自动签到。"
+          : isLoggedOut
+          ? "当前已手动登出领克 App。登录后将重新保存加密凭据并恢复每日自动签到。"
+          : "重新完成领克 App 认证将刷新云端加密凭据，不改变平台密码与推送配置。",
+        level: isInvalid ? "danger" : "warning",
+      });
+    };
+    document.getElementById("btn-lynkco-login-hero").addEventListener("click", openDashboardLynkcoLogin);
+    document.getElementById("btn-auth-invalid-relogin").addEventListener("click", openDashboardLynkcoLogin);
+    document.getElementById("btn-logged-out-relogin").addEventListener("click", openDashboardLynkcoLogin);
+    document.getElementById("btn-sec-lynkco-login").addEventListener("click", openDashboardLynkcoLogin);
+
+    const openLynkcoLogoutDialog = () => {
+      const dlg = document.getElementById("lynkco-logout-dialog");
+      if (dlg && !dlg.open) dlg.showModal();
+    };
+    document.getElementById("btn-lynkco-logout-hero").addEventListener("click", openLynkcoLogoutDialog);
+    document.getElementById("btn-sec-lynkco-logout").addEventListener("click", openLynkcoLogoutDialog);
+    document.getElementById("btn-lynkco-logout-cancel").addEventListener("click", () => {
+      closeDialogSmooth(document.getElementById("lynkco-logout-dialog"));
+    });
+    document.getElementById("btn-lynkco-logout-confirm").addEventListener("click", async () => {
+      const confirmBtn = document.getElementById("btn-lynkco-logout-confirm");
+      confirmBtn.disabled = true;
+      try {
+        const res = await apiFetch("/api/account/lynkco/logout", { method: "POST" });
+        await closeDialogSmooth(document.getElementById("lynkco-logout-dialog"));
+        if (res.account) renderAccountDashboard(res.account);
+        showToast("已安全登出领克 App 并清空云端凭据，现在可放心使用官方 App", "success");
+      } catch (err) {
+        showToast(err.message, "danger");
+      } finally {
+        confirmBtn.disabled = false;
+      }
+    });
+
+    document.getElementById("btn-lynkco-check").addEventListener("click", (e) => {
+      runManualLynkcoSessionCheck(e.currentTarget);
+    });
+    document.getElementById("btn-sec-lynkco-check").addEventListener("click", (e) => {
+      runManualLynkcoSessionCheck(e.currentTarget);
     });
 
     // Auth View switching
@@ -1714,22 +2163,52 @@
       const form = e.currentTarget;
       if (!form.reportValidity()) return;
       const btn = document.getElementById("btn-login-submit");
+      const labelSpan = btn.querySelector("span");
+      const origLabel = labelSpan ? labelSpan.textContent : "登录";
+      const identifier = document.getElementById("login-identifier").value.trim();
       btn.disabled = true;
+      if (labelSpan) labelSpan.textContent = "登录并校验领克登录态…";
       try {
-        await apiFetch("/api/auth/login", {
+        const loginRes = await apiFetch("/api/auth/login", {
           method: "POST",
           body: JSON.stringify({
-            identifier: document.getElementById("login-identifier").value.trim(),
+            identifier,
             password: document.getElementById("login-password").value,
           }),
         });
         document.getElementById("login-password").value = "";
-        showToast("登录成功，欢迎回到轻云签控制台", "success");
-        await refreshSessionAndPublic();
+        const chk = loginRes.lynkco_check || {};
+        if (loginRes.need_lynkco_login) {
+          const isKicked = chk.state === "auth_invalid";
+          showToast(
+            isKicked
+              ? "平台登录成功，检测到领克账号已被顶下线，请重新登录领克 App"
+              : "平台登录成功，当前领克 App 处于登出状态",
+            "warning"
+          );
+          openLynkcoAuthModal({
+            fromLogin: true,
+            title: isKicked ? "检测到领克账号已登出 · 请重新登录" : "领克 App 当前未登录",
+            reason:
+              chk.message ||
+              (isKicked
+                ? "检测到您的领克账号可能已在手机官方 App 登录而被顶下线，请重新登录领克 App 以恢复自动签到。"
+                : "您的领克账号当前处于手动登出状态，登录领克 App 后即可恢复自动签到。"),
+            level: isKicked ? "danger" : "warning",
+            prefillMobile: /^1[3-9]\d{9}$/.test(identifier) ? identifier : "",
+          });
+        } else if (chk.state === "check_failed") {
+          showToast("平台登录成功（领克只读校验暂时超时，已保留原状态）", "warning");
+          await refreshSessionAndPublic();
+        } else {
+          showToast("登录成功，领克登录态校验正常", "success");
+          await refreshSessionAndPublic();
+        }
       } catch (err) {
         showToast(err.message, "danger");
       } finally {
         btn.disabled = false;
+        if (labelSpan) labelSpan.textContent = origLabel;
       }
     });
 
@@ -1898,6 +2377,14 @@
           showLiveCooldownBanner("status_check", "只读检查冷却中", err.detail.retry_after);
         }
         showToast(err.message, "danger");
+        if (err.code === "auth_invalid" || err.code === "lynkco_logged_out") {
+          openLynkcoAuthModal({
+            fromLogin: false,
+            title: err.code === "auth_invalid" ? "领克登录态已失效 · 请重新登录" : "登录领克 App",
+            reason: err.message,
+            level: err.code === "auth_invalid" ? "danger" : "warning",
+          });
+        }
       } finally {
         delete btn.dataset.busy;
         renderLiveTimers();

@@ -403,14 +403,28 @@
           </p>
         </div>
         <div class="btn-row">
-          <button type="button" id="btn-logout" class="btn-sm btn-ghost">退出登录</button>
+          <button type="button" id="btn-lynkco-check" class="btn-sm btn-ghost">检测领克登录态</button>
+          <button type="button" id="btn-lynkco-login-hero" class="btn-sm btn-primary" hidden>登录领克 App</button>
+          <button type="button" id="btn-lynkco-logout-hero" class="btn-sm btn-warning-outline" hidden>登出领克 App</button>
+          <button type="button" id="btn-logout" class="btn-sm btn-ghost">退出平台</button>
         </div>
       </section>
 
       <!-- 状态提醒横幅 -->
       <div id="dash-auth-invalid-alert" class="alert alert-danger" style="margin-block-start: 0.85rem;" hidden>
-        <span class="alert-title">上游登录态已失效（可能已被手机官方 App 顶下线）</span>
-        <span id="dash-auth-invalid-reason">请切换至「凭据健康与安全」重新绑定迁移 JSON，或退出后使用短信找回恢复凭据。</span>
+        <span class="alert-title">领克 App 登录态已失效（可能已在手机官方 App 登录被顶下线）</span>
+        <span id="dash-auth-invalid-reason">检测到领克账号已离线，请重新登录领克 App 以恢复自动签到。</span>
+        <div class="btn-row" style="margin-block-start: 0.45rem;">
+          <button type="button" id="btn-auth-invalid-relogin" class="btn-sm btn-primary">立即登录领克 App</button>
+        </div>
+      </div>
+
+      <div id="dash-lynkco-logged-out-alert" class="alert alert-warning" style="margin-block-start: 0.85rem;" hidden>
+        <span class="alert-title">已手动登出领克 App，后台定时签到已暂停</span>
+        <span>云端领克凭据已安全清空，您现在可以放心使用手机官方领克 App（不会被本平台顶号）。需要恢复云端托管时，点击下方按钮重新登录领克即可。</span>
+        <div class="btn-row" style="margin-block-start: 0.45rem;">
+          <button type="button" id="btn-logged-out-relogin" class="btn-sm btn-primary">登录领克 App</button>
+        </div>
       </div>
 
       <div id="dash-sub-expired-alert" class="alert alert-warning" style="margin-block-start: 0.85rem;" hidden>
@@ -731,6 +745,21 @@
 
         <!-- Tab 4：凭据健康与安全 -->
         <div id="panel-ws-security" role="tabpanel" aria-labelledby="tab-ws-security" hidden>
+          <div class="card-elevated" style="margin-block-end: 1rem;">
+            <div class="card-head" style="margin-block-end: 0.5rem;">
+              <h3 style="font-size: 1rem; margin: 0;">领克 App 托管会话管控</h3>
+              <span id="sec-lynkco-conn-pill" class="pill">--</span>
+            </div>
+            <p class="muted" style="font-size: 0.86rem; margin: 0 0 0.8rem;">
+              轻云签平台账号与领克 App 登录态彼此独立。如需临时在手机打开官方领克 App，可先手动「登出领克 App」清空云端凭据并暂停定时；用完后再点「登录领克 App」无缝恢复（无需邀请码，保留全部配置与日志）。
+            </p>
+            <div class="btn-row">
+              <button type="button" id="btn-sec-lynkco-check" class="btn-sm">只读检测领克登录态</button>
+              <button type="button" id="btn-sec-lynkco-login" class="btn-sm btn-primary">登录 / 重新授权领克 App</button>
+              <button type="button" id="btn-sec-lynkco-logout" class="btn-sm btn-warning-outline">登出领克 App</button>
+            </div>
+          </div>
+
           <div class="param-grid" style="margin-block-end: 1rem;">
             <div class="param-cell">
               <span class="param-k">Access Token 预计剩余寿命</span>
@@ -847,6 +876,117 @@
       </div>
       <div id="log-detail-meta" class="param-grid"></div>
       <div id="log-detail-steps" class="step-timeline"></div>
+    </div>
+  </dialog>
+
+  <!-- 领克 App 登录 / 重新授权弹窗（采用非顶层 dialog.show()，避免浏览器顶层遮挡极验 v4 滑块浮层） -->
+  <div id="lynkco-auth-overlay" class="sheet-overlay" hidden>
+    <dialog id="lynkco-auth-dialog" class="sheet-dialog" aria-labelledby="lynkco-auth-title">
+      <div class="dialog-body">
+        <div class="dialog-header">
+          <h1 id="lynkco-auth-title" style="font-size: 1.18rem; margin: 0;">登录领克 App</h1>
+          <button type="button" id="btn-lynkco-auth-close" class="btn-sm btn-ghost">关闭</button>
+        </div>
+
+        <div id="lynkco-auth-reason" class="alert alert-warning" style="margin-block-end: 0.9rem;">
+          检测到领克账号当前未登录或已被官方 App 顶下线，请重新登录领克 App 以恢复自动签到。
+        </div>
+
+        <div class="segmented" role="tablist" aria-label="领克 App 登录方式" style="margin-block-end: 0.95rem;">
+          <button type="button" class="segmented-btn" role="tab" id="tab-lynkco-sms" aria-selected="true" aria-controls="panel-lynkco-sms">
+            短信滑块登录
+          </button>
+          <button type="button" class="segmented-btn" role="tab" id="tab-lynkco-json" aria-selected="false" aria-controls="panel-lynkco-json">
+            迁移 JSON 导入
+          </button>
+        </div>
+
+        <div id="panel-lynkco-sms" role="tabpanel" aria-labelledby="tab-lynkco-sms">
+          <form id="lynkco-sms-init-form" method="POST" action="/api/account/lynkco/geetest/init">
+            <div class="field">
+              <label for="lynkco-sms-mobile">领克绑定手机号 <span aria-hidden="true">*</span></label>
+              <input
+                type="tel"
+                id="lynkco-sms-mobile"
+                name="mobile"
+                required
+                pattern="1[3-9]\d{9}"
+                inputmode="numeric"
+                autocomplete="tel"
+                autocorrect="off"
+                autocapitalize="none"
+                spellcheck="false"
+                placeholder="请输入原绑定的 11 位手机号"
+                data-error="lynkco-sms-mobile-err">
+              <span class="hint">仅刷新当前平台账号对应的领克凭据，不修改平台密码与推送设置，严格校验同一领克账号。</span>
+              <div id="lynkco-sms-mobile-err" class="error-msg">请输入 11 位中国大陆手机号。</div>
+            </div>
+
+            <div id="lynkco-geetest-status" class="geetest-status" aria-live="polite">
+              点击下方按钮加载极验 v4 滑块并发送领克登录短信验证码。
+            </div>
+
+            <div id="lynkco-captcha-box" class="captcha-box" aria-live="polite"></div>
+
+            <div class="btn-row">
+              <button type="submit" id="btn-lynkco-geetest-sms" class="btn-primary btn-block">1. 完成滑块验证并发送短信</button>
+              <button type="button" id="btn-lynkco-geetest-reload" class="btn-ghost btn-block" hidden>重新加载滑块</button>
+            </div>
+          </form>
+
+          <form id="lynkco-sms-complete-form" method="POST" action="/api/account/lynkco/sms/complete" style="margin-block-start: 1rem;" hidden>
+            <div class="field">
+              <label for="lynkco-sms-code">短信验证码 <span aria-hidden="true">*</span></label>
+              <input
+                type="text"
+                id="lynkco-sms-code"
+                name="verification_code"
+                class="otp-input"
+                required
+                pattern="[A-Za-z0-9]{4,12}"
+                inputmode="numeric"
+                autocomplete="one-time-code"
+                autocorrect="off"
+                autocapitalize="none"
+                spellcheck="false"
+                placeholder="请输入短信验证码"
+                data-error="lynkco-sms-code-err">
+              <div id="lynkco-sms-code-err" class="error-msg">请输入有效的短信验证码。</div>
+            </div>
+            <button type="submit" id="btn-lynkco-sms-complete" class="btn-primary btn-block">2. 验证并登录领克 App</button>
+          </form>
+        </div>
+
+        <div id="panel-lynkco-json" role="tabpanel" aria-labelledby="tab-lynkco-json" hidden>
+          <form id="lynkco-rebind-json-form" method="POST" action="/api/account/lynkco/rebind-json">
+            <div class="field">
+              <label for="lynkco-rebind-json-input">粘贴最新迁移 JSON（须含 refreshToken 与 deviceId） <span aria-hidden="true">*</span></label>
+              <textarea id="lynkco-rebind-json-input" name="raw_json" required placeholder='{"refreshToken": "...", "deviceId": "..."}'></textarea>
+              <span class="hint">系统将在线校验 refreshToken 并确认与当前账号同一领克 UID 后无缝恢复托管。</span>
+            </div>
+            <button type="submit" id="btn-lynkco-rebind-submit" class="btn-primary btn-block">核验并恢复领克登录</button>
+          </form>
+        </div>
+
+        <div class="btn-row" style="justify-content: flex-end; margin-block-start: 1rem;">
+          <button type="button" id="btn-lynkco-auth-skip" class="btn-ghost">暂不登录领克，先进入控制台</button>
+        </div>
+      </div>
+    </dialog>
+  </div>
+
+  <!-- 登出领克 App 确认弹窗 -->
+  <dialog id="lynkco-logout-dialog" aria-labelledby="lynkco-logout-title">
+    <div class="dialog-body">
+      <h1 id="lynkco-logout-title" style="font-size: 1.18rem;">确认登出领克 App？</h1>
+      <p class="muted" style="margin: 0 0 0.85rem;">
+        登出后将立即清空云端加密保存的领克凭据并暂停后台自动签到，方便您在手机官方领克 App 正常登录使用而不被顶号。
+        您的轻云签平台账号、密码、通知渠道与历史运行日志均会完整保留，随时可点击「登录领克 App」恢复托管。
+      </p>
+      <div class="btn-row" style="justify-content: flex-end;">
+        <button type="button" id="btn-lynkco-logout-cancel" autofocus>取消</button>
+        <button type="button" id="btn-lynkco-logout-confirm" class="btn-danger">确认登出领克 App</button>
+      </div>
     </div>
   </dialog>
 </body>

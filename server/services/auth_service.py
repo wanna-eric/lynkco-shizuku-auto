@@ -38,6 +38,8 @@ from server.models import (
     GeetestInitRequest,
     ImportJsonRequest,
     LoginRequest,
+    LynkcoGeetestInitRequest,
+    LynkcoSmsCompleteRequest,
     SmsCompleteRequest,
     SmsSendRequest,
     validate_geetest_api_server,
@@ -84,6 +86,7 @@ class _GeetestSession:
     invite_code: str
     legal_version: str
     expires_at: float
+    account_id: str = ""
     attempts: int = 0
     in_flight: bool = False
     sms_sent: bool = False
@@ -538,11 +541,109 @@ class AuthService:
             "scene": _GEETEST_SCENE,
         }
 
-    def send_sms(
+    def init_geetest_for_account(
+        self,
+        account_id: str,
+        req: LynkcoGeetestInitRequest,
+        client_ip: str,
+        *,
+        session: Any = None,
+    ) -> dict[str, Any]:
+        """已登录平台用户发起领克 App 滑块验证（无需邀请码，不改平台密码，绑定当前 account_id）。"""
+        self._enforce_rate_limit(
+            f"geetest_init:ip:{client_ip}",
+            limit=15,
+            window_sec=3600,
+            message="滑块验证初始化过于频繁，请稍后再试",
+        )
+        mobile_hash = self.crypto.blind_index("mobile", req.mobile)
+        self._enforce_rate_limit(
+            f"geetest_init:mobile:{mobile_hash}",
+            limit=15,
+            window_sec=3600,
+            message="当前手机号验证请求过于频繁，请稍后再试",
+        )
+
+        with self.db.connect() as conn:
+            acct = conn.execute(
+                "SELECT id, legal_accepted_version FROM accounts WHERE id = ?",
+                (account_id,),
+            ).fetchone()
+        if acct is None:
+            raise ServiceError(404, "account_not_found", "账号不存在或已销毁")
+
+        secrets = self._require_system_secrets()
+        now_ts = self._now_ts()
+        with self._sessions_lock:
+            self._prune_geetest_sessions_locked(now_ts)
+            if len(self._geetest_sessions) >= _GEETEST_MAX_SESSIONS:
+                raise ServiceError(503, "geetest_busy", "当前滑块验证队列繁忙，请稍后重试")
+
+        device_id = std_secrets.token_hex(8)
+        try:
+            sec_resp = lynkco_login.get_security_config(
+                device_id,
+                session=session,
+                secrets=secrets,
+            )
+        except Exception as exc:
+            logger.warning("获取领克极验配置失败: {}", redact_text(str(exc)))
+            raise ServiceError(502, "upstream_geetest_error", "获取极验安全配置失败，请稍后重试") from None
+
+        data = sec_resp.get("data") if isinstance(sec_resp, dict) else None
+        if not isinstance(data, dict):
+            raise ServiceError(502, "upstream_geetest_error", "领克网关未返回有效的极验配置")
+
+        captcha_id = str(data.get("captchaId") or "").strip()
+        if not captcha_id:
+            raise ServiceError(502, "upstream_geetest_error", "领克网关返回缺少 captchaId")
+
+        raw_api_server = data.get("apiServer")
+        candidate_api_server = (
+            _GEETEST_DEFAULT_API_SERVER
+            if raw_api_server is None or raw_api_server == ""
+            else str(raw_api_server)
+        )
+        try:
+            validated_api_server = validate_geetest_api_server(candidate_api_server)
+        except ValueError as exc:
+            logger.warning("领克网关返回不受信任的 apiServer 已被拦截: {}", redact_text(str(exc)))
+            raise ServiceError(
+                502,
+                "untrusted_geetest_server",
+                "极验服务域名未通过安全白名单校验，已拦截",
+            ) from None
+
+        gs_id = std_secrets.token_urlsafe(24)
+        now_store_ts = self._now_ts()
+        with self._sessions_lock:
+            self._prune_geetest_sessions_locked(now_store_ts)
+            if len(self._geetest_sessions) >= _GEETEST_MAX_SESSIONS:
+                raise ServiceError(503, "geetest_busy", "当前滑块验证队列繁忙，请稍后重试")
+            self._geetest_sessions[gs_id] = _GeetestSession(
+                session_id=gs_id,
+                mode="relogin",
+                mobile_hash=mobile_hash,
+                device_id=device_id,
+                invite_code="",
+                legal_version=str(acct["legal_accepted_version"] or LEGAL_VERSION),
+                expires_at=now_store_ts + _GEETEST_TTL_SEC,
+                account_id=str(account_id),
+            )
+
+        return {
+            "geetest_session_id": gs_id,
+            "captchaId": captcha_id,
+            "apiServer": validated_api_server,
+            "scene": _GEETEST_SCENE,
+        }
+
+    def _send_sms_internal(
         self,
         req: SmsSendRequest,
         client_ip: str,
         *,
+        expected_account_id: str = "",
         session: Any = None,
     ) -> dict[str, Any]:
         """校验极验滑块并向目标手机号发送领克登录短信验证码（内存中不保存明文手机号）。"""
@@ -559,6 +660,19 @@ class AuthService:
             self._prune_geetest_sessions_locked(now_ts)
             gs = self._geetest_sessions.get(req.geetest_session_id)
             if gs is None:
+                raise ServiceError(
+                    400,
+                    "invalid_geetest_session",
+                    "极验会话已过期或不存在，请重新完成滑块验证",
+                )
+            if expected_account_id:
+                if gs.mode != "relogin" or not hmac.compare_digest(gs.account_id, expected_account_id):
+                    raise ServiceError(
+                        400,
+                        "invalid_geetest_session",
+                        "极验会话与当前登录账号不匹配，请重新完成滑块验证",
+                    )
+            elif gs.account_id:
                 raise ServiceError(
                     400,
                     "invalid_geetest_session",
@@ -658,6 +772,197 @@ class AuthService:
             "mobile_masked": mask_mobile(req.mobile),
         }
 
+    def send_sms(
+        self,
+        req: SmsSendRequest,
+        client_ip: str,
+        *,
+        session: Any = None,
+    ) -> dict[str, Any]:
+        """校验极验滑块并向目标手机号发送领克登录短信验证码（公开注册/找回链路）。"""
+        return self._send_sms_internal(req, client_ip, expected_account_id="", session=session)
+
+    def send_sms_for_account(
+        self,
+        account_id: str,
+        req: SmsSendRequest,
+        client_ip: str,
+        *,
+        session: Any = None,
+    ) -> dict[str, Any]:
+        """已登录用户发送领克 App 重登短信验证码（校验极验会话归属当前账号）。"""
+        return self._send_sms_internal(
+            req,
+            client_ip,
+            expected_account_id=str(account_id),
+            session=session,
+        )
+
+    def complete_sms_relogin_for_account(
+        self,
+        account_id: str,
+        req: LynkcoSmsCompleteRequest,
+        client_ip: str,
+        *,
+        session: Any = None,
+    ) -> dict[str, Any]:
+        """
+        已登录平台用户通过短信验证码重新登录领克 App：
+        - 严格校验新登录领克 UID 与当前平台账号 `lynkco_user_id_hash` 一致，禁止跨号覆盖；
+        - 仅刷新加密领克凭据并恢复 `active` 状态，不修改平台密码、`token_version` 与推送配置。
+        """
+        self._enforce_rate_limit(
+            f"sms_complete:ip:{client_ip}",
+            limit=30,
+            window_sec=3600,
+            message="登录提交过于频繁，请稍后再试",
+        )
+
+        mobile_hash = self.crypto.blind_index("mobile", req.mobile)
+        now_ts = self._now_ts()
+        with self._sessions_lock:
+            self._prune_geetest_sessions_locked(now_ts)
+            gs = self._geetest_sessions.get(req.geetest_session_id)
+            if gs is None:
+                raise ServiceError(
+                    400,
+                    "invalid_geetest_session",
+                    "验证会话已过期或不存在，请重新完成滑块验证",
+                )
+            if gs.mode != "relogin" or not hmac.compare_digest(gs.account_id, str(account_id)):
+                raise ServiceError(
+                    400,
+                    "invalid_geetest_session",
+                    "验证会话与当前登录账号不匹配，请重新完成滑块验证",
+                )
+            if not hmac.compare_digest(gs.mobile_hash, mobile_hash):
+                raise ServiceError(400, "mobile_mismatch", "手机号与验证会话不一致")
+            if gs.in_flight:
+                raise ServiceError(409, "geetest_session_busy", "当前验证会话正在处理中，请勿重复提交")
+            gs.in_flight = True
+
+        destroy_session = False
+        try:
+            secrets = self._require_system_secrets()
+            try:
+                auth_result = lynkco_login.login_by_mobile_code(
+                    gs.device_id,
+                    req.mobile,
+                    req.verification_code,
+                    session=session,
+                    secrets=secrets,
+                )
+            except Exception as exc:
+                with self._sessions_lock:
+                    gs.attempts += 1
+                    if gs.attempts >= 3:
+                        destroy_session = True
+                logger.warning(
+                    "已登录用户领克短信重登失败({}): {}",
+                    mask_mobile(req.mobile),
+                    _scrub_auth_error_text(
+                        str(exc),
+                        mobile=req.mobile,
+                        verification_code=req.verification_code,
+                    ),
+                )
+                raise ServiceError(401, "sms_login_failed", "短信验证码错误或已失效，请重新验证") from None
+
+            destroy_session = True
+            active_token = str(auth_result.get("token") or "").strip()
+            active_rt = str(auth_result.get("refreshToken") or "").strip()
+            register_secret_value(active_token)
+            register_secret_value(active_rt)
+
+            try:
+                user_info = lynkco_login.get_user_info(
+                    active_token,
+                    gs.device_id,
+                    session=session,
+                    secrets=secrets,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "已登录用户查询领克账号信息失败({}): {}",
+                    mask_mobile(req.mobile),
+                    _scrub_auth_error_text(
+                        str(exc),
+                        mobile=req.mobile,
+                        verification_code=req.verification_code,
+                    ),
+                )
+                raise ServiceError(502, "user_info_failed", "获取领克账号身份信息失败，请稍后重试") from None
+
+            lynkco_uid = str(user_info.get("id") or "").strip()
+            if not lynkco_uid:
+                raise ServiceError(502, "user_info_failed", "领克接口未返回有效的账号 ID")
+
+            lynkco_uid_hash = self.crypto.blind_index("uid", lynkco_uid)
+            now_iso = self._now_dt().isoformat()
+
+            with self.db.transaction() as conn:
+                cur_row = conn.execute(
+                    "SELECT id, lynkco_user_id_hash, status FROM accounts WHERE id = ?",
+                    (account_id,),
+                ).fetchone()
+                if cur_row is None:
+                    raise ServiceError(404, "account_not_found", "账号不存在或已销毁")
+                if not hmac.compare_digest(str(cur_row["lynkco_user_id_hash"]), lynkco_uid_hash):
+                    raise ServiceError(
+                        409,
+                        "lynkco_account_mismatch",
+                        "该手机号对应的领克账号与当前平台账号不一致，请使用原绑定领克账号的手机号登录",
+                    )
+
+                new_status = (
+                    "disabled_by_admin"
+                    if str(cur_row["status"]) == "disabled_by_admin"
+                    else "active"
+                )
+                token_enc, rt_enc, dev_enc = encrypt_account_credentials(
+                    self.crypto,
+                    account_id,
+                    token=active_token,
+                    refresh_token=active_rt,
+                    device_id=gs.device_id,
+                )
+                conn.execute(
+                    """
+                    UPDATE accounts
+                    SET token_enc = ?,
+                        refresh_token_enc = ?,
+                        device_id_enc = ?,
+                        token_expire_at = ?,
+                        refresh_expire_at = ?,
+                        status = ?,
+                        auth_invalid_reason = '',
+                        auth_invalid_notified = 0,
+                        retry_after_ts = NULL,
+                        retry_date = NULL,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        token_enc,
+                        rt_enc,
+                        dev_enc,
+                        auth_result.get("expireAt"),
+                        auth_result.get("refreshExpireAt"),
+                        new_status,
+                        now_iso,
+                        account_id,
+                    ),
+                )
+            return {"ok": True, "account_id": str(account_id), "status": new_status}
+        finally:
+            with self._sessions_lock:
+                if destroy_session:
+                    self._geetest_sessions.pop(req.geetest_session_id, None)
+                else:
+                    existing_gs = self._geetest_sessions.get(req.geetest_session_id)
+                    if existing_gs is not None:
+                        existing_gs.in_flight = False
+
     def complete_sms_login(
         self,
         req: SmsCompleteRequest,
@@ -680,7 +985,7 @@ class AuthService:
         with self._sessions_lock:
             self._prune_geetest_sessions_locked(now_ts)
             gs = self._geetest_sessions.get(req.geetest_session_id)
-            if gs is None:
+            if gs is None or gs.account_id:
                 raise ServiceError(
                     400,
                     "invalid_geetest_session",

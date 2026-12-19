@@ -29,7 +29,7 @@ import webbrowser
 from dotenv import dotenv_values
 from loguru import logger
 
-DESKTOP_VERSION = "1.1.0"
+DESKTOP_VERSION = "1.1.1"
 APP_NAME = "轻云签 · CloudCheck"
 DEFAULT_PORT = 8100
 PORT_SCAN_SPAN = 20

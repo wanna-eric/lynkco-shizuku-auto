@@ -101,16 +101,21 @@ async def import_json(
 
 
 @router.post("/login")
-def login_password(
+async def login_password(
     req: LoginRequest,
     request: Request,
     response: Response,
 ) -> dict[str, Any]:
-    """使用手机号或站内用户名 + 管理密码登录，并签发会话 Cookie。"""
+    """使用手机号或站内用户名 + 管理密码登录，签发会话 Cookie 并执行一次只读领克登录态校验。"""
     st = request.app.state
     client_ip = resolve_client_ip(request)
     res = st.auth_svc.login_with_password(req, client_ip)
     set_user_session_cookie(response, st, res["account_id"], int(res["token_version"]))
+    probe = await st.executor.probe_lynkco_session(res["account_id"])
+    if probe.get("status"):
+        res["status"] = str(probe["status"])
+    res["need_lynkco_login"] = bool(probe.get("need_lynkco_login"))
+    res["lynkco_check"] = probe
     return res
 
 

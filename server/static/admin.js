@@ -313,10 +313,17 @@
           : `${acc.plan_label}（剩 ${acc.subscription_remaining_days ?? 0} 天）`
         : `${acc.plan_label || "永久"}（不限期）`;
 
+      const statusLabels = {
+        active: "正常",
+        paused_by_user: "用户暂停",
+        lynkco_logged_out: "已登出领克",
+        auth_invalid: "待重登",
+        disabled_by_admin: "已禁用",
+      };
       const cells = [
         ["接入方式", `${acc.login_type}${acc.mobile_verified ? "（已绑手机）" : ""}`],
         ["授权 / 剩余", subText],
-        ["状态", acc.status],
+        ["状态", statusLabels[acc.status] || acc.status],
         ["错峰时段", `${acc.schedule_window} / ${acc.assigned_time}`],
         ["最近成功", `${acc.last_success_date || "无"}（${acc.last_run_status || "--"}）`],
         ["Co客积分 / 能量体 / 连签", `${acc.last_point || "--"} / ${acc.last_growth_value || "--"} / ${acc.last_continue_days ?? "--"} 天`],

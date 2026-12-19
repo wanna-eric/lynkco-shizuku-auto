@@ -224,12 +224,22 @@ class AccountService:
             sub_expired = False
             sub_remaining_days = None
 
+        status = str(row["status"])
+        has_lynkco_creds = bool(
+            str(row.get("token_enc") or "").strip()
+            or str(row.get("refresh_token_enc") or "").strip()
+        )
+        lynkco_logged_out = status == "lynkco_logged_out"
+        lynkco_connected = has_lynkco_creds and status not in ("lynkco_logged_out", "auth_invalid")
+
         return {
             "account_id": account_id,
             "login_type": str(row["login_type"]),
             "mobile_verified": bool(row["mobile_verified"]),
             "display_label": str(row["display_label"]),
-            "status": str(row["status"]),
+            "status": status,
+            "lynkco_connected": lynkco_connected,
+            "lynkco_logged_out": lynkco_logged_out,
             "auth_invalid_reason": str(row.get("auth_invalid_reason") or ""),
             "schedule_window": str(row["schedule_window"]),
             "assigned_minute_of_day": minute_of_day,
@@ -311,11 +321,11 @@ class AccountService:
 
             new_status = cur_status
             if req.paused is not None:
-                if cur_status in ("auth_invalid", "disabled_by_admin"):
+                if cur_status in ("auth_invalid", "lynkco_logged_out", "disabled_by_admin"):
                     raise ServiceError(
                         409,
                         "status_locked",
-                        "账号当前处于登录态失效或管理员禁用状态，无法通过暂停开关恢复",
+                        "账号当前处于领克已登出、登录态失效或管理员禁用状态，无法通过暂停开关恢复",
                     )
                 new_status = "paused_by_user" if req.paused else "active"
 
@@ -531,6 +541,8 @@ class AccountService:
                     status = ?,
                     auth_invalid_reason = '',
                     auth_invalid_notified = 0,
+                    retry_after_ts = NULL,
+                    retry_date = NULL,
                     updated_at = ?
                 WHERE id = ?
                 """,
@@ -544,6 +556,42 @@ class AccountService:
                     now_iso,
                     account_id,
                 ),
+            )
+            updated = self._require_account(account_id, conn=conn)
+        return self._build_summary(updated)
+
+    def logout_lynkco(self, account_id: str) -> dict[str, Any]:
+        """
+        手动登出领克 App 托管凭据（保留轻云签平台账号、密码、通知配置、计划与历史日志）：
+        - 擦除云端加密保存的 token / refreshToken / deviceId 与过期时间；
+        - 状态置为 `lynkco_logged_out`（管理员已禁用账号维持 `disabled_by_admin`），后台定时自动跳过，
+          用户可放心在手机官方领克 App 登录而不被顶号，需恢复托管时再于平台重新登录领克 App。
+        """
+        now_iso = self._now_iso()
+        with self.db.transaction() as conn:
+            cur_row = self._require_account(account_id, conn=conn)
+            new_status = (
+                "disabled_by_admin"
+                if str(cur_row["status"]) == "disabled_by_admin"
+                else "lynkco_logged_out"
+            )
+            conn.execute(
+                """
+                UPDATE accounts
+                SET token_enc = '',
+                    refresh_token_enc = '',
+                    device_id_enc = '',
+                    token_expire_at = NULL,
+                    refresh_expire_at = NULL,
+                    status = ?,
+                    auth_invalid_reason = '',
+                    auth_invalid_notified = 0,
+                    retry_after_ts = NULL,
+                    retry_date = NULL,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (new_status, now_iso, account_id),
             )
             updated = self._require_account(account_id, conn=conn)
         return self._build_summary(updated)
@@ -565,6 +613,12 @@ class AccountService:
             record_id=account_id,
             column="device_id_enc",
         )
+        if not refresh_token or not device_id:
+            raise ServiceError(
+                409,
+                "lynkco_logged_out",
+                "当前已登出领克 App，暂无可导出的领克凭据，请先重新登录领克 App",
+            )
         register_secret_value(refresh_token)
 
         notify_cfg = self._decrypt_notify_config(

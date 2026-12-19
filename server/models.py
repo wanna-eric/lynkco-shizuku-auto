@@ -438,6 +438,39 @@ class SmsCompleteRequest(BaseModel):
         return self
 
 
+class LynkcoGeetestInitRequest(BaseModel):
+    mobile: str
+
+    @field_validator("mobile")
+    @classmethod
+    def _v_mobile(cls, v: str) -> str:
+        return validate_mobile(v)
+
+
+class LynkcoSmsCompleteRequest(BaseModel):
+    geetest_session_id: str
+    mobile: str
+    verification_code: str
+
+    @field_validator("geetest_session_id")
+    @classmethod
+    def _v_sid(cls, v: str) -> str:
+        return _strip_required_str(v, field_name="geetest_session_id", max_length=128)
+
+    @field_validator("mobile")
+    @classmethod
+    def _v_mobile(cls, v: str) -> str:
+        return validate_mobile(v)
+
+    @field_validator("verification_code")
+    @classmethod
+    def _v_sms_code(cls, v: str) -> str:
+        cleaned = _strip_required_str(v, field_name="短信验证码", max_length=16)
+        if not _SMS_CODE_RE.fullmatch(cleaned):
+            raise ValueError("短信验证码格式非法")
+        return cleaned
+
+
 class ImportJsonRequest(BaseModel):
     username: str
     password: str
