@@ -39,6 +39,12 @@ CREATE TABLE IF NOT EXISTS invite_codes (
     used_count INTEGER NOT NULL DEFAULT 0,
     expires_at TEXT,
     enabled INTEGER NOT NULL DEFAULT 1,
+    plan_type TEXT NOT NULL DEFAULT 'custom',
+    duration_days INTEGER NOT NULL DEFAULT 0,
+    issued_at TEXT NOT NULL DEFAULT '',
+    signature_b64 TEXT NOT NULL DEFAULT '',
+    key_id TEXT NOT NULL DEFAULT '',
+    is_encrypted INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
 
@@ -74,6 +80,8 @@ CREATE TABLE IF NOT EXISTS accounts (
     last_run_at TEXT,
     last_run_status TEXT,
     invite_code_id INTEGER REFERENCES invite_codes(id) ON DELETE SET NULL,
+    plan_type TEXT NOT NULL DEFAULT 'legacy',
+    subscription_expires_at TEXT,
     legal_accepted_version TEXT NOT NULL,
     legal_accepted_at TEXT NOT NULL,
     created_at TEXT NOT NULL,
@@ -95,12 +103,25 @@ CREATE TABLE IF NOT EXISTS run_logs (
     point_after TEXT,
     continue_days INTEGER,
     summary TEXT NOT NULL DEFAULT '',
+    detail_json TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_run_logs_account_id
     ON run_logs(account_id, id DESC);
 """
+
+_MIGRATION_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    ("invite_codes", "plan_type", "TEXT NOT NULL DEFAULT 'custom'"),
+    ("invite_codes", "duration_days", "INTEGER NOT NULL DEFAULT 0"),
+    ("invite_codes", "issued_at", "TEXT NOT NULL DEFAULT ''"),
+    ("invite_codes", "signature_b64", "TEXT NOT NULL DEFAULT ''"),
+    ("invite_codes", "key_id", "TEXT NOT NULL DEFAULT ''"),
+    ("invite_codes", "is_encrypted", "INTEGER NOT NULL DEFAULT 0"),
+    ("accounts", "plan_type", "TEXT NOT NULL DEFAULT 'legacy'"),
+    ("accounts", "subscription_expires_at", "TEXT"),
+    ("run_logs", "detail_json", "TEXT NOT NULL DEFAULT ''"),
+)
 
 
 class Database:
@@ -174,6 +195,7 @@ class Database:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA synchronous = NORMAL")
             conn.executescript(_SCHEMA_SQL)
+            self._apply_migrations(conn)
             if default_settings:
                 now_iso = now_shanghai().isoformat()
                 conn.execute("BEGIN IMMEDIATE")
@@ -193,6 +215,20 @@ class Database:
         finally:
             conn.close()
         self._tighten_permissions()
+
+    @staticmethod
+    def _apply_migrations(conn: sqlite3.Connection) -> None:
+        """幂等补齐增量列，确保线上已有 SQLite 数据库无损平滑升级。"""
+        table_cols_cache: dict[str, set[str]] = {}
+        for table, column, col_ddl in _MIGRATION_COLUMNS:
+            cols = table_cols_cache.get(table)
+            if cols is None:
+                rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+                cols = {str(r["name"]) for r in rows}
+                table_cols_cache[table] = cols
+            if column not in cols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_ddl}")
+                cols.add(column)
 
     def get_setting(
         self,

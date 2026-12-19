@@ -1,14 +1,14 @@
-# Lynk & Co Web 服务端通用 Nginx HTTPS 反向代理模板
-# 使用前请将所有 `lynkco.example.com` 替换为您自己的已解析域名，
+# 轻云签 CloudCheck · 个人与家庭组 Web 服务端 Nginx HTTPS 反向代理模板
+# 使用前请将所有 `cloudcheck.example.com` 替换为您自己的已解析域名，
 # 并通过 Certbot 签发证书后再启用 443 站点块。
 
 # 针对认证与登录接口按客户端 IP 限速（每分钟最多 15 个请求，突发允许 10 个）
-limit_req_zone $binary_remote_addr zone=lynkco_auth_limit:10m rate=15r/m;
+limit_req_zone $binary_remote_addr zone=cloudcheck_auth_limit:10m rate=15r/m;
 
 server {
     listen 80;
     listen [::]:80;
-    server_name lynkco.example.com;
+    server_name cloudcheck.example.com;
 
     server_tokens off;
 
@@ -25,18 +25,18 @@ server {
 server {
     listen 443 ssl http2;
     listen [::]:443 ssl http2;
-    server_name lynkco.example.com;
+    server_name cloudcheck.example.com;
 
     server_tokens off;
     client_max_body_size 1m;
 
     # Certbot 证书路径（先通过 `certbot certonly` 生成后再启用本 server 块）
-    ssl_certificate     /etc/letsencrypt/live/lynkco.example.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/lynkco.example.com/privkey.pem;
+    ssl_certificate     /etc/letsencrypt/live/cloudcheck.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/cloudcheck.example.com/privkey.pem;
 
     ssl_protocols TLSv1.2 TLSv1.3;
     ssl_prefer_server_ciphers on;
-    ssl_session_cache shared:LynkcoSSL:10m;
+    ssl_session_cache shared:CloudCheckSSL:10m;
     ssl_session_timeout 10m;
 
     # 传输层强制 HTTPS（请确认全站均已启用 HTTPS 后再长期保留）
@@ -44,7 +44,7 @@ server {
 
     # 认证、极验初始化与短信接口独立限速
     location /api/auth/ {
-        limit_req zone=lynkco_auth_limit burst=10 nodelay;
+        limit_req zone=cloudcheck_auth_limit burst=10 nodelay;
         limit_req_status 429;
 
         proxy_pass http://127.0.0.1:8100;

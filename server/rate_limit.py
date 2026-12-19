@@ -116,6 +116,57 @@ class SlidingWindowLimiter:
             dq.append((now, now + float(window_sec)))
             return True, 0
 
+    def get_retry_after(
+        self,
+        bucket: str,
+        limit: int,
+        window_sec: int,
+        *,
+        now_ts: float | None = None,
+    ) -> int:
+        """只读窥视滑动窗口剩余冷却秒数（0 表示立即可用），绝不记录命中。"""
+        now = self._now(now_ts)
+        if limit <= 0:
+            return max(1, int(math.ceil(window_sec)))
+        if window_sec <= 0:
+            return 0
+        cutoff = now - float(window_sec)
+        with self._lock:
+            dq = self._hits.get(bucket)
+            if not dq:
+                return 0
+            while dq and dq[0][0] <= cutoff:
+                dq.popleft()
+            if not dq:
+                self._hits.pop(bucket, None)
+                return 0
+            if len(dq) >= limit:
+                return max(1, int(math.ceil((dq[0][0] + float(window_sec)) - now)))
+            return 0
+
+    def get_hit_count(
+        self,
+        bucket: str,
+        window_sec: int,
+        *,
+        now_ts: float | None = None,
+    ) -> int:
+        """只读窥视当前滑动窗口内已累计命中次数（用于展示今日手动执行余量）。"""
+        now = self._now(now_ts)
+        if window_sec <= 0:
+            return 0
+        cutoff = now - float(window_sec)
+        with self._lock:
+            dq = self._hits.get(bucket)
+            if not dq:
+                return 0
+            while dq and dq[0][0] <= cutoff:
+                dq.popleft()
+            if not dq:
+                self._hits.pop(bucket, None)
+                return 0
+            return len(dq)
+
     def is_locked(
         self,
         bucket: str,

@@ -21,7 +21,7 @@ import weakref
 
 from loguru import logger
 
-from server.config import ServerConfig, now_shanghai
+from server.config import SHANGHAI_TZ, ServerConfig, now_shanghai
 from server.db import Database
 from server.services.admin_alert import AdminAlertService
 from server.services.task_executor import ExecutionOutcome, TaskExecutor
@@ -168,7 +168,8 @@ class StaggeredScheduler:
         with self.db.connect() as conn:
             rows = conn.execute(
                 """
-                SELECT id, assigned_minute_of_day, last_success_date, retry_after_ts, retry_date
+                SELECT id, assigned_minute_of_day, last_success_date, retry_after_ts, retry_date,
+                       subscription_expires_at
                 FROM accounts
                 WHERE status = 'active'
                   AND (last_success_date IS NULL OR last_success_date < ?)
@@ -178,7 +179,19 @@ class StaggeredScheduler:
             ).fetchall()
 
         due_items: list[tuple[str, str]] = []
+        enforce_sub = self.config.run_mode == "public"
         for row in rows:
+            if enforce_sub:
+                raw_sub_exp = row["subscription_expires_at"]
+                if raw_sub_exp:
+                    try:
+                        exp_dt = datetime.fromisoformat(str(raw_sub_exp).strip())
+                        if exp_dt.tzinfo is None:
+                            exp_dt = exp_dt.replace(tzinfo=SHANGHAI_TZ)
+                        if exp_dt.timestamp() <= float(now_ts):
+                            continue
+                    except ValueError:
+                        pass
             account_id = str(row["id"])
             assigned_minute = int(row["assigned_minute_of_day"])
             raw_retry_after = row["retry_after_ts"]
@@ -340,7 +353,7 @@ class StaggeredScheduler:
                         )
                         await self._trip_circuit_breaker(
                             pause_reason=trip_reason,
-                            alert_title="领克签到服务 · 全局熔断告警（网关异常）",
+                            alert_title="轻云签 · 全局熔断告警（网关异常）",
                             alert_body=(
                                 f"### 调度器已自动暂停\n"
                                 f"- 触发原因：{trip_reason}\n"
@@ -373,7 +386,7 @@ class StaggeredScheduler:
                         )
                         rolled_back_accounts = await self._trip_circuit_breaker(
                             pause_reason=trip_reason,
-                            alert_title="领克签到服务 · 全局熔断告警（群体鉴权失效）",
+                            alert_title="轻云签 · 全局熔断告警（群体鉴权失效）",
                             alert_body=(
                                 f"### 调度器已自动暂停并回滚\n"
                                 f"- 触发原因：{trip_reason}\n"

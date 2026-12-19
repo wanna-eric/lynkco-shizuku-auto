@@ -8,16 +8,23 @@
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 import hmac
 import json
+import math
 import random
 import sqlite3
 from typing import Any, Callable
 
-from server.config import ServerConfig, now_shanghai
+from server.config import SHANGHAI_TZ, ServerConfig, now_shanghai
 from server.crypto import CryptoBox
 from server.db import Database
+from server.invite_crypto import (
+    PLAN_LABELS,
+    InviteCryptoManager,
+    format_invite_code,
+    normalize_invite_code,
+)
 from server.legal import LEGAL_VERSION
 from server.models import (
     AccountSettingsUpdateRequest,
@@ -53,6 +60,34 @@ def _format_minute_hhmm(minute_of_day: int) -> str:
     return f"{clamped // 60:02d}:{clamped % 60:02d}"
 
 
+def _calc_expires_in_sec(raw_ts: Any, now_ts: float) -> int | None:
+    if raw_ts is None or isinstance(raw_ts, bool):
+        return None
+    try:
+        val = int(raw_ts)
+    except (TypeError, ValueError):
+        return None
+    if val <= 0:
+        return None
+    sec = val / 1000.0 if val > 10_000_000_000 else float(val)
+    return max(0, int(sec - now_ts))
+
+
+def _parse_iso_cst(raw: Any) -> datetime | None:
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=SHANGHAI_TZ)
+    return dt.astimezone(SHANGHAI_TZ)
+
+
 class AccountService:
     """个人账号管理、增量设置、导出与物理销毁服务。"""
 
@@ -63,6 +98,7 @@ class AccountService:
         crypto: CryptoBox,
         secrets_svc: AppSecretsService,
         *,
+        invite_crypto: InviteCryptoManager | None = None,
         clock: Callable[[], datetime | float | int] | None = None,
         rng: random.Random | None = None,
     ) -> None:
@@ -70,6 +106,15 @@ class AccountService:
         self.db = db
         self.crypto = crypto
         self.secrets_svc = secrets_svc
+        self.invite_crypto = (
+            invite_crypto
+            if invite_crypto is not None
+            else InviteCryptoManager(
+                db,
+                crypto,
+                env_private_key=getattr(config, "invite_ed25519_private_key", ""),
+            )
+        )
         self.clock = clock
         self._rng = rng
 
@@ -166,6 +211,18 @@ class AccountService:
         bark_ttl = BARK_DEFAULT_TTL if raw_ttl is None else int(raw_ttl)
         minute_of_day = int(row["assigned_minute_of_day"])
         legal_ver = str(row.get("legal_accepted_version") or "")
+        now_dt = now_shanghai(self.clock)
+        now_ts = now_dt.timestamp()
+        plan_type = str(row.get("plan_type") or "legacy")
+        sub_exp_raw = row.get("subscription_expires_at")
+        sub_exp_dt = _parse_iso_cst(sub_exp_raw)
+        if sub_exp_dt is not None:
+            rem_sec = (sub_exp_dt - now_dt).total_seconds()
+            sub_expired = rem_sec <= 0
+            sub_remaining_days: int | None = 0 if sub_expired else int(math.ceil(rem_sec / 86400.0))
+        else:
+            sub_expired = False
+            sub_remaining_days = None
 
         return {
             "account_id": account_id,
@@ -186,6 +243,14 @@ class AccountService:
             "last_continue_days": row.get("last_continue_days"),
             "last_run_at": row.get("last_run_at"),
             "last_run_status": row.get("last_run_status"),
+            "plan_type": plan_type,
+            "plan_label": PLAN_LABELS.get(plan_type, plan_type),
+            "subscription_expires_at": sub_exp_raw,
+            "subscription_remaining_days": sub_remaining_days,
+            "subscription_expired": sub_expired,
+            "token_expires_in_sec": _calc_expires_in_sec(row.get("token_expire_at"), now_ts),
+            "refresh_expires_in_sec": _calc_expires_in_sec(row.get("refresh_expire_at"), now_ts),
+            "server_now_ts": int(now_ts),
             "notify_channels": notify_channels,
             "bark_group": str(notify_cfg.get("barkGroup") or BARK_DEFAULT_GROUP),
             "bark_method": str(notify_cfg.get("barkMethod") or BARK_DEFAULT_METHOD),
@@ -535,14 +600,14 @@ class AccountService:
             raise ServiceError(404, "account_not_found", "账号不存在或已销毁")
 
     def list_logs(self, account_id: str, limit: int = 30) -> list[dict[str, Any]]:
-        """返回该账号最近 N 条脱敏运行历史。"""
+        """返回该账号最近 N 条脱敏运行历史（含脱敏步骤日志详情）。"""
         self._require_account(account_id)
         safe_limit = max(1, min(100, int(limit)))
         with self.db.connect() as conn:
             rows = conn.execute(
                 """
                 SELECT id, biz_date, trigger_source, status, sign_ok, share_ok,
-                       point_before, point_after, continue_days, summary, created_at
+                       point_before, point_after, continue_days, summary, detail_json, created_at
                 FROM run_logs
                 WHERE account_id = ?
                 ORDER BY id DESC
@@ -551,22 +616,125 @@ class AccountService:
                 (account_id, safe_limit),
             ).fetchall()
 
-        return [
-            {
-                "id": int(r["id"]),
-                "biz_date": str(r["biz_date"]),
-                "trigger_source": str(r["trigger_source"]),
-                "status": str(r["status"]),
-                "sign_ok": bool(r["sign_ok"]),
-                "share_ok": bool(r["share_ok"]),
-                "point_before": r["point_before"],
-                "point_after": r["point_after"],
-                "continue_days": r["continue_days"],
-                "summary": redact_text(str(r["summary"] or "")),
-                "created_at": str(r["created_at"]),
-            }
-            for r in rows
-        ]
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            detail_obj: dict[str, Any] | None = None
+            raw_detail = str(r["detail_json"] or "").strip()
+            if raw_detail:
+                try:
+                    parsed = json.loads(raw_detail)
+                    if isinstance(parsed, dict):
+                        detail_obj = parsed
+                except json.JSONDecodeError:
+                    detail_obj = None
+            items.append(
+                {
+                    "id": int(r["id"]),
+                    "biz_date": str(r["biz_date"]),
+                    "trigger_source": str(r["trigger_source"]),
+                    "status": str(r["status"]),
+                    "sign_ok": bool(r["sign_ok"]),
+                    "share_ok": bool(r["share_ok"]),
+                    "point_before": r["point_before"],
+                    "point_after": r["point_after"],
+                    "continue_days": r["continue_days"],
+                    "summary": redact_text(str(r["summary"] or "")),
+                    "detail": detail_obj,
+                    "created_at": str(r["created_at"]),
+                }
+            )
+        return items
+
+    def redeem_renewal_code(self, account_id: str, raw_code: str) -> dict[str, Any]:
+        """已登录用户兑换 20 位加密注册码续费延期（在未到期时间上顺延天数，完整 Ed25519 公钥验签）。"""
+        cleaned = normalize_invite_code(raw_code)
+        if not cleaned:
+            raise ServiceError(400, "invite_required", "请输入有效的 20 位注册码")
+
+        now_dt = now_shanghai(self.clock)
+        now_iso = now_dt.isoformat()
+        with self.db.transaction() as conn:
+            acct = self._require_account(account_id, conn=conn)
+            inv = conn.execute(
+                """
+                SELECT id, code, max_uses, used_count, expires_at, enabled,
+                       plan_type, duration_days, signature_b64, key_id, is_encrypted
+                FROM invite_codes
+                WHERE code = ?
+                """,
+                (cleaned,),
+            ).fetchone()
+            if inv is None:
+                raise ServiceError(403, "invalid_invite_code", "注册码不存在或无效")
+            if int(inv["is_encrypted"] or 0) == 1:
+                try:
+                    self.invite_crypto.verify_stored_code(
+                        str(inv["code"]),
+                        signature_b64=str(inv["signature_b64"] or ""),
+                        key_id=str(inv["key_id"] or ""),
+                        expected_plan_type=str(inv["plan_type"] or "custom"),
+                        expected_duration_days=int(inv["duration_days"] or 0),
+                        now_dt=now_dt,
+                    )
+                except ValueError as exc:
+                    raise ServiceError(
+                        403,
+                        "invalid_invite_signature",
+                        f"注册码加密验签失败：{exc}",
+                    ) from None
+            if int(inv["enabled"]) != 1:
+                raise ServiceError(403, "invite_disabled", "该注册码已停用")
+            exp_dt = _parse_iso_cst(inv["expires_at"])
+            if exp_dt is not None and exp_dt <= now_dt:
+                raise ServiceError(403, "invite_expired", "该注册码已超过兑换有效期")
+            if int(inv["used_count"]) >= int(inv["max_uses"]):
+                raise ServiceError(409, "invite_exhausted", "该注册码使用次数已耗尽")
+
+            cur = conn.execute(
+                """
+                UPDATE invite_codes
+                SET used_count = used_count + 1
+                WHERE id = ? AND enabled = 1 AND used_count < max_uses
+                """,
+                (int(inv["id"]),),
+            )
+            if cur.rowcount != 1:
+                raise ServiceError(409, "invite_exhausted", "该注册码使用次数已耗尽")
+
+            inv_plan = str(inv["plan_type"] or "custom")
+            inv_days = int(inv["duration_days"] or 0)
+            if inv_days <= 0 or inv_plan == "lifetime":
+                new_plan = "lifetime"
+                new_exp_iso: str | None = None
+            else:
+                new_plan = inv_plan
+                cur_exp = _parse_iso_cst(acct.get("subscription_expires_at"))
+                base_dt = cur_exp if (cur_exp is not None and cur_exp > now_dt) else now_dt
+                new_exp_iso = (base_dt + timedelta(days=inv_days)).isoformat()
+
+            conn.execute(
+                """
+                UPDATE accounts
+                SET plan_type = ?,
+                    subscription_expires_at = ?,
+                    invite_code_id = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (new_plan, new_exp_iso, int(inv["id"]), now_iso, account_id),
+            )
+            updated = self._require_account(account_id, conn=conn)
+
+        return {
+            "account": self._build_summary(updated),
+            "redeemed": {
+                "code": format_invite_code(cleaned),
+                "plan_type": new_plan,
+                "plan_label": PLAN_LABELS.get(new_plan, new_plan),
+                "added_days": inv_days,
+                "new_expires_at": new_exp_iso,
+            },
+        }
 
     def test_notify(self, account_id: str, *, session: Any = None) -> dict[str, Any]:
         """向用户当前已配置渠道发送脱敏测试推送，返回脱敏后的逐渠道状态。"""
@@ -581,7 +749,7 @@ class AccountService:
             if str(notify_cfg.get(k) or "").strip()
         )
         raw_results = send_notifications_for_account(
-            "领克签到服务 · 测试推送",
+            "轻云签 · 测试推送",
             f"- 账号：{row['display_label']}\n- 这是一条测试通知，说明当前推送渠道配置正常。",
             notify_cfg,
             bark_base_url=self.config.self_hosted_bark_base_url or None,

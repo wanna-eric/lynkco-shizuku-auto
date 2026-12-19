@@ -351,6 +351,51 @@ class TestOrchestrationAndNotifications(unittest.TestCase):
         self.assertNotIn("/up/api/v1/user/sign/upgrade", paths)
         self.assertNotIn("/app/v1/task/shareReporting", paths)
 
+    def test_build_markdown_report_terminology_and_task_progress(self) -> None:
+        result = {
+            "already_signed": False,
+            "sign_result": {
+                "success": True,
+                "data": {
+                    "rewardEnergyNumber": 2,
+                    "rewardPointNumber": 10,
+                    "rewardSignCardNumber": 1,
+                },
+            },
+            "continue_info": {"data": {"continueDays": 47, "signCardNumber": 1}},
+            "share_result": {"ok": True, "articleTitle": "领克 08 春日出行"},
+            "energy_before": {"data": {"point": 606}},
+            "energy_after": {"data": {"point": 616}},
+            "growth_before": {"data": {"accountLevelVo": {"name": "二级", "growth": 1568}}},
+            "growth_after": {"data": {"accountLevelVo": {"name": "二级", "growth": 1570}}},
+            "tasks_after": {
+                "data": [
+                    {"taskName": "连续签到7天", "taskProcess": 2, "rewardContent": ["1能量体"]},
+                    {"taskName": "本月度签到25天", "taskProcess": 0, "rewardContent": ["1补签卡"]},
+                    {
+                        "taskName": "连续签到365天",
+                        "taskProcess": "318",
+                        "rewardContent": ["20能量体", "365Co积分"],
+                    },
+                ]
+            },
+        }
+        md = notify.build_markdown_report(result)
+        self.assertIn("本次签到奖励：**能量体 +2、Co客积分 +10、补签卡 +1 张**", md)
+        self.assertIn("补签卡剩余：**1 张**", md)
+        self.assertNotIn("签到卡剩余", md)
+        self.assertIn("### Co客积分变化", md)
+        self.assertIn("606 -> **616** （+10）", md)
+        self.assertIn("### 能量体与等级", md)
+        self.assertIn("能量体：1568 -> **1570** （+2）", md)
+        self.assertIn("能量体等级：**二级**", md)
+        self.assertNotIn("成长等级", md)
+        self.assertNotIn("能量体积分", md)
+        self.assertIn("### 签到任务进度", md)
+        self.assertIn("连续签到7天：`5/7 天（还差 2 天）`", md)
+        self.assertIn("本月度签到25天：`已完成`", md)
+        self.assertIn("连续签到365天：`47/365 天（还差 318 天）`", md)
+
 
 class TestDryRunZeroNetwork(unittest.TestCase):
     def tearDown(self) -> None:

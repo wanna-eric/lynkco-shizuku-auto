@@ -7,6 +7,7 @@ Bark 默认使用 GET 模式对齐 `https://api.day.app/<key>/<title>/<body>?gro
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Mapping
 from urllib.parse import quote
 
@@ -132,14 +133,53 @@ def _post_json(
             sess.close()
 
 
+_TASK_TOTAL_DAYS_RE = re.compile(r"(\d+)\s*天")
+
+
+def format_task_progress(name: str, process: str) -> tuple[str, bool]:
+    """
+    解析并格式化领克签到任务进度：
+    - `getTaskList` 的 `taskProcess` 为「距离完成还差的天数」（0 表示已完成）；
+    - 同时兼容形如 `X/Y` 的分数格式（如单元测试或扩展任务）。
+    返回 `(可读进度文案, 是否已完成)`。
+    """
+    proc = str(process or "").strip()
+    if not proc or proc == "?":
+        return "未知", False
+    if "/" in proc:
+        left, right = [part.strip() for part in proc.split("/", 1)]
+        done = bool(left and right and left == right and right != "0")
+        return proc, done
+    if re.fullmatch(r"\d+", proc):
+        remaining = int(proc)
+        if remaining == 0:
+            return "已完成", True
+        match = _TASK_TOTAL_DAYS_RE.search(str(name or ""))
+        if match:
+            total = int(match.group(1))
+            if 0 < remaining <= total:
+                completed = total - remaining
+                return f"{completed}/{total} 天（还差 {remaining} 天）", False
+        return f"还差 {remaining} 天", False
+    return proc, False
+
+
 def _extract_point(energy_resp: dict[str, Any]) -> str:
-    return str((energy_resp.get("data") or {}).get("point", "?"))
+    """从 /app/energy/myEnergy 响应中提取 Co客积分（data.point）。"""
+    raw = (energy_resp.get("data") or {}).get("point")
+    return "?" if raw in (None, "") else str(raw)
 
 
 def _extract_growth(growth_resp: dict[str, Any]) -> tuple[str, str]:
+    """从 /app/energy/my/growth 响应中提取能量体等级（name）与能量体数值（growth）。"""
     data = growth_resp.get("data") or {}
     level = data.get("accountLevelVo") or data
-    return str(level.get("name", "?")), str(level.get("growth", "?"))
+    raw_name = level.get("name")
+    raw_growth = level.get("growth")
+    return (
+        "?" if raw_name in (None, "") else str(raw_name),
+        "?" if raw_growth in (None, "") else str(raw_growth),
+    )
 
 
 def _extract_tasks(tasks_resp: dict[str, Any]) -> list[dict[str, str]]:
@@ -156,18 +196,32 @@ def _extract_tasks(tasks_resp: dict[str, Any]) -> list[dict[str, str]]:
             if isinstance(rewards, list)
             else str(rewards)
         )
+        raw_proc = task.get("taskProcess")
+        proc_str = "?" if raw_proc in (None, "") else str(raw_proc)
         tasks.append(
             {
                 "name": str(task.get("taskName") or "?"),
-                "process": str(task.get("taskProcess") or "?"),
+                "process": proc_str,
                 "reward": reward or "无奖励字段",
             }
         )
     return tasks
 
 
+def _format_numeric_delta(before: str, after: str) -> str:
+    try:
+        delta = int(after) - int(before)
+        if delta > 0:
+            return f"（+{delta}）"
+        if delta < 0:
+            return f"（{delta}）"
+        return "（无变化）"
+    except (ValueError, TypeError):
+        return ""
+
+
 def build_markdown_report(result: dict[str, Any]) -> str:
-    """将每日任务结果组装为统一 Markdown 推送正文。"""
+    """将每日任务结果组装为统一 Markdown 推送正文（术语对齐领克官方 App：Co客积分 / 能量体 / 补签卡）。"""
     lines: list[str] = []
 
     if result.get("already_signed"):
@@ -179,9 +233,18 @@ def build_markdown_report(result: dict[str, Any]) -> str:
         sign_data = sign_result.get("data") or {}
         if sign_ok:
             lines.append("### 签到成功")
-            reward = sign_data.get("rewardEnergyNumber")
-            if reward is not None:
-                lines.append(f"- 本次奖励能量体：**+{reward}**")
+            reward_parts: list[str] = []
+            reward_energy = sign_data.get("rewardEnergyNumber")
+            reward_points = sign_data.get("rewardPointNumber")
+            reward_card = sign_data.get("rewardSignCardNumber")
+            if reward_energy not in (None, "", 0, "0"):
+                reward_parts.append(f"能量体 +{reward_energy}")
+            if reward_points not in (None, "", 0, "0"):
+                reward_parts.append(f"Co客积分 +{reward_points}")
+            if reward_card not in (None, "", 0, "0"):
+                reward_parts.append(f"补签卡 +{reward_card} 张")
+            if reward_parts:
+                lines.append(f"- 本次签到奖励：**{'、'.join(reward_parts)}**")
         else:
             lines.append("### 签到失败")
             lines.append(f"- {sign_result.get('message', '未知错误')}")
@@ -192,7 +255,7 @@ def build_markdown_report(result: dict[str, Any]) -> str:
     if continue_days is not None:
         lines.append(f"- 连续签到：**{continue_days} 天**")
     if sign_card is not None:
-        lines.append(f"- 签到卡剩余：**{sign_card} 张**")
+        lines.append(f"- 补签卡剩余：**{sign_card} 张**")
 
     share_result = result.get("share_result")
     if share_result is not None:
@@ -206,28 +269,29 @@ def build_markdown_report(result: dict[str, Any]) -> str:
             detail = share_result.get("detail") or {}
             lines.append(f"- 状态：**失败**（{detail.get('message', '详情见日志')}）")
 
-    growth_before = _extract_growth(result.get("growth_before") or {})
-    growth_after = _extract_growth(result.get("growth_after") or {})
-    lines.append("\n### 成长等级")
-    lines.append(
-        f"- {growth_before[0]} / {growth_before[1]} -> **{growth_after[0]} / {growth_after[1]}**"
-    )
+    point_before = _extract_point(result.get("energy_before") or {})
+    point_after = _extract_point(result.get("energy_after") or {})
+    lines.append("\n### Co客积分变化")
+    point_delta_str = _format_numeric_delta(point_before, point_after)
+    lines.append(f"- {point_before} -> **{point_after}** {point_delta_str}".rstrip())
+
+    level_before, energy_before = _extract_growth(result.get("growth_before") or {})
+    level_after, energy_after = _extract_growth(result.get("growth_after") or {})
+    lines.append("\n### 能量体与等级")
+    energy_delta_str = _format_numeric_delta(energy_before, energy_after)
+    lines.append(f"- 能量体：{energy_before} -> **{energy_after}** {energy_delta_str}".rstrip())
+    if level_before != "?" and level_after != "?" and level_before != level_after:
+        lines.append(f"- 能量体等级：{level_before} -> **{level_after}**")
+    else:
+        shown_level = level_after if level_after != "?" else level_before
+        lines.append(f"- 能量体等级：**{shown_level}**")
 
     tasks = _extract_tasks(result.get("tasks_after") or result.get("tasks_before") or {})
     if tasks:
-        lines.append("\n### 任务进度")
+        lines.append("\n### 签到任务进度")
         for task in tasks:
-            lines.append(f"- {task['name']}：`{task['process']}`（{task['reward']}）")
-
-    point_before = _extract_point(result.get("energy_before") or {})
-    point_after = _extract_point(result.get("energy_after") or {})
-    lines.append("\n### 积分变化")
-    try:
-        delta = int(point_after) - int(point_before)
-        delta_str = f"（+{delta}）" if delta > 0 else (f"（{delta}）" if delta < 0 else "（无变化）")
-    except (ValueError, TypeError):
-        delta_str = ""
-    lines.append(f"- {point_before} -> **{point_after}** {delta_str}".rstrip())
+            proc_display, _ = format_task_progress(task["name"], task["process"])
+            lines.append(f"- {task['name']}：`{proc_display}`（{task['reward']}）")
 
     return "\n".join(lines)
 

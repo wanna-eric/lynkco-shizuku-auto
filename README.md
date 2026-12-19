@@ -5,7 +5,7 @@
 > 1. **单设备互斥登录风险**：领克官方同一手机号账号仅允许**单设备在线**。使用 **直连协议方案**（Android 直连协议模式 / 全部 iOS 方案 / 自部署 Web 服务端）完成短信登录或 Token 续期后，会**顶掉**本机或其他设备上已登录的领克官方 App（影响远程控车、蓝牙钥匙、数字钥匙）；反之在官方 App 重新登录也会导致协议端失效。**主力控车安卓机请优先选择「Shizuku 控屏模式」（绝不互踢）**。
 > 2. **合规与责任边界**：本项目仅用于个人学习、移动端自动化技术研究与自用设备日常效率体验，与领克（Lynk & Co）及任何相关官方均无关联，严禁商用、代签牟利或闭源收费分发。**使用前请完整阅读文末[风险提示、免责声明、用户协议与开源声明](#风险提示免责声明用户协议与开源声明)**。
 
-领克 App 每日签到与帖子分享自动化开源工具集，全面覆盖 **Android 独立双模式正式签名 APK（`v1.1.0` · Shizuku 控屏 + 直连协议 + 多镜像在线 OTA）**、**iOS 零编译跨宿主全生态套件（`ios-v1.0.0` 正式版 · 免 Mac / 免开发者账号 / 永不掉签）**、**开源自部署 Web 服务端（Docker 一键容器化部署 · 极验滑块登录 + 多账号错峰托管）** 以及 **Python 与 Termux 自动化脚本链路**。
+领克 App 每日签到与帖子分享自动化开源工具集，全面覆盖 **Android 独立双模式正式签名 APK（`v1.1.0` · Shizuku 控屏 + 直连协议 + 多镜像在线 OTA）**、**iOS 零编译跨宿主全生态套件（`ios-v1.0.0` 正式版 · 免 Mac / 免开发者账号 / 永不掉签）**、**轻云签 · CloudCheck 开源自部署 Web 服务端（个人与家庭组方案 · Docker + Linux 虚拟机/WSL2 一键部署 · 无支付商业模块 · 20 位 Ed25519 加密邀请码）** 以及 **Python 与 Termux 自动化脚本链路**。
 
 > **快速导航**：[一分钟选型速查](#一分钟看懂我该选哪套方案) · [立即下载与校验](#立即下载与校验清单) · [Android 使用手册](#android-独立双模式-apk-使用指南) · [iOS 使用手册](#ios-零编译全生态套件使用指南) · [高频排错 FAQ](#高频问题快速排错) · [Python 与 Termux](#python-与-termux-脚本链路) · [Web 服务端自部署](#开源自部署-web-服务端docker) · [更新日志](#版本更新日志) · [源码构建](#从源码构建与测试) · [风险与合规声明](#风险提示免责声明用户协议与开源声明)
 
@@ -21,7 +21,7 @@
 | **Android · 直连协议**（备用机推荐） | 安卓备用机 / 无需常驻官方 App | **会单设备互踢** | **无**（免 Shizuku / 免微信 / 免亮屏） | 精确闹钟后台秒级静默执行 | 免微信转发直拿分享分、一键提密钥 + 内置滑块登录、被顶告警防惊扰 |
 | **iOS · Scriptable 脚本**（iOS 免费主推） | 所有 iPhone 车主（无代理也能用） | **会单设备互踢** | 免费 Scriptable + 系统「快捷指令」 | 「快捷指令」锁屏静默自动执行 | 完全免费、永不掉签、不占 VPN、桌面小组件、8 路国内镜像自更 |
 | **iOS · 小火箭 / Loon / Surge / Stash / 圈X** | 已安装主流代理客户端的 iPhone | **会单设备互踢** | 对应代理客户端 | Loon/Surge/Stash/圈X 原生 Cron；小火箭配快捷指令 | 内置 `http://lynkco.auto/` 图形控制台 + 可选 MITM 捕获 + 无损迁移 |
-| **Web 服务端 · Docker 自部署**（多账号 / NAS 推荐） | 自有云服务器 / VPS / 家庭 NAS 多账号托管 | **会单设备互踢** | Docker + HTTPS 反代（或本机调试） | 东八区错峰后台调度 + 全局熔断保护 | 极验滑块网页登录、AES-256-GCM 字段加密、无明文手机号、一键物理销毁 |
+| **轻云签 CloudCheck · Web 服务端**（个人 / 家庭组推荐） | 自有云服务器 / VPS / NAS / 本地 Linux 虚拟机或 WSL2 | **会单设备互踢** | Docker 或 Ubuntu `systemd` 一键脚本 | 东八区错峰后台调度 + 全局熔断保护 | 零支付纯净开源、20 位 Ed25519 加密邀请码、AES-256-GCM 加密、无明文手机号、一键物理销毁 |
 
 ### 隐私与安全架构（本地客户端 vs. 开源自部署 Web 服务端）
 
@@ -231,9 +231,11 @@ python -m src.lynkco.daily_tasks
 
 ---
 
-## 开源自部署 Web 服务端（Docker）
+## 轻云签 CloudCheck · 开源自部署 Web 服务端（Docker / Linux 虚拟机 / WSL2）
 
-面向拥有个人云服务器、VPS 或家庭 NAS 的用户，提供开箱即用的容器化 Web 控制台（`server/`），支持**车友端自助极验滑块登录 / 迁移 JSON 导入 / 多渠道推送 / 物理销毁**与**站长 `/admin` 零明文管理后台（一键 CDN 提密钥 / 邀请码 / 全局熔断恢复）**。完整教程、Nginx HTTPS 反代模板与公网加固说明请见 **[`docs/SERVER_DEPLOY.md`](docs/SERVER_DEPLOY.md)**。
+面向个人与家庭组自用的无商业化/无支付开源 Web 服务端（`server/`），提供全新灰白极简云端控制台与蓝色双线云签品牌图标，支持**自助极验滑块登录 / 迁移 JSON 导入 / 实时分步诊断日志与倒计时 / 多渠道推送 / 物理销毁**与**零明文 `/admin` 管理后台（一键 CDN 提密钥 / 20 位 Ed25519 加密邀请码签发与验签 / 全局熔断恢复 / 运维告警）**。完整教程、Nginx HTTPS 反代模板与虚拟机配置请见 **[`docs/SERVER_DEPLOY.md`](docs/SERVER_DEPLOY.md)**。
+
+### 方式一：Docker Compose（云服务器 / VPS / NAS）
 
 ```bash
 # 1. 复制容器环境变量模板并生成强随机主密钥与管理令牌（.env.server 已被 .gitignore 忽略）
@@ -246,13 +248,28 @@ mkdir -p data && chmod 700 data
 chown -R 10001:10001 data
 docker compose up -d --build
 
-# 3. 检查健康状态并登录 /admin 一键从领克官方 CDN 提取应用签名密钥
+# 3. 检查健康状态并登录 /admin 一键从官方 CDN 提取应用签名密钥
 curl -s http://127.0.0.1:8100/api/health
+```
+
+### 方式二：本地 Linux 虚拟机 / Windows WSL2 Ubuntu（`systemd`）
+
+```powershell
+# Windows 一键预览 / 部署到本机 WSL2 Ubuntu
+powershell -ExecutionPolicy Bypass -File .\scripts\vm\setup_wsl_from_windows.ps1 -Preview
+powershell -ExecutionPolicy Bypass -File .\scripts\vm\setup_wsl_from_windows.ps1 -Distro Ubuntu -InstallDir /opt/cloudcheck
+```
+
+```bash
+# Linux / Ubuntu 虚拟机直接执行幂等安装脚本
+INSTALL_DIR=/opt/cloudcheck sudo -E bash scripts/vm/setup_linux_vm.sh
 ```
 
 ---
 
 ## 版本更新日志
+
+- **轻云签 · CloudCheck（开源个人与家庭组 Web 服务端升级）**：全面移除支付、订单与商业化模块，升级为面向个人/家庭组自用的纯净开源方案；重塑品牌名称与蓝色双线云签图标（`favicon.svg`）及灰白极简线条动效 UI；保留并强化 **20 位 Ed25519 + 秒级时间戳加密邀请码**、AES-256-GCM 字段加密、Co客积分/能量体准确术语与跳秒冷却/详尽诊断日志；新增 Linux 虚拟机 / Windows WSL2 `systemd` 一键部署脚本与模板（`deploy/systemd/`、`scripts/vm/`）。
 
 - **[`ios-v1.0.0`（iOS 正式版 · 8 路多镜像国内自更 + 跨宿主全生态套件）](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/ios-v1.0.0)**：首个 iOS 正式版发布；相比 `beta.1` 新增 8 路跨 6 云（腾讯 CNB / GitCode 官方 Raw API / jsDelivr 4 节点 / 腾讯云 EdgeOne / GitHub Raw）在线自更与 SHA-256 + 语法编译 + 写前 `.bak` 备份三重校验，修复 Co 积分与能量体统计文案，并配套 GitHub Actions 自动同步国内镜像与刷新 CDN 缓存。
 - **[`v1.1.0`（Android 正式版 · 双模式 + 合规引导 + 在线 OTA）](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/v1.1.0)**：启用永久 Release 证书签名与 R8 精简压缩（体积由 `77 MB` 缩减至 `16.78 MB`）；新增「直连协议模式」与「Shizuku 控屏模式」双方案一键切换（两套配置独立保留）、本机 APK / 官方 CDN 切片提密钥与内置 WebView 极验 v4 滑块短信登录、强制合规开箱引导与升级门禁，以及应用内多镜像在线 OTA 更新（支持 CNB 国内直连降级、字节数 / SHA-256 / 签名证书三重校验）。
@@ -314,16 +331,20 @@ python -m unittest tests.test_keyvault tests.test_protocol_reentrant -v
 ├── ios/                     # iOS 零编译跨宿主套件（Scriptable / 小火箭 / Loon / Surge / Stash / 圈X）
 │   ├── dist/                # 零依赖构建产物与 8 路更新清单（update-manifest.json）
 │   └── modules/             # 各代理客户端一键订阅模块与 BoxJS 订阅
-├── server/                  # 开源自部署 Web 服务端（FastAPI + SQLite WAL + AES-256-GCM + 错峰调度）
-│   ├── routers/             # 公开健康检查、认证登录、车友面板与零明文 /admin 路由
-│   ├── services/            # 加密账号、CDN 提密钥、调度熔断与站长告警服务
-│   ├── static/              # 原生无框架暗色控制台前端（/ 与 /admin）
+├── server/                  # 轻云签 CloudCheck 开源自部署 Web 服务端（FastAPI + SQLite WAL + AES-256-GCM）
+│   ├── invite_crypto.py     # 20 位 Ed25519 + 秒级时间戳 SIV 加密邀请码引擎
+│   ├── routers/             # 公开健康检查、认证登录、个人面板与零明文 /admin 路由
+│   ├── services/            # 加密账号、CDN 提密钥、调度熔断与管理员运维告警服务
+│   ├── static/              # 原生无框架灰白极简控制台前端（/ 与 /admin、favicon.svg）
 │   └── tests/               # Web 服务端全离线单元测试套件
-├── deploy/nginx/            # 通用 Nginx HTTPS 反向代理配置模板（lynkco-web.conf.example）
+├── deploy/
+│   ├── nginx/               # 通用 Nginx HTTPS 反向代理配置模板（lynkco-web.conf.example）
+│   └── systemd/             # Linux 虚拟机 / WSL2 systemd 服务模板（cloudcheck.service.example）
 ├── docs/                    # 部署教程（SERVER_DEPLOY.md）、设计文档与实现计划
 ├── scripts/
 │   ├── android/             # OTA 清单生成与 CNB Release 发布脚本
 │   ├── termux/              # Termux 脱机部署与定时调度脚本
+│   ├── vm/                  # Linux 虚拟机与 Windows WSL2 一键部署脚本
 │   └── *.ps1                # Windows 计划任务注册/卸载脚本
 ├── src/
 │   ├── lynkco/              # Python 协议 API 签到、分享与多渠道通知模块

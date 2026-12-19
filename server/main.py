@@ -25,6 +25,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from server.config import ServerConfig, load_server_config
 from server.crypto import CryptoBox
 from server.db import Database
+from server.invite_crypto import InviteCryptoManager
 from server.rate_limit import SlidingWindowLimiter
 from server.routers import CSRF_COOKIE_NAME, is_trusted_proxy_peer
 from server.routers import account as account_router
@@ -55,7 +56,7 @@ _CONTENT_SECURITY_POLICY = (
     f"default-src 'self'; "
     f"script-src 'self' {_GEETEST_DOMAINS}; "
     f"style-src 'self' 'unsafe-inline' {_GEETEST_DOMAINS}; "
-    f"img-src 'self' data: blob: {_GEETEST_DOMAINS}; "
+    f"img-src 'self' data: blob: https: {_GEETEST_DOMAINS}; "
     f"connect-src 'self' {_GEETEST_DOMAINS}; "
     f"font-src 'self' data: {_GEETEST_DOMAINS}; "
     "object-src 'none'; "
@@ -158,6 +159,11 @@ def create_app(
     )
 
     crypto = CryptoBox(cfg.master_key_bytes)
+    invite_crypto = InviteCryptoManager(
+        db,
+        crypto,
+        env_private_key=cfg.invite_ed25519_private_key,
+    )
     def _ts_clock() -> float:
         assert clock is not None
         val = clock()
@@ -170,9 +176,24 @@ def create_app(
     secrets_svc = AppSecretsService(db, crypto, clock=clock)
     # 预加载已配置的密钥以注册全局脱敏缓存
     secrets_svc.get_secrets()
-    admin_alert = AdminAlertService(cfg)
-    auth_svc = AuthService(cfg, db, crypto, secrets_svc, limiter, clock=clock)
-    account_svc = AccountService(cfg, db, crypto, secrets_svc, clock=clock)
+    admin_alert = AdminAlertService(cfg, db=db, crypto=crypto, clock=clock)
+    auth_svc = AuthService(
+        cfg,
+        db,
+        crypto,
+        secrets_svc,
+        limiter,
+        invite_crypto=invite_crypto,
+        clock=clock,
+    )
+    account_svc = AccountService(
+        cfg,
+        db,
+        crypto,
+        secrets_svc,
+        invite_crypto=invite_crypto,
+        clock=clock,
+    )
     executor = TaskExecutor(
         cfg,
         db,
@@ -216,7 +237,7 @@ def create_app(
                     pass
 
     app_instance = FastAPI(
-        title="Lynk & Co Auto Check-in Server",
+        title="CloudCheck Auto Task Server",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -225,6 +246,7 @@ def create_app(
     app_instance.state.config = cfg
     app_instance.state.db = db
     app_instance.state.crypto = crypto
+    app_instance.state.invite_crypto = invite_crypto
     app_instance.state.limiter = limiter
     app_instance.state.secrets_svc = secrets_svc
     app_instance.state.admin_alert = admin_alert

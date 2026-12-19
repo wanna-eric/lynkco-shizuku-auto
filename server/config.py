@@ -236,6 +236,7 @@ class ServerConfig:
     manual_cooldown_sec: int
     manual_daily_limit: int
     scheduler_poll_interval_sec: int
+    invite_ed25519_private_key: str = ""
 
 
 def load_server_config(env: Mapping[str, str] | None = None) -> ServerConfig:
@@ -310,7 +311,15 @@ def load_server_config(env: Mapping[str, str] | None = None) -> ServerConfig:
         min_value=1,
     )
 
-    for secret_val in (raw_master_key, admin_token, admin_bark_key, admin_webhook_url):
+    invite_ed25519_private_key = _env_str(source, "INVITE_ED25519_PRIVATE_KEY")
+
+    for secret_val in (
+        raw_master_key,
+        admin_token,
+        admin_bark_key,
+        admin_webhook_url,
+        invite_ed25519_private_key,
+    ):
         if secret_val:
             register_secret_value(secret_val)
 
@@ -331,4 +340,5 @@ def load_server_config(env: Mapping[str, str] | None = None) -> ServerConfig:
         manual_cooldown_sec=manual_cooldown_sec,
         manual_daily_limit=manual_daily_limit,
         scheduler_poll_interval_sec=scheduler_poll_interval_sec,
+        invite_ed25519_private_key=invite_ed25519_private_key,
     )

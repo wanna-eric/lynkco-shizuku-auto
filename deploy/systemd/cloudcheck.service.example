@@ -1,0 +1,25 @@
+# 轻云签 CloudCheck · Linux 虚拟机 / Ubuntu / Debian / WSL2 systemd 服务模板
+# 使用前请将 `/opt/cloudcheck` 与 `User=cloudcheck` 替换为实际部署目录与非 root 运行用户
+# （scripts/vm/setup_linux_vm.sh 会自动按环境变量生成并安装此单元）。
+
+[Unit]
+Description=CloudCheck (轻云签) Self-Hosted Web Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cloudcheck
+Group=cloudcheck
+WorkingDirectory=/opt/cloudcheck
+EnvironmentFile=/opt/cloudcheck/.env.server
+ExecStart=/opt/cloudcheck/.venv/bin/uvicorn server.main:app --host 0.0.0.0 --port 8100 --workers 1 --proxy-headers --forwarded-allow-ips=127.0.0.1,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16 --no-server-header
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/cloudcheck/data
+
+[Install]
+WantedBy=multi-user.target

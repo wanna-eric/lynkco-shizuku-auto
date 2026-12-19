@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="轻云签 CloudCheck">
+  <defs>
+    <linearGradient id="cc-grad" x1="8" y1="14" x2="56" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2c8bf2"/>
+      <stop offset="100%" stop-color="#5bb8ff"/>
+    </linearGradient>
+    <linearGradient id="cc-grad-soft" x1="12" y1="16" x2="52" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#76c5ff"/>
+      <stop offset="100%" stop-color="#3a98f5"/>
+    </linearGradient>
+  </defs>
+  <!-- Subtle outer double-line halo echoing minimalist line-art emblem -->
+  <path
+    d="M19.5 47.5h26.2c5.4 0 9.8-4.2 9.8-9.5 0-4.7-3.4-8.6-7.9-9.4-.6-7.1-6.6-12.7-13.9-12.7-5.9 0-11 3.7-13 8.9-1.1-.4-2.2-.6-3.4-.6-5.2 0-9.5 4.2-9.5 9.4 0 .6.1 1.2.2 1.8"
+    stroke="url(#cc-grad-soft)"
+    stroke-width="1.6"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    opacity="0.55"
+    transform="translate(1.4 -1.4)"
+  />
+  <!-- Primary cloud contour opening cleanly around the checkmark -->
+  <path
+    d="M28.8 49H18.5C12.7 49 8 44.4 8 38.7c0-5 3.6-9.1 8.4-10 .8-3.8 4.2-6.6 8.2-6.6 1 0 1.9.2 2.8.5 2.4-4.7 7.3-7.9 12.9-7.9 7.8 0 14.2 6.2 14.5 13.9 3.6 1.5 6.2 5 6.2 9.2 0 5.5-4.5 10-10.1 10H36.6"
+    stroke="url(#cc-grad)"
+    stroke-width="3.2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <!-- Interlocking clean checkmark stroke -->
+  <path
+    d="M24.5 34.8l6.2 6.4L44.2 27.6"
+    stroke="url(#cc-grad)"
+    stroke-width="3.4"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+</svg>

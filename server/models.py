@@ -644,6 +644,7 @@ class PasswordConfirmRequest(BaseModel):
 
 class AdminLoginRequest(BaseModel):
     token: str
+    remember_me: bool = False
 
     @field_validator("token")
     @classmethod
@@ -656,6 +657,9 @@ class AdminInviteCreateRequest(BaseModel):
     note: str = ""
     max_uses: int = Field(default=1, ge=1, le=10000)
     expires_in_days: int | None = Field(default=None, ge=1, le=3650)
+    plan_type: Literal["monthly", "annual", "trial", "custom", "lifetime"] = "lifetime"
+    duration_days: int | None = Field(default=None, ge=0, le=2047)
+    count: int = Field(default=1, ge=1, le=50)
 
     @field_validator("code")
     @classmethod
@@ -678,6 +682,30 @@ class AdminInviteCreateRequest(BaseModel):
         if len(cleaned) > 200:
             raise ValueError("备注长度不能超过 200")
         return cleaned
+
+    @model_validator(mode="after")
+    def _check_custom_count(self) -> "AdminInviteCreateRequest":
+        if self.code and self.count > 1:
+            raise ValueError("指定自定义编码时数量必须为 1")
+        return self
+
+
+class RedeemCodeRequest(BaseModel):
+    code: str
+
+    @field_validator("code")
+    @classmethod
+    def _v_code(cls, v: str) -> str:
+        return _strip_required_str(v, field_name="邀请码", max_length=64)
+
+
+class AdminInviteInspectRequest(BaseModel):
+    code: str
+
+    @field_validator("code")
+    @classmethod
+    def _v_code(cls, v: str) -> str:
+        return _strip_required_str(v, field_name="邀请码", max_length=64)
 
 
 class AdminInvitePatchRequest(BaseModel):
@@ -718,6 +746,53 @@ class AdminSettingsUpdateRequest(BaseModel):
         if len(cleaned) > 2000:
             raise ValueError("公告长度不能超过 2000")
         return cleaned
+
+
+class AdminAlertChannelsUpdateRequest(BaseModel):
+    bark_key: str | None = None
+    clear_bark: bool = False
+    bark_group: str | None = None
+    webhook_url: str | None = None
+    clear_webhook: bool = False
+
+    @field_validator("bark_key")
+    @classmethod
+    def _v_bark_key(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            return ""
+        return validate_bark_key(cleaned)
+
+    @field_validator("bark_group")
+    @classmethod
+    def _v_bark_group(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        _ensure_no_control_chars(v, field_name="Bark 分组")
+        cleaned = v.strip()
+        if len(cleaned) > 64:
+            raise ValueError("Bark 分组长度不能超过 64")
+        return cleaned
+
+    @field_validator("webhook_url")
+    @classmethod
+    def _v_webhook_url(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            return ""
+        parsed = urlparse(cleaned)
+        host = (parsed.hostname or "").lower()
+        if host in ("open.feishu.cn", "open.larksuite.com"):
+            return validate_webhook_url("feishu", cleaned)
+        if host == "oapi.dingtalk.com":
+            return validate_webhook_url("dingtalk", cleaned)
+        if host == "qyapi.weixin.qq.com":
+            return validate_webhook_url("wecom", cleaned)
+        raise ValueError("管理员 Webhook 仅支持飞书、钉钉或企业微信官方域名")
 
 
 class AdminSecretsManualRequest(BaseModel):

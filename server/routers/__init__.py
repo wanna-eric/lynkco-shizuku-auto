@@ -17,6 +17,7 @@ CSRF_COOKIE_NAME = "lky_csrf"
 
 USER_COOKIE_TTL_SEC = 7 * 24 * 3600
 ADMIN_COOKIE_TTL_SEC = 12 * 3600
+ADMIN_COOKIE_REMEMBER_TTL_SEC = 7 * 24 * 3600
 
 
 def is_trusted_proxy_peer(host: str) -> bool:
@@ -123,8 +124,14 @@ def clear_user_session_cookie(response: Response, app_state: Any) -> None:
     _clear_auth_cookie(response, name=USER_COOKIE_NAME, app_state=app_state)
 
 
-def set_admin_session_cookie(response: Response, app_state: Any) -> None:
-    """签发管理员端 12 小时 HttpOnly 会话 Cookie。"""
+def set_admin_session_cookie(
+    response: Response,
+    app_state: Any,
+    *,
+    remember_me: bool = False,
+) -> int:
+    """签发管理员端 HttpOnly 会话 Cookie（默认 12 小时；勾选保持登录时为 7 天）。"""
+    ttl_sec = ADMIN_COOKIE_REMEMBER_TTL_SEC if remember_me else ADMIN_COOKIE_TTL_SEC
     now_ts = int(now_shanghai(app_state.clock).timestamp())
     _set_auth_cookie(
         response,
@@ -133,11 +140,12 @@ def set_admin_session_cookie(response: Response, app_state: Any) -> None:
             "role": "admin",
             "sub": "admin",
             "tv": 1,
-            "exp": now_ts + ADMIN_COOKIE_TTL_SEC,
+            "exp": now_ts + ttl_sec,
         },
-        max_age=ADMIN_COOKIE_TTL_SEC,
+        max_age=ttl_sec,
         app_state=app_state,
     )
+    return ttl_sec
 
 
 def clear_admin_session_cookie(response: Response, app_state: Any) -> None:

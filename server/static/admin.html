@@ -3,230 +3,399 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="color-scheme" content="dark">
-  <title>管理员控制台 · Lynk &amp; Co 自动签到服务</title>
+  <meta name="color-scheme" content="light">
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  <script src="/static/theme-init.js"></script>
+  <title>管理后台 · 轻云签 CloudCheck</title>
   <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/bg-lines.js" defer></script>
   <script src="/static/admin.js" defer></script>
 </head>
 <body>
+  <div class="ambient-stage" aria-hidden="true">
+    <div class="ambient-grid"></div>
+    <div class="ambient-glow ambient-glow-1"></div>
+    <div class="ambient-glow ambient-glow-2"></div>
+    <canvas id="ambient-lines-canvas"></canvas>
+  </div>
   <div id="admin-live-announcer" class="visually-hidden" aria-live="polite"></div>
 
   <div class="page-shell">
-    <header class="topbar">
-      <div class="topbar-brand">
-        <h1>管理员控制台（零明文模式）</h1>
-        <p class="subtitle">应用签名密钥提取 · 邀请码管理 · 全局熔断恢复 · 脱敏运行健康度</p>
-      </div>
-      <div class="meta-pills">
-        <a href="/" class="btn btn-sm btn-ghost">返回车友端</a>
+    <header class="site-header">
+      <a href="/admin" class="brand-lockup" aria-label="管理员控制台">
+        <svg class="brand-mark" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <path d="M19.5 47.5h26.2c5.4 0 9.8-4.2 9.8-9.5 0-4.7-3.4-8.6-7.9-9.4-.6-7.1-6.6-12.7-13.9-12.7-5.9 0-11 3.7-13 8.9-1.1-.4-2.2-.6-3.4-.6-5.2 0-9.5 4.2-9.5 9.4 0 .6.1 1.2.2 1.8" stroke="#6bbdff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" opacity="0.55" transform="translate(1.4 -1.4)"/>
+          <path d="M28.8 49H18.5C12.7 49 8 44.4 8 38.7c0-5 3.6-9.1 8.4-10 .8-3.8 4.2-6.6 8.2-6.6 1 0 1.9.2 2.8.5 2.4-4.7 7.3-7.9 12.9-7.9 7.8 0 14.2 6.2 14.5 13.9 3.6 1.5 6.2 5 6.2 9.2 0 5.5-4.5 10-10.1 10H36.6" stroke="#319af6" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M24.5 34.8l6.2 6.4L44.2 27.6" stroke="#319af6" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span class="brand-text-wrap">
+          <span class="brand-title">轻云签 · 管理后台</span>
+          <span class="brand-sub">个人与家庭组零明文治理 · 20 位 Ed25519 邀请码</span>
+        </span>
+      </a>
+      <nav class="header-nav" aria-label="管理导航">
+        <a href="/" class="nav-link-quiet">返回用户端</a>
         <button type="button" id="btn-admin-logout" class="btn-sm btn-ghost" hidden>退出管理会话</button>
-      </div>
+      </nav>
     </header>
 
     <div id="admin-toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-    <section id="admin-login-section" class="card" aria-label="管理员登录">
-      <h2>管理员身份验证</h2>
-      <p class="muted">请输入实例环境变量配置的 <code>SERVER_ADMIN_TOKEN</code>。连续错误 5 次将触发 15 分钟 IP 锁定。</p>
-      <form id="admin-login-form" method="POST" action="/api/admin/login">
-        <div class="field">
-          <label for="admin-token-input">管理员令牌（SERVER_ADMIN_TOKEN）</label>
-          <div class="password-wrap">
-            <input type="password" id="admin-token-input" name="token" required autocomplete="current-password">
-            <button type="button" class="toggle-pw-btn" data-target="admin-token-input" aria-pressed="false" aria-label="显示令牌">显示</button>
-          </div>
+    <!-- 管理员极简居中登录 -->
+    <main id="admin-login-section" class="auth-minimal-shell">
+      <section class="auth-minimal-stage" aria-label="管理员身份验证">
+        <div class="auth-view-head">
+          <h1>管理登录</h1>
+          <p class="muted" style="margin: 0; font-size: 0.9rem;">请输入环境变量 <code>SERVER_ADMIN_TOKEN</code>，连续错误 5 次将触发 15 分钟锁定。</p>
         </div>
-        <button type="submit" class="btn-primary">登录管理后台</button>
-      </form>
-    </section>
+        <form id="admin-login-form" method="POST" action="/api/admin/login">
+          <div class="field">
+            <label for="admin-token-input">管理员令牌</label>
+            <div class="password-wrap">
+              <input type="password" id="admin-token-input" name="token" required autocomplete="current-password" placeholder="输入管理员令牌">
+              <button type="button" class="toggle-pw-btn" data-target="admin-token-input" aria-pressed="false" aria-label="显示令牌">
+                <svg class="icon icon-eye-closed" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M17.94 17.94A10.94 10.94 0 0 1 12 20C7 20 2.73 16.89 1 12c.73-2.06 2.02-3.85 3.66-5.17"></path>
+                  <path d="M9.9 4.24A10.94 10.94 0 0 1 12 4c5 0 9.27 3.11 11 8a11.05 11.05 0 0 1-2.16 3.19"></path>
+                  <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"></path>
+                  <line x1="2" y1="2" x2="22" y2="22"></line>
+                </svg>
+                <svg class="icon icon-eye-open" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+                  <circle cx="12" cy="12" r="3"></circle>
+                </svg>
+              </button>
+            </div>
+          </div>
+          <div class="field" style="margin-block-end: 0.65rem;">
+            <label class="check-row">
+              <input type="checkbox" id="admin-remember-me" name="remember_me" checked>
+              <span>在此设备保持登录 7 天（推荐手机端勾选）</span>
+            </label>
+          </div>
+          <button type="submit" class="btn-primary btn-block" style="margin-block-start: 0.35rem;">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"></path>
+              <polyline points="10 17 15 12 10 7"></polyline>
+              <line x1="15" y1="12" x2="3" y2="12"></line>
+            </svg>
+            <span>登录管理后台</span>
+          </button>
+        </form>
+      </section>
+    </main>
 
-    <section id="admin-dashboard-section" hidden aria-label="系统监控与运维控制台">
+    <!-- 管理员工作台 -->
+    <main id="admin-dashboard-section" hidden aria-label="系统监控与运维控制台">
       <div id="circuit-banner" class="alert alert-danger" style="margin-block-end: 1rem;" hidden>
         <span class="alert-title">全局熔断 / 调度已暂停</span>
-        <p id="circuit-reason-text" style="margin: 0.25rem 0 0.6rem;"></p>
-        <button type="button" id="btn-resume-scheduler" class="btn-primary btn-sm">清空熔断原因并立即恢复调度</button>
-      </div>
-
-      <div class="card">
-        <div class="btn-row" style="justify-content: space-between; margin-block-end: 0.85rem;">
-          <h2 style="margin: 0;">运行总览（北京时间 <span id="ov-date">--</span>）</h2>
-          <button type="button" id="btn-refresh-overview" class="btn-sm">刷新数据</button>
-        </div>
-        <div class="stats-grid">
-          <div class="stat-box">
-            <span class="stat-label">托管名额（已用 / 上限）</span>
-            <span id="ov-quota" class="stat-value">--</span>
-          </div>
-          <div class="stat-box">
-            <span class="stat-label">今日成功</span>
-            <span id="ov-today-ok" class="stat-value">--</span>
-          </div>
-          <div class="stat-box">
-            <span class="stat-label">今日部分失败 / 失败</span>
-            <span id="ov-today-fail" class="stat-value">--</span>
-          </div>
-          <div class="stat-box">
-            <span class="stat-label">待重登（auth_invalid）</span>
-            <span id="ov-auth-invalid" class="stat-value">--</span>
-          </div>
-          <div class="stat-box">
-            <span class="stat-label">调度器状态</span>
-            <span id="ov-scheduler" class="stat-value">--</span>
-          </div>
-          <div class="stat-box">
-            <span class="stat-label">应用签名密钥</span>
-            <span id="ov-secrets" class="stat-value">--</span>
-          </div>
+        <p id="circuit-reason-text" style="margin: 0.2rem 0 0.55rem;"></p>
+        <div class="btn-row">
+          <button type="button" id="btn-resume-scheduler" class="btn-primary btn-sm">清空熔断原因并立即恢复调度</button>
         </div>
       </div>
 
-      <div class="card" style="margin-block-start: 1rem;">
-        <h2>领克应用级签名密钥管理（AES-256-GCM 加密存库）</h2>
-        <p id="secrets-meta-line" class="muted">状态加载中…</p>
-        <div class="btn-row" style="margin-block-end: 0.9rem;">
-          <button type="button" id="btn-refresh-cdn" class="btn-primary">一键从领克官方 CDN 切片提取</button>
+      <!-- KPI 总览舱 -->
+      <section class="card" aria-label="运行总览">
+        <div class="card-head">
+          <h2>运行总览（北京时间 <span id="ov-date" class="mono tnum">--</span>）</h2>
+          <button type="button" id="btn-refresh-overview" class="btn-sm">刷新全部数据</button>
+        </div>
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <span class="kpi-label"><span>托管名额（已用 / 上限）</span></span>
+            <span id="ov-quota" class="kpi-value">--</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label"><span>今日成功 / 失败</span></span>
+            <span id="ov-today-ok" class="kpi-value">--</span>
+            <span id="ov-today-fail" class="kpi-meta">部分失败 / 失败：--</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label"><span>待重登（auth_invalid）</span></span>
+            <span id="ov-auth-invalid" class="kpi-value">--</span>
+            <span id="ov-scheduler" class="kpi-meta">调度器：--</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label"><span>有效邀请码 / 总签发</span></span>
+            <span id="ov-invites-summary" class="kpi-value">--</span>
+            <span id="ov-secrets" class="kpi-meta">签名密钥：--</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 管理工作区标签页 -->
+      <section class="card" style="margin-block-start: 1rem;" aria-label="后台管理功能分区">
+        <div class="workspace-tabs" role="tablist" aria-label="管理后台导航">
+          <button type="button" class="workspace-tab" role="tab" id="tab-adm-invites" aria-selected="true" aria-controls="panel-adm-invites">20 位加密邀请码</button>
+          <button type="button" class="workspace-tab" role="tab" id="tab-adm-accounts" aria-selected="false" aria-controls="panel-adm-accounts">托管账号列表</button>
+          <button type="button" class="workspace-tab" role="tab" id="tab-adm-system" aria-selected="false" aria-controls="panel-adm-system">应用密钥与系统设置</button>
         </div>
 
-        <details class="panel-details">
-          <summary>手动导入 / 覆盖 LYNKCO_APP_SECRETS（JSON 或分字段）</summary>
-          <form id="manual-secrets-form" method="POST" action="/api/admin/secrets/manual">
-            <div class="field">
-              <label for="sec-raw-json">完整 JSON（可选，优先级低于下方单独输入框）</label>
-              <textarea id="sec-raw-json" name="raw_json" placeholder='{"nativeAppKey": "...", "nativeAppSecret": "..."}'></textarea>
+        <!-- Tab 1: 20 位 Ed25519 + 时间戳加密邀请码中心 -->
+        <div id="panel-adm-invites" role="tabpanel" aria-labelledby="tab-adm-invites">
+          <div class="card-elevated" style="margin-block-end: 1rem;">
+            <div class="card-head" style="margin-block-end: 0.45rem;">
+              <h3 style="font-size: 0.96rem;">Ed25519 公私钥指纹</h3>
+              <button type="button" id="btn-copy-pubkey" class="btn-sm btn-ghost">复制公钥 PEM</button>
             </div>
-            <div class="grid-2">
+            <p id="pubkey-meta-line" class="mono muted" style="margin: 0; font-size: 0.82rem;">加载公钥中…</p>
+          </div>
+
+          <form id="create-invite-form" method="POST" action="/api/admin/invites" style="margin-block-end: 1rem;">
+            <div class="grid-3">
               <div class="field">
-                <label for="sec-key">nativeAppKey</label>
-                <input type="text" id="sec-key" name="nativeAppKey" autocorrect="off" autocapitalize="none" spellcheck="false">
+                <label for="inv-plan-type">授权类型</label>
+                <select id="inv-plan-type" name="plan_type">
+                  <option value="lifetime" selected>永久成员（家庭/个人推荐，不限期）</option>
+                  <option value="annual">年度授权（365 天）</option>
+                  <option value="monthly">月度授权（31 天）</option>
+                  <option value="trial">短期体验（7 天）</option>
+                  <option value="custom">自定义时长</option>
+                </select>
               </div>
               <div class="field">
-                <label for="sec-secret">nativeAppSecret</label>
-                <input type="password" id="sec-secret" name="nativeAppSecret" autocomplete="off">
+                <label for="inv-duration-days">授权天数（0 = 永久）</label>
+                <input type="text" id="inv-duration-days" name="duration_days" inputmode="numeric" value="0" required pattern="\d{1,4}">
+              </div>
+              <div class="field">
+                <label for="inv-count">批量签发数量（1–50）</label>
+                <input type="text" id="inv-count" name="count" inputmode="numeric" value="1" required pattern="\d{1,2}">
               </div>
             </div>
-            <div class="grid-2">
+
+            <div class="grid-3">
               <div class="field">
-                <label for="sec-native-code">nativeAppCode（可选）</label>
-                <input type="password" id="sec-native-code" name="nativeAppCode" autocomplete="off">
+                <label for="inv-max-uses">单码可用次数</label>
+                <input type="text" id="inv-max-uses" name="max_uses" inputmode="numeric" value="1" required pattern="\d{1,5}">
               </div>
               <div class="field">
-                <label for="sec-login-code">loginAppCode（可选）</label>
-                <input type="password" id="sec-login-code" name="loginAppCode" autocomplete="off">
+                <label for="inv-expires-days">兑换截止天数（留空永不过期）</label>
+                <input type="text" id="inv-expires-days" name="expires_in_days" inputmode="numeric" pattern="\d{1,4}">
+              </div>
+              <div class="field">
+                <label for="inv-note">备注（如：家庭成员 / 备用号）</label>
+                <input type="text" id="inv-note" name="note" maxlength="200">
               </div>
             </div>
-            <button type="submit" class="btn-primary">加密保存应用密钥</button>
+
+            <details class="panel-details" style="margin-block-end: 0.9rem;">
+              <summary><span>高级：指定自定义明文旧码（留空默认签发 20 位 Ed25519 密文码）</span></summary>
+              <div class="field" style="margin-block-end: 0;">
+                <label for="inv-code">自定义旧格式编码（仅兼容用途）</label>
+                <input type="text" id="inv-code" name="code" pattern="[A-Za-z0-9_-]{4,64}" autocorrect="off" autocapitalize="none" spellcheck="false">
+              </div>
+            </details>
+
+            <button type="submit" class="btn-primary">签发 20 位加密邀请码</button>
           </form>
-        </details>
-      </div>
 
-      <div class="card" style="margin-block-start: 1rem;">
-        <h2>站点配额、公告与调度设置</h2>
-        <form id="admin-settings-form" method="POST" action="/api/admin/settings">
-          <div class="grid-2">
-            <div class="field">
-              <label for="adm-max-accounts">最大托管账号上限</label>
-              <input type="text" id="adm-max-accounts" name="max_accounts" inputmode="numeric" required pattern="\d{1,5}">
+          <div id="batch-codes-box" class="issued-code-box" style="margin-block-end: 1rem;" hidden>
+            <div class="btn-row" style="justify-content: space-between;">
+              <strong>本次签发的 20 位加密邀请码</strong>
+              <button type="button" id="btn-copy-batch-codes" class="btn-sm btn-primary">一键复制全部</button>
             </div>
-            <div class="field">
-              <label class="check-row" style="margin-block-start: 1.35rem;">
-                <input type="checkbox" id="adm-require-invite" name="require_invite_code">
-                <span id="adm-invite-lock-label">注册强制要求邀请码</span>
-              </label>
-              <label class="check-row">
-                <input type="checkbox" id="adm-scheduler-paused" name="scheduler_paused">
-                <span>暂停全站后台定时调度</span>
-              </label>
-            </div>
+            <textarea id="batch-codes-output" readonly rows="3"></textarea>
           </div>
-          <div class="field">
-            <label for="adm-announcement">首页顶部公告（留空隐藏）</label>
-            <textarea id="adm-announcement" name="announcement" rows="3" maxlength="2000"></textarea>
-          </div>
-          <button type="submit" class="btn-primary">保存系统设置</button>
-        </form>
-      </div>
 
-      <div class="card" style="margin-block-start: 1rem;">
-        <h2>邀请码管理</h2>
-        <form id="create-invite-form" method="POST" action="/api/admin/invites" style="margin-block-end: 1rem;">
-          <div class="grid-2">
-            <div class="field">
-              <label for="inv-code">自定义邀请码（留空自动生成）</label>
-              <input type="text" id="inv-code" name="code" pattern="[A-Za-z0-9_-]{4,64}" autocorrect="off" autocapitalize="none" spellcheck="false">
-            </div>
-            <div class="field">
-              <label for="inv-note">备注（如：车友群批次 A）</label>
-              <input type="text" id="inv-note" name="note" maxlength="200">
-            </div>
-          </div>
-          <div class="grid-2">
-            <div class="field">
-              <label for="inv-max-uses">最大使用次数</label>
-              <input type="text" id="inv-max-uses" name="max_uses" inputmode="numeric" value="1" required pattern="\d{1,5}">
-            </div>
-            <div class="field">
-              <label for="inv-expires-days">有效天数（留空永不过期）</label>
-              <input type="text" id="inv-expires-days" name="expires_in_days" inputmode="numeric" pattern="\d{1,4}">
-            </div>
-          </div>
-          <button type="submit" class="btn-primary">生成邀请码</button>
-        </form>
+          <details class="panel-details" style="margin-block-end: 1rem;">
+            <summary><span>邀请码解密与 Ed25519 公钥验签测试器</span></summary>
+            <form id="inspect-invite-form" method="POST" action="/api/admin/invites/inspect">
+              <div class="input-action-wrap" style="margin-block-end: 0.75rem;">
+                <input type="text" id="inspect-code-input" class="invite-input" required placeholder="粘贴任意 20 位邀请码进行解密与公钥验签">
+                <button type="submit" class="btn-primary btn-sm">解密验签</button>
+              </div>
+            </form>
+            <pre id="inspect-result-pre" class="step-params-pre" hidden></pre>
+          </details>
 
-        <div tabindex="0" role="region" aria-labelledby="invites-caption" class="table-wrapper">
-          <table class="responsive-table">
-            <caption id="invites-caption">邀请码列表</caption>
-            <thead>
-              <tr>
-                <th>邀请码</th>
-                <th>备注</th>
-                <th>余量</th>
-                <th>状态</th>
-                <th>过期时间</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody id="invites-tbody">
-              <tr><td colspan="6" class="muted">暂无邀请码</td></tr>
-            </tbody>
-          </table>
+          <div tabindex="0" role="region" aria-labelledby="invites-caption" class="table-wrapper">
+            <table class="responsive-table">
+              <caption id="invites-caption">邀请码列表（默认 20 位 Ed25519 加密格式）</caption>
+              <thead>
+                <tr>
+                  <th>邀请码</th>
+                  <th>授权 / 天数</th>
+                  <th>加密状态</th>
+                  <th>备注</th>
+                  <th>余量</th>
+                  <th>状态</th>
+                  <th>签发 / 过期</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="invites-tbody">
+                <tr><td colspan="8" class="muted">暂无邀请码</td></tr>
+              </tbody>
+            </table>
+          </div>
         </div>
-      </div>
 
-      <div class="card" style="margin-block-start: 1rem;">
-        <div class="btn-row" style="justify-content: space-between; margin-block-end: 0.75rem;">
-          <h2 style="margin: 0;">托管账号健康度列表（严格零明文）</h2>
-          <button type="button" id="btn-refresh-accounts" class="btn-sm">刷新列表</button>
+        <!-- Tab 2: 托管账号健康度列表（严格零明文） -->
+        <div id="panel-adm-accounts" role="tabpanel" aria-labelledby="tab-adm-accounts" hidden>
+          <div class="card-head">
+            <div class="filter-pills" role="group" aria-label="账号筛选">
+              <button type="button" class="filter-pill adm-acc-filter" data-filter="all" aria-pressed="true">全部</button>
+              <button type="button" class="filter-pill adm-acc-filter" data-filter="active" aria-pressed="false">正常</button>
+              <button type="button" class="filter-pill adm-acc-filter" data-filter="auth_invalid" aria-pressed="false">待重登</button>
+              <button type="button" class="filter-pill adm-acc-filter" data-filter="expired" aria-pressed="false">已到期</button>
+              <button type="button" class="filter-pill adm-acc-filter" data-filter="disabled_by_admin" aria-pressed="false">已禁用</button>
+            </div>
+            <button type="button" id="btn-refresh-accounts" class="btn-sm">刷新列表</button>
+          </div>
+          <div tabindex="0" role="region" aria-labelledby="accounts-caption" class="table-wrapper">
+            <table class="responsive-table">
+              <caption id="accounts-caption">严格零明文：仅展示脱敏标识、授权余期、错峰时段与健康度</caption>
+              <thead>
+                <tr>
+                  <th>脱敏标识</th>
+                  <th>接入方式</th>
+                  <th>授权 / 剩余</th>
+                  <th>状态</th>
+                  <th>错峰时段</th>
+                  <th>最近成功</th>
+                  <th>Co客积分 / 能量体 / 连签</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="accounts-tbody">
+                <tr><td colspan="8" class="muted">暂无托管账号</td></tr>
+              </tbody>
+            </table>
+          </div>
         </div>
-        <div tabindex="0" role="region" aria-labelledby="accounts-caption" class="table-wrapper">
-          <table class="responsive-table">
-            <caption id="accounts-caption">仅展示脱敏标签、状态、时段与最近执行状态</caption>
-            <thead>
-              <tr>
-                <th>脱敏标识</th>
-                <th>接入方式</th>
-                <th>状态</th>
-                <th>错峰时段</th>
-                <th>最近成功</th>
-                <th>积分 / 连签</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody id="accounts-tbody">
-              <tr><td colspan="7" class="muted">暂无托管账号</td></tr>
-            </tbody>
-          </table>
+
+        <!-- Tab 3: 应用签名密钥、运维告警与站点设置 -->
+        <div id="panel-adm-system" role="tabpanel" aria-labelledby="tab-adm-system" hidden>
+          <div class="card-elevated" style="margin-block-end: 1.15rem;">
+            <h3 style="font-size: 1rem;">应用级签名密钥管理（AES-256-GCM 加密存库）</h3>
+            <p id="secrets-meta-line" class="muted" style="font-size: 0.88rem;">状态加载中…</p>
+            <div class="btn-row" style="margin-block-end: 0.85rem;">
+              <button type="button" id="btn-refresh-cdn" class="btn-primary">一键从官方 CDN 切片提取</button>
+            </div>
+
+            <details class="panel-details">
+              <summary><span>手动导入 / 覆盖 LYNKCO_APP_SECRETS（JSON 或分字段）</span></summary>
+              <form id="manual-secrets-form" method="POST" action="/api/admin/secrets/manual">
+                <div class="field">
+                  <label for="sec-raw-json">完整 JSON（可选，优先级低于下方单独输入框）</label>
+                  <textarea id="sec-raw-json" name="raw_json" placeholder='{"nativeAppKey": "...", "nativeAppSecret": "..."}'></textarea>
+                </div>
+                <div class="grid-2">
+                  <div class="field">
+                    <label for="sec-key">nativeAppKey</label>
+                    <input type="text" id="sec-key" name="nativeAppKey" autocorrect="off" autocapitalize="none" spellcheck="false">
+                  </div>
+                  <div class="field">
+                    <label for="sec-secret">nativeAppSecret</label>
+                    <input type="password" id="sec-secret" name="nativeAppSecret" autocomplete="off">
+                  </div>
+                </div>
+                <div class="grid-2">
+                  <div class="field">
+                    <label for="sec-native-code">nativeAppCode（可选）</label>
+                    <input type="password" id="sec-native-code" name="nativeAppCode" autocomplete="off">
+                  </div>
+                  <div class="field">
+                    <label for="sec-login-code">loginAppCode（可选）</label>
+                    <input type="password" id="sec-login-code" name="loginAppCode" autocomplete="off">
+                  </div>
+                </div>
+                <button type="submit" class="btn-primary">加密保存应用密钥</button>
+              </form>
+            </details>
+          </div>
+
+          <!-- 管理员手机运维告警配置（熔断 / 异常实时推送） -->
+          <div class="card-elevated" style="margin-block-end: 1.15rem;">
+            <div class="card-head" style="margin-block-end: 0.65rem;">
+              <div>
+                <h3 style="font-size: 1rem;">管理员运维告警提醒（熔断 / 异常实时推送）</h3>
+                <p class="hint" style="margin: 0.15rem 0 0;">当后台调度触发全局熔断或连续上游异常时，第一时间推送脱敏告警到您手机（支持 Bark 与飞书/钉钉/企业微信机器人）。</p>
+              </div>
+              <div class="btn-row">
+                <span id="alert-bark-pill" class="pill">Bark：未配置</span>
+                <span id="alert-webhook-pill" class="pill">机器人：未配置</span>
+              </div>
+            </div>
+
+            <form id="admin-alert-form" method="POST" action="/api/admin/alert-channels">
+              <div class="grid-2">
+                <div class="field">
+                  <div class="btn-row" style="justify-content: space-between;">
+                    <label for="alert-bark-key">Bark 推送 Key（推荐 iPhone 锁屏强提醒）</label>
+                    <button type="button" id="btn-clear-alert-bark" class="btn-sm btn-ghost" hidden>清空 Bark</button>
+                  </div>
+                  <input type="text" id="alert-bark-key" placeholder="留空不修改；粘贴 App Store「Bark」里的 Key（如 xxxxx）" autocorrect="off" autocapitalize="none" spellcheck="false">
+                </div>
+                <div class="field">
+                  <label for="alert-bark-group">Bark 通知分组名</label>
+                  <input type="text" id="alert-bark-group" maxlength="64" placeholder="轻云签运维">
+                </div>
+              </div>
+
+              <div class="field">
+                <div class="btn-row" style="justify-content: space-between;">
+                  <label for="alert-webhook-url">群机器人 Webhook（可选，自动识别飞书 / 钉钉 / 企业微信）</label>
+                  <button type="button" id="btn-clear-alert-webhook" class="btn-sm btn-ghost" hidden>清空机器人</button>
+                </div>
+                <input type="url" id="alert-webhook-url" placeholder="留空不修改；支持 open.feishu.cn / oapi.dingtalk.com / qyapi.weixin.qq.com" autocorrect="off" autocapitalize="none" spellcheck="false">
+              </div>
+
+              <div class="btn-row">
+                <button type="submit" id="btn-save-alert" class="btn-primary btn-sm">加密保存告警通道</button>
+                <button type="button" id="btn-test-alert" class="btn-sm">发送测试告警到手机</button>
+              </div>
+            </form>
+          </div>
+
+          <form id="admin-settings-form" method="POST" action="/api/admin/settings">
+            <h3 style="font-size: 1rem; margin-block-end: 0.75rem;">实例配额、公告与调度设置</h3>
+            <div class="grid-2">
+              <div class="field">
+                <label for="adm-max-accounts">最大托管账号上限</label>
+                <input type="text" id="adm-max-accounts" name="max_accounts" inputmode="numeric" required pattern="\d{1,5}">
+              </div>
+              <div class="field">
+                <label class="check-row" style="margin-block-start: 1.25rem;">
+                  <input type="checkbox" id="adm-require-invite" name="require_invite_code">
+                  <span id="adm-invite-lock-label">注册强制要求邀请码</span>
+                </label>
+                <label class="check-row">
+                  <input type="checkbox" id="adm-scheduler-paused" name="scheduler_paused">
+                  <span>暂停全站后台定时调度</span>
+                </label>
+              </div>
+            </div>
+            <div class="field">
+              <label for="adm-announcement">首页顶部公告（留空隐藏）</label>
+              <textarea id="adm-announcement" name="announcement" rows="3" maxlength="2000"></textarea>
+            </div>
+            <button type="submit" class="btn-primary">保存系统设置</button>
+          </form>
+
+          <hr style="border: 0; border-top: 1px solid var(--border); margin-block: 1.35rem;">
+
+          <div class="field" style="margin-block-end: 0;">
+            <label>管理端界面外观主题</label>
+            <div class="segmented" style="max-inline-size: 420px; margin-block-start: 0.35rem;" role="group" aria-label="外观主题选择">
+              <button type="button" class="segmented-btn theme-opt-btn" data-theme-pref="light" aria-pressed="true">素笺灰白</button>
+              <button type="button" class="segmented-btn theme-opt-btn" data-theme-pref="dark" aria-pressed="false">柔和深灰</button>
+              <button type="button" class="segmented-btn theme-opt-btn" data-theme-pref="system" aria-pressed="false">跟随系统</button>
+            </div>
+          </div>
         </div>
-      </div>
-    </section>
+      </section>
+    </main>
   </div>
 
   <dialog id="admin-confirm-dialog" aria-labelledby="admin-confirm-title">
     <div class="dialog-body">
       <h1 id="admin-confirm-title" style="font-size: 1.2rem;">危险操作确认</h1>
-      <p id="admin-confirm-desc" class="muted"></p>
+      <p id="admin-confirm-desc" class="muted" style="margin: 0;"></p>
       <div class="btn-row" style="justify-content: flex-end;">
         <button type="button" id="btn-adm-cancel" autofocus>取消</button>
-        <button type="button" id="btn-adm-confirm" class="btn-danger">确认删除</button>
+        <button type="button" id="btn-adm-confirm" class="btn-danger">确认执行</button>
       </div>
     </div>
   </dialog>

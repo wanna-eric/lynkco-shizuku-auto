@@ -31,7 +31,7 @@ EP_MY_ENERGY = "/app/energy/myEnergy"
 
 
 class LynkCoSignClient:
-    """每日签到与积分/成长/任务查询客户端。"""
+    """每日签到与 Co客积分 / 能量体 / 签到任务查询客户端。"""
 
     def __init__(
         self,
@@ -129,7 +129,7 @@ class LynkCoSignClient:
         return resp
 
     def get_my_energy(self) -> dict[str, Any]:
-        """查询当前账号能量体积分。"""
+        """查询当前账号 Co客积分（/app/energy/myEnergy）。"""
         return self._request("GET", EP_MY_ENERGY).json()
 
     def get_sign_day_info(self) -> dict[str, Any]:
@@ -145,11 +145,11 @@ class LynkCoSignClient:
         return self._request("GET", EP_CONTINUE_DAYS).json()
 
     def get_growth(self) -> dict[str, Any]:
-        """查询成长等级和成长值。"""
+        """查询当前账号能量体及对应等级（/app/energy/my/growth）。"""
         return self._request("GET", EP_MY_GROWTH).json()
 
     def get_task_list(self) -> dict[str, Any]:
-        """查询签到任务进度。"""
+        """查询签到里程碑任务进度（/up/api/v1/userReward/getTaskList）。"""
         return self._request("GET", EP_TASK_LIST).json()
 
 

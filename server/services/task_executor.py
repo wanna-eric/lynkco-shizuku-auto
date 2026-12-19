@@ -18,6 +18,7 @@ from datetime import datetime
 import json
 import sqlite3
 import threading
+import time
 from typing import Any, Callable
 import weakref
 
@@ -40,6 +41,7 @@ from src.lynkco.notify import (
     _extract_point,
     _extract_tasks,
     build_markdown_report,
+    format_task_progress,
     send_notifications_for_account,
 )
 
@@ -210,6 +212,21 @@ class ExecutionOutcome:
     summary: str
     biz_date: str
     notify_result: dict[str, Any] | None = None
+    executed_at: str = ""
+    duration_ms: int = 0
+    already_signed: bool = False
+    point_delta: int | None = None
+    growth_before_value: str = "?"
+    growth_delta: int | None = None
+    sign_card_number: int | None = None
+    token_status: dict[str, Any] | None = None
+    sign_detail: dict[str, Any] | None = None
+    share_detail: dict[str, Any] | None = None
+    energy_delay_sec: int = 0
+    tasks_before: list[dict[str, Any]] | None = None
+    tasks_after: list[dict[str, Any]] | None = None
+    steps: list[dict[str, Any]] | None = None
+    report_markdown: str = ""
 
 
 def _has_gateway_keyword(text: str) -> bool:
@@ -241,6 +258,50 @@ def _safe_int(value: Any) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def _mask_device_id(device_id: str) -> str:
+    cleaned = str(device_id or "").strip()
+    if not cleaned:
+        return "--"
+    if len(cleaned) <= 8:
+        return "****"
+    return f"{cleaned[:4]}****{cleaned[-4:]}"
+
+
+def _expires_in_sec(expire_at: Any, now_ts: float) -> int | None:
+    raw = _safe_int(expire_at)
+    if raw is None or raw <= 0:
+        return None
+    exp_sec = raw / 1000.0 if raw > 10_000_000_000 else float(raw)
+    return max(0, int(exp_sec - now_ts))
+
+
+def _compute_point_delta(before: str, after: str) -> int | None:
+    b_int = _safe_int(before)
+    a_int = _safe_int(after)
+    if b_int is None or a_int is None:
+        return None
+    return a_int - b_int
+
+
+def _serialize_detail_json(detail: Mapping[str, Any] | None, extra_secrets: tuple[str, ...]) -> str:
+    if not detail:
+        return ""
+    redacted = _redact_obj(dict(detail), extra_secrets)
+    text = json.dumps(redacted, ensure_ascii=False, separators=(",", ":"))
+    if len(text.encode("utf-8")) > 16000:
+        compact = {
+            "mode": redacted.get("mode"),
+            "duration_ms": redacted.get("duration_ms"),
+            "point_delta": redacted.get("point_delta"),
+            "token_status": redacted.get("token_status"),
+            "sign_detail": redacted.get("sign_detail"),
+            "share_detail": redacted.get("share_detail"),
+            "steps": (redacted.get("steps") or [])[:12],
+        }
+        text = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))[:15000]
+    return text
 
 
 def _redact_obj(value: Any, extra_secrets: tuple[str, ...]) -> Any:
@@ -603,7 +664,12 @@ class TaskExecutor:
             )
             if not persisted:
                 raise _AccountDeletedDuringExecution("账号在续期期间已被销毁")
-            return {"token": new_token, "refreshToken": new_rt}
+            return {
+                "token": new_token,
+                "refreshToken": new_rt,
+                "expireAt": refreshed.get("expireAt"),
+                "refreshExpireAt": refreshed.get("refreshExpireAt"),
+            }
 
         return await asyncio.to_thread(_worker)
 
@@ -648,14 +714,15 @@ class TaskExecutor:
         continue_days: int | None,
         safe_summary: str,
         created_at: str,
+        detail_json: str = "",
     ) -> None:
         conn.execute(
             """
             INSERT INTO run_logs (
                 account_id, biz_date, trigger_source, status,
                 sign_ok, share_ok, point_before, point_after,
-                continue_days, summary, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                continue_days, summary, detail_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 account_id,
@@ -668,6 +735,7 @@ class TaskExecutor:
                 point_after,
                 continue_days,
                 safe_summary,
+                detail_json,
                 created_at,
             ),
         )
@@ -707,7 +775,7 @@ class TaskExecutor:
 
     async def status_check(self, account_id: str) -> dict[str, Any]:
         """
-        只读查验线上签到状态、积分、成长值与任务进度：
+        只读查验线上签到状态、Co客积分、能量体与签到任务进度：
         - 同一账号受 `asyncio.Lock` 保护，缓存 token 过期时自动续期并原子回写密文；
         - 绝不写 `last_success_date`，绝不写 `run_logs`，绝不发推送通知。
         """
@@ -727,6 +795,30 @@ class TaskExecutor:
             now_dt = self._now_dt()
             now_ts = now_dt.timestamp()
             biz_date = today_shanghai_str(self.clock)
+            started_mono = time.monotonic()
+            steps: list[dict[str, Any]] = []
+
+            def _record_step(
+                phase: str,
+                label: str,
+                ok: bool,
+                *,
+                duration_ms: int,
+                summary: str,
+                params: dict[str, Any] | None = None,
+            ) -> None:
+                steps.append(
+                    {
+                        "step": len(steps) + 1,
+                        "phase": phase,
+                        "label": label,
+                        "ok": ok,
+                        "duration_ms": max(0, int(duration_ms)),
+                        "timestamp": self._now_dt().strftime("%H:%M:%S"),
+                        "summary": redact_text(summary, extra_secrets=extra_secrets),
+                        "params": _redact_obj(params or {}, extra_secrets),
+                    }
+                )
 
             cached_token, refresh_tok, device_id, notify_cfg = self._decrypt_account_fields(
                 account_id, row
@@ -735,15 +827,20 @@ class TaskExecutor:
                 secrets, token=cached_token, refresh_token=refresh_tok, notify_cfg=notify_cfg
             )
 
+            token_expire_at = row.get("token_expire_at")
+            refresh_expire_at = row.get("refresh_expire_at")
+            device_masked = _mask_device_id(device_id)
             valid_cached = lynkco_login._cached_token_valid(
-                cached_token, row.get("token_expire_at"), now_ms=now_ts * 1000.0
+                cached_token, token_expire_at, now_ms=now_ts * 1000.0
             )
             used_cached = bool(valid_cached)
+            token_refreshed = False
             active_token = valid_cached
 
             if not active_token:
                 if not refresh_tok or not device_id:
                     raise ServiceError(401, "auth_invalid", "缺少有效凭据，请重新登录")
+                t_ref = time.monotonic()
                 try:
                     refreshed = await self._refresh_and_persist(
                         account_id, refresh_tok, device_id, secrets=secrets
@@ -756,11 +853,39 @@ class TaskExecutor:
                         raise ServiceError(502, "gateway_error", safe_msg) from None
                     raise ServiceError(401, "auth_invalid", safe_msg) from None
                 active_token = refreshed["token"]
+                token_refreshed = True
+                token_expire_at = refreshed.get("expireAt") or token_expire_at
+                refresh_expire_at = refreshed.get("refreshExpireAt") or refresh_expire_at
                 extra_secrets = _collect_account_secrets(
                     secrets,
                     token=active_token,
                     refresh_token=refreshed["refreshToken"],
                     notify_cfg=notify_cfg,
+                )
+                _record_step(
+                    "AUTH",
+                    "Access Token 静默续期并落库",
+                    True,
+                    duration_ms=int((time.monotonic() - t_ref) * 1000),
+                    summary="缓存 Token 已过期，已通过 refreshToken 轮换新凭据并加密保存",
+                    params={
+                        "token_source": "refreshed",
+                        "device_id": device_masked,
+                        "token_expires_in_sec": _expires_in_sec(token_expire_at, now_ts),
+                    },
+                )
+            else:
+                _record_step(
+                    "AUTH",
+                    "凭据缓存校验",
+                    True,
+                    duration_ms=0,
+                    summary="命中本地加密缓存 Access Token，跳过刷新请求",
+                    params={
+                        "token_source": "cache",
+                        "device_id": device_masked,
+                        "token_expires_in_sec": _expires_in_sec(token_expire_at, now_ts),
+                    },
                 )
 
             async def _fetch_status(tok: str) -> dict[str, Any]:
@@ -773,6 +898,7 @@ class TaskExecutor:
                     )
                 )
 
+            t_fetch = time.monotonic()
             try:
                 status_res = await _fetch_status(active_token)
             except Exception as exc:
@@ -780,6 +906,7 @@ class TaskExecutor:
                 if err_kind == "gateway_error":
                     raise ServiceError(502, "gateway_error", safe_msg) from None
                 raise ServiceError(401, "auth_invalid", safe_msg) from None
+            fetch_ms = int((time.monotonic() - t_fetch) * 1000)
 
             for key in ("energy", "day_info"):
                 err_kind, safe_msg = _classify_payload_dict(status_res.get(key), extra_secrets)
@@ -787,6 +914,7 @@ class TaskExecutor:
                     raise ServiceError(502, "gateway_error", safe_msg)
                 if err_kind == "per_user_auth_invalid":
                     if used_cached and refresh_tok and device_id:
+                        t_ref2 = time.monotonic()
                         try:
                             refreshed = await self._refresh_and_persist(
                                 account_id, refresh_tok, device_id, secrets=secrets
@@ -799,12 +927,24 @@ class TaskExecutor:
                                 raise ServiceError(502, "gateway_error", r_msg) from None
                             raise ServiceError(401, "auth_invalid", r_msg) from None
                         active_token = refreshed["token"]
+                        token_refreshed = True
+                        token_expire_at = refreshed.get("expireAt") or token_expire_at
+                        refresh_expire_at = refreshed.get("refreshExpireAt") or refresh_expire_at
                         extra_secrets = _collect_account_secrets(
                             secrets,
                             token=active_token,
                             refresh_token=refreshed["refreshToken"],
                             notify_cfg=notify_cfg,
                         )
+                        _record_step(
+                            "AUTH",
+                            "缓存 Token 失效，自动强刷重试",
+                            True,
+                            duration_ms=int((time.monotonic() - t_ref2) * 1000),
+                            summary="上游返回鉴权失效，已强制刷新并回写新 Token",
+                            params={"token_source": "refreshed_after_retry", "device_id": device_masked},
+                        )
+                        t_fetch2 = time.monotonic()
                         try:
                             status_res = await _fetch_status(active_token)
                         except Exception as exc:
@@ -812,6 +952,7 @@ class TaskExecutor:
                             if s_kind == "gateway_error":
                                 raise ServiceError(502, "gateway_error", s_msg) from None
                             raise ServiceError(401, "auth_invalid", s_msg) from None
+                        fetch_ms = int((time.monotonic() - t_fetch2) * 1000)
                         for recheck_key in ("energy", "day_info"):
                             rk, rm = _classify_payload_dict(
                                 status_res.get(recheck_key), extra_secrets
@@ -823,23 +964,102 @@ class TaskExecutor:
                         break
                     raise ServiceError(401, "auth_invalid", safe_msg)
 
-            point = _extract_point(status_res.get("energy") or {})
-            growth_level, growth_value = _extract_growth(status_res.get("growth") or {})
-            continue_data = (status_res.get("continue_info") or {}).get("data") or {}
+            safe_status = _redact_obj(status_res, extra_secrets)
+            energy_obj = safe_status.get("energy") or {}
+            day_obj = safe_status.get("day_info") or {}
+            continue_obj = safe_status.get("continue_info") or {}
+            growth_obj = safe_status.get("growth") or {}
+
+            point = redact_text(_extract_point(energy_obj), extra_secrets=extra_secrets)
+            growth_level, growth_value = _extract_growth(growth_obj)
+            growth_level = redact_text(growth_level, extra_secrets=extra_secrets)
+            growth_value = redact_text(growth_value, extra_secrets=extra_secrets)
+            continue_data = continue_obj.get("data") or {}
             continue_days = _safe_int(continue_data.get("continueDays"))
             sign_card_number = _safe_int(continue_data.get("signCardNumber"))
-            tasks = _redact_obj(_extract_tasks(status_res.get("tasks") or {}), extra_secrets)
+            tasks = _redact_obj(_extract_tasks(safe_status.get("tasks") or {}), extra_secrets)
+            already_signed = bool(safe_status.get("already_signed"))
+            day_data = day_obj.get("data") if isinstance(day_obj, Mapping) else {}
+            sign_status_raw = (day_data or {}).get("signStatus")
+
+            completed_tasks = sum(
+                1
+                for t in (tasks or [])
+                if isinstance(t, Mapping)
+                and format_task_progress(str(t.get("name") or ""), str(t.get("process") or ""))[1]
+            )
+            _record_step(
+                "POINTS",
+                "查询当前 Co客积分",
+                _is_response_ok(energy_obj) if isinstance(energy_obj, Mapping) else False,
+                duration_ms=max(1, fetch_ms // 4),
+                summary=f"当前账户 Co客积分：{point}",
+                params={"co_points": point, "code": str(energy_obj.get("code") or "")},
+            )
+            _record_step(
+                "SIGN",
+                "查询今日签到状态",
+                _is_response_ok(day_obj) if isinstance(day_obj, Mapping) else False,
+                duration_ms=max(1, fetch_ms // 4),
+                summary="今日已完成签到" if already_signed else "今日尚未签到",
+                params={
+                    "biz_date": biz_date,
+                    "already_signed": already_signed,
+                    "sign_status": sign_status_raw,
+                    "code": str(day_obj.get("code") or ""),
+                },
+            )
+            _record_step(
+                "STREAK",
+                "查询连续签到与补签卡",
+                _is_response_ok(continue_obj) if isinstance(continue_obj, Mapping) else False,
+                duration_ms=max(1, fetch_ms // 4),
+                summary=f"连续签到 {continue_days if continue_days is not None else '--'} 天，补签卡 {sign_card_number if sign_card_number is not None else '--'} 张",
+                params={"continue_days": continue_days, "sign_card_number": sign_card_number},
+            )
+            _record_step(
+                "ENERGY",
+                "查询能量体与签到任务进度",
+                True,
+                duration_ms=max(1, fetch_ms - 3 * (fetch_ms // 4)),
+                summary=f"能量体 {growth_value}（{growth_level}），签到任务 {completed_tasks}/{len(tasks or [])} 已达成",
+                params={
+                    "energy": growth_value,
+                    "energy_level": growth_level,
+                    "tasks_total": len(tasks or []),
+                    "tasks_completed": completed_tasks,
+                },
+            )
+
+            total_ms = int((time.monotonic() - started_mono) * 1000)
+            token_status = {
+                "source": "refreshed" if token_refreshed else "cache",
+                "refreshed": token_refreshed,
+                "token_expires_in_sec": _expires_in_sec(token_expire_at, now_ts),
+                "refresh_expires_in_sec": _expires_in_sec(refresh_expire_at, now_ts),
+                "device_id_masked": device_masked,
+            }
 
             return {
+                "mode": "status_check",
                 "account_id": account_id,
                 "biz_date": biz_date,
-                "already_signed": bool(status_res.get("already_signed")),
-                "point": redact_text(point, extra_secrets=extra_secrets),
-                "growth_level": redact_text(growth_level, extra_secrets=extra_secrets),
-                "growth_value": redact_text(growth_value, extra_secrets=extra_secrets),
+                "checked_at": self._now_dt().isoformat(),
+                "duration_ms": total_ms,
+                "already_signed": already_signed,
+                "point": point,
+                "growth_level": growth_level,
+                "growth_value": growth_value,
                 "continue_days": continue_days,
                 "sign_card_number": sign_card_number,
                 "tasks": tasks,
+                "token_status": token_status,
+                "day_info": {
+                    "sign_status": sign_status_raw,
+                    "code": str(day_obj.get("code") or ""),
+                    "message": redact_text(str(day_obj.get("message") or ""), extra_secrets=extra_secrets),
+                },
+                "steps": steps,
             }
 
     async def execute_account(
@@ -915,11 +1135,68 @@ class TaskExecutor:
             prev_retry_date = str(row.get("retry_date") or "")
             retries_exhausted = (trigger_source == "retry") or (prev_retry_date == biz_date)
 
+            started_mono = time.monotonic()
+            token_expire_at = row.get("token_expire_at")
+            refresh_expire_at = row.get("refresh_expire_at")
+            device_masked = _mask_device_id(device_id)
+            token_refreshed = False
+            steps: list[dict[str, Any]] = []
+
+            def _record_exec_step(
+                phase: str,
+                label: str,
+                ok: bool,
+                *,
+                duration_ms: int,
+                summary: str,
+                params: dict[str, Any] | None = None,
+            ) -> None:
+                steps.append(
+                    {
+                        "step": len(steps) + 1,
+                        "phase": phase,
+                        "label": label,
+                        "ok": ok,
+                        "duration_ms": max(0, int(duration_ms)),
+                        "timestamp": self._now_dt().strftime("%H:%M:%S"),
+                        "summary": redact_text(summary, extra_secrets=extra_secrets),
+                        "params": _redact_obj(params or {}, extra_secrets),
+                    }
+                )
+
+            def _build_token_status() -> dict[str, Any]:
+                return {
+                    "source": "refreshed" if token_refreshed else "cache",
+                    "refreshed": token_refreshed,
+                    "token_expires_in_sec": _expires_in_sec(token_expire_at, float(now_ts)),
+                    "refresh_expires_in_sec": _expires_in_sec(refresh_expire_at, float(now_ts)),
+                    "device_id_masked": device_masked,
+                }
+
             async def _handle_auth_invalid(raw_reason: str) -> ExecutionOutcome:
                 safe_reason = redact_text(raw_reason, extra_secrets=extra_secrets)[:300]
                 already_notified = int(row.get("auth_invalid_notified") or 0) == 1
                 notified_flag = 1
                 summary = redact_text(f"登录态失效: {safe_reason}", extra_secrets=extra_secrets)
+                _record_exec_step(
+                    "ERROR",
+                    "鉴权失效拦截",
+                    False,
+                    duration_ms=int((time.monotonic() - started_mono) * 1000),
+                    summary=summary,
+                    params={"outcome_kind": "auth_invalid", "reason": safe_reason},
+                )
+                tok_status = _build_token_status()
+                total_ms = int((time.monotonic() - started_mono) * 1000)
+                detail_payload = {
+                    "mode": "run_now",
+                    "trigger_source": trigger_source,
+                    "outcome_kind": "auth_invalid",
+                    "duration_ms": total_ms,
+                    "token_status": tok_status,
+                    "steps": steps,
+                }
+                detail_str = _serialize_detail_json(detail_payload, extra_secrets)
 
                 with self.db.transaction() as conn:
                     cur = conn.execute(
@@ -951,6 +1228,7 @@ class TaskExecutor:
                         continue_days=_safe_int(row.get("last_continue_days")),
                         safe_summary=summary,
                         created_at=now_iso,
+                        detail_json=detail_str,
                     )
 
                 notify_res: dict[str, Any] | None = None
@@ -963,7 +1241,7 @@ class TaskExecutor:
                         f"- 处理建议：请访问网页控制台重新完成短信验证或导入最新迁移 JSON。"
                     )
                     notify_res = await self._send_account_notify(
-                        "领克签到 · 登录态失效告警",
+                        "轻云签 · 登录态失效告警",
                         body,
                         notify_cfg,
                         level="timeSensitive",
@@ -982,6 +1260,11 @@ class TaskExecutor:
                     summary=summary,
                     biz_date=biz_date,
                     notify_result=notify_res,
+                    executed_at=now_iso,
+                    duration_ms=total_ms,
+                    token_status=tok_status,
+                    energy_delay_sec=int(energy_delay),
+                    steps=steps,
                 )
 
             async def _handle_retryable_failure(
@@ -998,6 +1281,12 @@ class TaskExecutor:
                 safe_summary: str,
                 report_title: str,
                 report_body: str,
+                sign_detail: dict[str, Any] | None = None,
+                share_detail: dict[str, Any] | None = None,
+                sign_card_number: int | None = None,
+                tasks_before: list[dict[str, Any]] | None = None,
+                tasks_after: list[dict[str, Any]] | None = None,
+                already_signed_flag: bool = False,
             ) -> ExecutionOutcome:
                 if retries_exhausted:
                     new_retry_after = None
@@ -1005,6 +1294,26 @@ class TaskExecutor:
                 else:
                     new_retry_after = now_ts + _RETRY_DELAY_SEC
                     new_retry_date = biz_date
+
+                tok_status = _build_token_status()
+                total_ms = int((time.monotonic() - started_mono) * 1000)
+                pt_delta = _compute_point_delta(point_before, point_after)
+                detail_payload = {
+                    "mode": "run_now",
+                    "trigger_source": trigger_source,
+                    "outcome_kind": outcome_kind,
+                    "duration_ms": total_ms,
+                    "already_signed": already_signed_flag,
+                    "point_delta": pt_delta,
+                    "sign_card_number": sign_card_number,
+                    "energy_delay_sec": int(energy_delay),
+                    "token_status": tok_status,
+                    "sign_detail": sign_detail,
+                    "share_detail": share_detail,
+                    "tasks_after": tasks_after,
+                    "steps": steps,
+                }
+                detail_str = _serialize_detail_json(detail_payload, extra_secrets)
 
                 with self.db.transaction() as conn:
                     cur = conn.execute(
@@ -1052,6 +1361,7 @@ class TaskExecutor:
                         continue_days=continue_days,
                         safe_summary=safe_summary,
                         created_at=now_iso,
+                        detail_json=detail_str,
                     )
 
                 if retries_exhausted:
@@ -1077,11 +1387,32 @@ class TaskExecutor:
                     summary=safe_summary,
                     biz_date=biz_date,
                     notify_result=notify_res,
+                    executed_at=now_iso,
+                    duration_ms=total_ms,
+                    already_signed=already_signed_flag,
+                    point_delta=pt_delta,
+                    sign_card_number=sign_card_number,
+                    token_status=tok_status,
+                    sign_detail=sign_detail,
+                    share_detail=share_detail,
+                    energy_delay_sec=int(energy_delay),
+                    tasks_before=tasks_before,
+                    tasks_after=tasks_after,
+                    steps=steps,
+                    report_markdown=report_body,
                 )
 
             async def _handle_gateway_error(raw_err: str) -> ExecutionOutcome:
                 safe_err = redact_text(raw_err, extra_secrets=extra_secrets)[:300]
                 summary = redact_text(f"网关/网络异常: {safe_err}", extra_secrets=extra_secrets)
+                _record_exec_step(
+                    "ERROR",
+                    "上游网关或网络异常",
+                    False,
+                    duration_ms=int((time.monotonic() - started_mono) * 1000),
+                    summary=summary,
+                    params={"outcome_kind": "gateway_error", "detail": safe_err},
+                )
                 body = (
                     f"### 每日任务执行异常\n"
                     f"- 业务日期：{biz_date}\n"
@@ -1099,13 +1430,13 @@ class TaskExecutor:
                     growth_level=str(row.get("last_growth_level") or "?"),
                     growth_value=str(row.get("last_growth_value") or "?"),
                     safe_summary=summary,
-                    report_title="领克App · 每日任务异常",
+                    report_title="轻云签 · 每日任务异常",
                     report_body=body,
                 )
 
             # 1. 解析可用 token：优先有效缓存（剩余 > 60s），否则先刷新并原子落库
             valid_cached = lynkco_login._cached_token_valid(
-                cached_token, row.get("token_expire_at"), now_ms=now_ts * 1000.0
+                cached_token, token_expire_at, now_ms=now_ts * 1000.0
             )
             used_cached_token = bool(valid_cached)
             active_token = valid_cached
@@ -1113,6 +1444,7 @@ class TaskExecutor:
             if not active_token:
                 if not refresh_tok or not device_id:
                     return await _handle_auth_invalid("缺少有效的 refreshToken 或 deviceId")
+                t_ref = time.monotonic()
                 try:
                     refreshed = await self._refresh_and_persist(
                         account_id, refresh_tok, device_id, secrets=secrets
@@ -1126,11 +1458,39 @@ class TaskExecutor:
                     return await _handle_auth_invalid(safe_msg)
                 active_token = refreshed["token"]
                 refresh_tok = refreshed["refreshToken"]
+                token_refreshed = True
+                token_expire_at = refreshed.get("expireAt") or token_expire_at
+                refresh_expire_at = refreshed.get("refreshExpireAt") or refresh_expire_at
                 extra_secrets = _collect_account_secrets(
                     secrets,
                     token=active_token,
                     refresh_token=refresh_tok,
                     notify_cfg=notify_cfg,
+                )
+                _record_exec_step(
+                    "AUTH",
+                    "Access Token 静默续期并落库",
+                    True,
+                    duration_ms=int((time.monotonic() - t_ref) * 1000),
+                    summary="缓存 Token 已过期，已通过 refreshToken 轮换新凭据并加密保存",
+                    params={
+                        "token_source": "refreshed",
+                        "device_id": device_masked,
+                        "token_expires_in_sec": _expires_in_sec(token_expire_at, float(now_ts)),
+                    },
+                )
+            else:
+                _record_exec_step(
+                    "AUTH",
+                    "凭据缓存校验",
+                    True,
+                    duration_ms=0,
+                    summary="命中本地加密缓存 Access Token，跳过刷新请求",
+                    params={
+                        "token_source": "cache",
+                        "device_id": device_masked,
+                        "token_expires_in_sec": _expires_in_sec(token_expire_at, float(now_ts)),
+                    },
                 )
 
             # 2. 在线程中执行同步协议任务
@@ -1149,11 +1509,13 @@ class TaskExecutor:
                     )
                 )
 
+            t_run = time.monotonic()
             try:
                 raw_result = await _run_sync_tasks(active_token)
             except Exception as exc:
                 err_kind, safe_msg = _classify_exception(exc, extra_secrets)
                 if err_kind == "per_user_auth_invalid" and used_cached_token and refresh_tok and device_id:
+                    t_r2 = time.monotonic()
                     try:
                         refreshed = await self._refresh_and_persist(
                             account_id, refresh_tok, device_id, secrets=secrets
@@ -1167,6 +1529,9 @@ class TaskExecutor:
                         return await _handle_auth_invalid(r_msg)
                     active_token = refreshed["token"]
                     refresh_tok = refreshed["refreshToken"]
+                    token_refreshed = True
+                    token_expire_at = refreshed.get("expireAt") or token_expire_at
+                    refresh_expire_at = refreshed.get("refreshExpireAt") or refresh_expire_at
                     extra_secrets = _collect_account_secrets(
                         secrets,
                         token=active_token,
@@ -1174,6 +1539,15 @@ class TaskExecutor:
                         notify_cfg=notify_cfg,
                     )
                     used_cached_token = False
+                    _record_exec_step(
+                        "AUTH",
+                        "缓存 Token 异常，已强刷重试",
+                        True,
+                        duration_ms=int((time.monotonic() - t_r2) * 1000),
+                        summary="首次执行鉴权失效，已完成 refreshToken 强刷",
+                        params={"token_source": "refreshed_after_retry", "device_id": device_masked},
+                    )
+                    t_run = time.monotonic()
                     try:
                         raw_result = await _run_sync_tasks(active_token)
                     except Exception as retry_exc:
@@ -1195,6 +1569,7 @@ class TaskExecutor:
 
             if payload_err_kind == "per_user_auth_invalid":
                 if used_cached_token and refresh_tok and device_id:
+                    t_r3 = time.monotonic()
                     try:
                         refreshed = await self._refresh_and_persist(
                             account_id, refresh_tok, device_id, secrets=secrets
@@ -1208,6 +1583,9 @@ class TaskExecutor:
                         return await _handle_auth_invalid(r_msg)
                     active_token = refreshed["token"]
                     refresh_tok = refreshed["refreshToken"]
+                    token_refreshed = True
+                    token_expire_at = refreshed.get("expireAt") or token_expire_at
+                    refresh_expire_at = refreshed.get("refreshExpireAt") or refresh_expire_at
                     extra_secrets = _collect_account_secrets(
                         secrets,
                         token=active_token,
@@ -1215,6 +1593,15 @@ class TaskExecutor:
                         notify_cfg=notify_cfg,
                     )
                     used_cached_token = False
+                    _record_exec_step(
+                        "AUTH",
+                        "业务鉴权返回失效，强刷重试",
+                        True,
+                        duration_ms=int((time.monotonic() - t_r3) * 1000),
+                        summary="HTTP 200 载荷提示鉴权失效，已刷新 Token 并重试",
+                        params={"token_source": "refreshed_after_payload_retry", "device_id": device_masked},
+                    )
+                    t_run = time.monotonic()
                     try:
                         raw_result = await _run_sync_tasks(active_token)
                     except Exception as retry_exc:
@@ -1231,6 +1618,8 @@ class TaskExecutor:
                         return await _handle_auth_invalid(payload_err_reason)
                 else:
                     return await _handle_auth_invalid(payload_err_reason)
+
+            run_ms = int((time.monotonic() - t_run) * 1000)
 
             # 4. 全面脱敏结果结构（覆盖 share_result["detail"]["message"] 等任意错误文本）
             safe_result = _redact_obj(raw_result, extra_secrets)
@@ -1260,13 +1649,132 @@ class TaskExecutor:
                 _extract_point(safe_result.get("energy_after") or {}),
                 extra_secrets=extra_secrets,
             )
+            point_delta = _compute_point_delta(point_before, point_after)
             continue_data = (safe_result.get("continue_info") or {}).get("data") or {}
             continue_days = _safe_int(continue_data.get("continueDays"))
+            sign_card_number = _safe_int(continue_data.get("signCardNumber"))
+            growth_before_level, growth_before_value = _extract_growth(
+                safe_result.get("growth_before") or {}
+            )
+            growth_before_level = redact_text(growth_before_level, extra_secrets=extra_secrets)
+            growth_before_value = redact_text(growth_before_value, extra_secrets=extra_secrets)
             growth_level, growth_value = _extract_growth(
                 safe_result.get("growth_after") or safe_result.get("growth_before") or {}
             )
             growth_level = redact_text(growth_level, extra_secrets=extra_secrets)
             growth_value = redact_text(growth_value, extra_secrets=extra_secrets)
+            growth_delta = _compute_point_delta(growth_before_value, growth_value)
+            tasks_before = _redact_obj(_extract_tasks(safe_result.get("tasks_before") or {}), extra_secrets)
+            tasks_after = _redact_obj(_extract_tasks(safe_result.get("tasks_after") or {}), extra_secrets)
+
+            sign_reward = None
+            sign_reward_points = None
+            sign_reward_card = None
+            sign_code = ""
+            sign_msg = ""
+            if isinstance(sign_res, Mapping):
+                sign_code = str(sign_res.get("code") or "")
+                sign_msg = redact_text(str(sign_res.get("message") or sign_res.get("msg") or ""), extra_secrets=extra_secrets)
+                s_data = sign_res.get("data")
+                if isinstance(s_data, Mapping):
+                    sign_reward = s_data.get("rewardEnergyNumber")
+                    sign_reward_points = s_data.get("rewardPointNumber")
+                    sign_reward_card = s_data.get("rewardSignCardNumber")
+
+            sign_detail = {
+                "already_signed": already_signed,
+                "ok": sign_ok,
+                "code": sign_code or ("already_signed" if already_signed else ""),
+                "reward_energy": sign_reward,
+                "reward_co_points": sign_reward_points,
+                "reward_sign_card": sign_reward_card,
+                "message": "今日已完成签到（跳过重复提交）" if already_signed else (sign_msg or ("签到成功" if sign_ok else "签到未成功")),
+            }
+
+            share_article_title = ""
+            share_article_id = ""
+            share_content_type = ""
+            share_msg = ""
+            if isinstance(share_res, Mapping):
+                top_title = str(share_res.get("articleTitle") or "").strip()
+                top_id = str(share_res.get("articleId") or "").strip()
+                if top_title:
+                    share_article_title = redact_text(top_title, extra_secrets=extra_secrets)[:80]
+                if top_id:
+                    share_article_id = redact_text(top_id, extra_secrets=extra_secrets)[:40]
+                article_obj = share_res.get("article")
+                if isinstance(article_obj, Mapping):
+                    if not share_article_title:
+                        share_article_title = redact_text(str(article_obj.get("title") or ""), extra_secrets=extra_secrets)[:80]
+                    share_content_type = str(article_obj.get("contentType") or "")
+                detail_obj = share_res.get("detail")
+                if isinstance(detail_obj, Mapping):
+                    share_msg = redact_text(str(detail_obj.get("message") or detail_obj.get("msg") or ""), extra_secrets=extra_secrets)
+                if not share_msg:
+                    share_msg = "分享上报成功" if share_ok else "分享上报失败"
+            share_detail = {
+                "enabled": do_share_enabled,
+                "ok": share_ok,
+                "article_id": share_article_id,
+                "article_title": share_article_title,
+                "content_type": share_content_type,
+                "message": "未开启自动分享任务" if not do_share_enabled else share_msg,
+            }
+
+            _record_exec_step(
+                "PRECHECK",
+                "执行前状态探测",
+                True,
+                duration_ms=max(1, run_ms // 5),
+                summary=f"签到前 Co客积分 {point_before}，能量体 {growth_before_value}（{growth_before_level}），今日状态：{'已签到' if already_signed else '未签到'}",
+                params={
+                    "biz_date": biz_date,
+                    "co_points_before": point_before,
+                    "energy_before": growth_before_value,
+                    "energy_level_before": growth_before_level,
+                    "already_signed": already_signed,
+                    "trigger_source": trigger_source,
+                },
+            )
+            _record_exec_step(
+                "SIGN",
+                "每日签到执行",
+                sign_ok,
+                duration_ms=max(1, run_ms // 5),
+                summary=sign_detail["message"],
+                params=sign_detail,
+            )
+            _record_exec_step(
+                "SHARE",
+                "广场帖子分享任务",
+                True if share_ok is None else bool(share_ok),
+                duration_ms=max(1, run_ms // 5),
+                summary=(
+                    f"已分享「{share_article_title}」" if (share_ok and share_article_title) else share_detail["message"]
+                ),
+                params=share_detail,
+            )
+            delta_text = f"（+{point_delta}）" if (point_delta is not None and point_delta > 0) else (f"（{point_delta}）" if point_delta is not None else "")
+            energy_delta_text = f"（+{growth_delta}）" if (growth_delta is not None and growth_delta > 0) else (f"（{growth_delta}）" if growth_delta is not None else "")
+            _record_exec_step(
+                "POSTCHECK",
+                f"Co客积分与能量体复查（延迟 {int(energy_delay)}s）",
+                True,
+                duration_ms=max(1, run_ms - 3 * (run_ms // 5)),
+                summary=f"Co客积分 {point_before} → {point_after}{delta_text}，能量体 {growth_before_value} → {growth_value}{energy_delta_text}（{growth_level}），连签 {continue_days if continue_days is not None else '--'} 天",
+                params={
+                    "co_points_before": point_before,
+                    "co_points_after": point_after,
+                    "co_points_delta": point_delta,
+                    "energy_before": growth_before_value,
+                    "energy_after": growth_value,
+                    "energy_delta": growth_delta,
+                    "energy_level": growth_level,
+                    "continue_days": continue_days,
+                    "sign_card_number": sign_card_number,
+                    "energy_delay_sec": int(energy_delay),
+                },
+            )
 
             markdown_body = redact_text(
                 build_markdown_report(safe_result), extra_secrets=extra_secrets
@@ -1278,9 +1786,33 @@ class TaskExecutor:
                 sign_desc = "今日已签" if already_signed else "签到成功"
                 share_desc = "未启用分享" if share_ok is None else "分享成功"
                 summary = redact_text(
-                    f"{sign_desc}，{share_desc}，积分 {point_before}->{point_after}",
+                    f"{sign_desc}，{share_desc}，Co客积分 {point_before}->{point_after}，能量体 {growth_before_value}->{growth_value}",
                     extra_secrets=extra_secrets,
                 )
+
+                tok_status = _build_token_status()
+                total_ms = int((time.monotonic() - started_mono) * 1000)
+                detail_payload = {
+                    "mode": "run_now",
+                    "trigger_source": trigger_source,
+                    "outcome_kind": outcome_kind,
+                    "duration_ms": total_ms,
+                    "already_signed": already_signed,
+                    "point_delta": point_delta,
+                    "growth_before_value": growth_before_value,
+                    "growth_value": growth_value,
+                    "growth_delta": growth_delta,
+                    "growth_level": growth_level,
+                    "sign_card_number": sign_card_number,
+                    "energy_delay_sec": int(energy_delay),
+                    "token_status": tok_status,
+                    "sign_detail": sign_detail,
+                    "share_detail": share_detail,
+                    "tasks_after": tasks_after,
+                    "steps": steps,
+                }
+                detail_str = _serialize_detail_json(detail_payload, extra_secrets)
+                inserted_log_id: int | None = None
 
                 with self.db.transaction() as conn:
                     cur = conn.execute(
@@ -1330,15 +1862,46 @@ class TaskExecutor:
                         continue_days=continue_days,
                         safe_summary=summary,
                         created_at=now_iso,
+                        detail_json=detail_str,
                     )
+                    last_row = conn.execute(
+                        "SELECT id FROM run_logs WHERE account_id = ? ORDER BY id DESC LIMIT 1",
+                        (account_id,),
+                    ).fetchone()
+                    if last_row is not None:
+                        inserted_log_id = int(last_row["id"])
 
                 notify_res = await self._send_account_notify(
-                    "领克App · 每日任务",
+                    "轻云签 · 每日任务",
                     markdown_body,
                     notify_cfg,
                     level="active",
                     extra_secrets=extra_secrets,
                 )
+                sent_ch = [
+                    ch
+                    for ch, info in (notify_res or {}).items()
+                    if isinstance(info, Mapping) and not info.get("skipped")
+                ]
+                _record_exec_step(
+                    "NOTIFY",
+                    "多渠道结果推送",
+                    True,
+                    duration_ms=0,
+                    summary=f"已发送至：{', '.join(sent_ch)}" if sent_ch else "未配置或跳过通知推送",
+                    params={"channels": notify_res or {}},
+                )
+                total_ms = int((time.monotonic() - started_mono) * 1000)
+                detail_payload["duration_ms"] = total_ms
+                detail_payload["notify_result"] = notify_res
+                detail_payload["steps"] = steps
+                if inserted_log_id is not None:
+                    updated_detail = _serialize_detail_json(detail_payload, extra_secrets)
+                    with self.db.transaction() as conn:
+                        conn.execute(
+                            "UPDATE run_logs SET detail_json = ? WHERE id = ? AND account_id = ?",
+                            (updated_detail, inserted_log_id, account_id),
+                        )
 
                 return ExecutionOutcome(
                     outcome_kind=outcome_kind,
@@ -1352,6 +1915,21 @@ class TaskExecutor:
                     summary=summary,
                     biz_date=biz_date,
                     notify_result=notify_res,
+                    executed_at=now_iso,
+                    duration_ms=total_ms,
+                    already_signed=already_signed,
+                    point_delta=point_delta,
+                    growth_before_value=growth_before_value,
+                    growth_delta=growth_delta,
+                    sign_card_number=sign_card_number,
+                    token_status=tok_status,
+                    sign_detail=sign_detail,
+                    share_detail=share_detail,
+                    energy_delay_sec=int(energy_delay),
+                    tasks_before=tasks_before,
+                    tasks_after=tasks_after,
+                    steps=steps,
+                    report_markdown=markdown_body,
                 )
 
             # 部分失败（如签到成功但分享失败，或非鉴权类业务失败）
@@ -1383,6 +1961,12 @@ class TaskExecutor:
                 growth_level=growth_level,
                 growth_value=growth_value,
                 safe_summary=summary,
-                report_title="领克App · 每日任务（部分失败）",
+                report_title="轻云签 · 每日任务（部分失败）",
                 report_body=markdown_body,
+                sign_detail=sign_detail,
+                share_detail=share_detail,
+                sign_card_number=sign_card_number,
+                tasks_before=tasks_before,
+                tasks_after=tasks_after,
+                already_signed_flag=already_signed,
             )

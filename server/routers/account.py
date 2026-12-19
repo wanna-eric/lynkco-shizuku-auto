@@ -14,6 +14,7 @@ from server.models import (
     LegalAcceptRequest,
     PasswordConfirmRequest,
     RebindJsonRequest,
+    RedeemCodeRequest,
 )
 from server.routers import (
     clear_user_session_cookie,
@@ -25,6 +26,42 @@ from server.routers import (
 from server.services.errors import ServiceError
 
 router = APIRouter(prefix="/api/account", tags=["account"])
+
+
+def _build_cooldowns(app_state: Any, account_id: str, *, now_ts: float | None = None) -> dict[str, Any]:
+    ts = float(now_shanghai(app_state.clock).timestamp()) if now_ts is None else float(now_ts)
+    cooldown_sec = int(app_state.config.manual_cooldown_sec)
+    today_cst = today_shanghai_str(app_state.clock)
+    daily_limit = int(app_state.config.manual_daily_limit)
+    daily_used = app_state.limiter.get_hit_count(
+        f"manual_daily:run_now:{today_cst}:{account_id}",
+        window_sec=86400,
+        now_ts=ts,
+    )
+    return {
+        "status_check_retry_after": app_state.limiter.get_retry_after(
+            f"manual_cd:status_check:{account_id}",
+            limit=1,
+            window_sec=cooldown_sec,
+            now_ts=ts,
+        ),
+        "run_now_retry_after": app_state.limiter.get_retry_after(
+            f"manual_cd:run_now:{account_id}",
+            limit=1,
+            window_sec=cooldown_sec,
+            now_ts=ts,
+        ),
+        "test_notify_retry_after": app_state.limiter.get_retry_after(
+            f"manual_cd:test_notify:{account_id}",
+            limit=1,
+            window_sec=cooldown_sec,
+            now_ts=ts,
+        ),
+        "manual_cooldown_sec": cooldown_sec,
+        "manual_daily_used": daily_used,
+        "manual_daily_limit": daily_limit,
+        "server_now_ts": int(ts),
+    }
 
 
 def _enforce_manual_cooldown(
@@ -48,7 +85,12 @@ def _enforce_manual_cooldown(
                 429,
                 "manual_cooldown",
                 f"{message}（请在 {retry_after} 秒后再试）",
-                detail={"retry_after": retry_after},
+                detail={
+                    "retry_after": retry_after,
+                    "action": action,
+                    "cooldown_sec": cooldown_sec,
+                    "server_now_ts": int(now_ts),
+                },
             )
     return now_ts
 
@@ -58,8 +100,12 @@ def get_me(
     request: Request,
     account: dict[str, Any] = Depends(require_user_any_legal),
 ) -> dict[str, Any]:
-    """返回当前用户脱敏仪表盘摘要（含 legal_reconsent_required 标识）。"""
-    return request.app.state.account_svc.get_account_summary(str(account["id"]))
+    """返回当前用户脱敏仪表盘摘要（含实时冷却余量与套餐有效期）。"""
+    st = request.app.state
+    account_id = str(account["id"])
+    summary = st.account_svc.get_account_summary(account_id)
+    summary["cooldowns"] = _build_cooldowns(st, account_id)
+    return summary
 
 
 @router.post("/legal/accept")
@@ -131,7 +177,15 @@ async def test_notify(
         message="测试推送冷却中",
     )
     http_sess = get_http_session(request)
-    return await asyncio.to_thread(st.account_svc.test_notify, account_id, session=http_sess)
+    res = await asyncio.to_thread(st.account_svc.test_notify, account_id, session=http_sess)
+    cds = _build_cooldowns(st, account_id)
+    res["cooldown"] = {
+        "action": "test_notify",
+        "cooldown_sec": cds["manual_cooldown_sec"],
+        "retry_after_sec": cds["test_notify_retry_after"],
+        "server_now_ts": cds["server_now_ts"],
+    }
+    return res
 
 
 @router.post("/status-check")
@@ -139,7 +193,7 @@ async def status_check(
     request: Request,
     account: dict[str, Any] = Depends(require_user_latest_legal),
 ) -> dict[str, Any]:
-    """只读查验线上签到状态与积分（不写防重锁、不发推送，受冷却限制）。"""
+    """只读查验线上签到状态、Co客积分、能量体、签到任务与分步诊断日志（不写防重锁、不发推送，受冷却限制）。"""
     st = request.app.state
     account_id = str(account["id"])
     _enforce_manual_cooldown(
@@ -148,7 +202,15 @@ async def status_check(
         account_id=account_id,
         message="状态查询冷却中",
     )
-    return await st.executor.status_check(account_id)
+    res = await st.executor.status_check(account_id)
+    cds = _build_cooldowns(st, account_id)
+    res["cooldown"] = {
+        "action": "status_check",
+        "cooldown_sec": cds["manual_cooldown_sec"],
+        "retry_after_sec": cds["status_check_retry_after"],
+        "server_now_ts": cds["server_now_ts"],
+    }
+    return res
 
 
 @router.post("/run-now")
@@ -156,7 +218,7 @@ async def run_now(
     request: Request,
     account: dict[str, Any] = Depends(require_user_latest_legal),
 ) -> dict[str, Any]:
-    """手动立即执行一次每日签到与分享（受冷却与北京时间自然日上限限制）。"""
+    """手动立即执行一次每日签到与分享（返回全量脱敏参数、步骤日志与冷却余量）。"""
     st = request.app.state
     account_id = str(account["id"])
     acct_status = str(account.get("status") or "")
@@ -186,7 +248,7 @@ async def run_now(
             429,
             "manual_daily_limit_exceeded",
             f"今日手动执行次数已达上限（{daily_limit} 次/天），请明日再试",
-            detail={"retry_after": retry_after},
+            detail={"retry_after": retry_after, "server_now_ts": int(now_ts)},
         )
 
     outcome = await st.executor.execute_account(
@@ -194,19 +256,72 @@ async def run_now(
         trigger_source="manual",
         force=True,
     )
+    cds = _build_cooldowns(st, account_id)
     return {
+        "mode": "run_now",
         "outcome_kind": outcome.outcome_kind,
         "sign_ok": outcome.sign_ok,
         "share_ok": outcome.share_ok,
+        "already_signed": outcome.already_signed,
         "point_before": outcome.point_before,
         "point_after": outcome.point_after,
+        "point_delta": outcome.point_delta,
         "continue_days": outcome.continue_days,
+        "sign_card_number": outcome.sign_card_number,
         "growth_level": outcome.growth_level,
         "growth_value": outcome.growth_value,
+        "growth_before_value": outcome.growth_before_value,
+        "growth_delta": outcome.growth_delta,
         "summary": outcome.summary,
         "biz_date": outcome.biz_date,
+        "executed_at": outcome.executed_at,
+        "duration_ms": outcome.duration_ms,
+        "energy_delay_sec": outcome.energy_delay_sec,
+        "token_status": outcome.token_status,
+        "sign_detail": outcome.sign_detail,
+        "share_detail": outcome.share_detail,
+        "tasks_before": outcome.tasks_before,
+        "tasks_after": outcome.tasks_after,
+        "steps": outcome.steps or [],
+        "report_markdown": outcome.report_markdown,
         "notify_result": outcome.notify_result,
+        "cooldown": {
+            "action": "run_now",
+            "cooldown_sec": cds["manual_cooldown_sec"],
+            "retry_after_sec": cds["run_now_retry_after"],
+            "daily_used": cds["manual_daily_used"],
+            "daily_limit": cds["manual_daily_limit"],
+            "server_now_ts": cds["server_now_ts"],
+        },
     }
+
+
+@router.post("/redeem-code")
+def redeem_code(
+    req: RedeemCodeRequest,
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_latest_legal),
+) -> dict[str, Any]:
+    """已登录用户兑换 20 位加密注册码进行套餐续费或顺延。"""
+    st = request.app.state
+    account_id = str(account["id"])
+    now_ts = float(now_shanghai(st.clock).timestamp())
+    allowed, retry_after = st.limiter.check_and_hit(
+        f"redeem_code:{account_id}",
+        limit=15,
+        window_sec=3600,
+        now_ts=now_ts,
+    )
+    if not allowed:
+        raise ServiceError(
+            429,
+            "rate_limited",
+            f"兑换操作过于频繁，请在 {retry_after} 秒后再试",
+            detail={"retry_after": retry_after, "server_now_ts": int(now_ts)},
+        )
+    res = st.account_svc.redeem_renewal_code(account_id, req.code)
+    res["account"]["cooldowns"] = _build_cooldowns(st, account_id)
+    return res
 
 
 @router.post("/clear-today-lock")

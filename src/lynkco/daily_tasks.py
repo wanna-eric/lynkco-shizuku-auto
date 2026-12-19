@@ -3,7 +3,7 @@
 领克 App 每日任务顶层编排入口：
 - `python -m src.lynkco.daily_tasks`             执行每日签到 + 分享 + 状态对比 + 通知推送
 - `python -m src.lynkco.daily_tasks --dry-run`   离线全量配置、状态机、通知与签名请求预览（严禁发起网络请求）
-- `python -m src.lynkco.daily_tasks --status-only` 仅校验续期与查询当前签到/积分状态（不执行写操作）
+- `python -m src.lynkco.daily_tasks --status-only` 仅校验续期与查询当前签到/Co客积分/能量体状态（不执行写操作）
 """
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ from .sign import EP_SIGN_DAY_INFO, EP_SIGN_UPGRADE, LynkCoSignClient
 
 
 def get_my_energy(client: LynkCoSignClient) -> dict[str, Any]:
-    """查询当前账号能量体积分。"""
+    """查询当前账号 Co客积分（/app/energy/myEnergy）。"""
     return client.get_my_energy()
 
 
@@ -61,13 +61,14 @@ def run_daily_tasks(
     secrets: Mapping[str, str] | None = None,
     energy_delay: float | None = None,
 ) -> dict[str, Any]:
-    """编排执行『查积分 -> 查签到状态 -> 签到 -> 分享 -> 延迟后复查积分』完整流程。"""
+    """编排执行『查 Co客积分与能量体 -> 查签到状态 -> 签到 -> 分享 -> 延迟后复查』完整流程。"""
     result: dict[str, Any] = {}
     sign_client = LynkCoSignClient(
         token, session=session, device_id=device_id, secrets=secrets
     )
 
     result["energy_before"] = get_my_energy(sign_client)
+    result["growth_before"] = sign_client.get_growth()
 
     day_info = sign_client.get_sign_day_info()
     result["day_info"] = day_info
@@ -81,7 +82,6 @@ def run_daily_tasks(
         result["sign_result"] = sign_client.do_sign()
 
     result["continue_info"] = sign_client.get_continue_days()
-    result["growth_before"] = sign_client.get_growth()
     result["tasks_before"] = sign_client.get_task_list()
 
     if do_share:
@@ -116,7 +116,7 @@ def run_status_only(
     secrets: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """
-    只读状态查验模式：仅校验凭据续期并查询当前签到状态、积分、成长值与任务进度，
+    只读状态查验模式：仅校验凭据续期并查询当前签到状态、Co客积分、能量体与签到任务进度，
     绝不执行签到、分享写操作或推送通知。
     """
     active_token = token or load_token(session=session, state_path=state_path)
@@ -322,7 +322,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode_group.add_argument(
         "--status-only",
         action="store_true",
-        help="仅校验凭据续期与查询当前签到/积分状态，不执行签到与分享写操作",
+        help="仅校验凭据续期与查询当前签到/Co客积分/能量体状态，不执行签到与分享写操作",
     )
     parser.add_argument(
         "--strict",

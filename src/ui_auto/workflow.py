@@ -113,7 +113,7 @@ def build_ui_markdown_report(result: dict[str, Any]) -> str:
 
     metrics = result.get("metrics_after") or {}
     if metrics.get("co_points"):
-        lines.append(f"Co 积分：{metrics['co_points']}")
+        lines.append(f"Co客积分：{metrics['co_points']}")
     if metrics.get("energy"):
         lines.append(f"能量体：{metrics['energy']}")
 
@@ -402,7 +402,7 @@ class UIWorkflowRunner:
         *,
         screen_size: tuple[int, int] | None = None,
     ) -> dict[str, str]:
-        """从给定 XML 控件树只读提取可见屏幕内的 Co 积分与能量体数值（过滤 ViewPager 离屏缓存页）。"""
+        """从给定 XML 控件树只读提取可见屏幕内的 Co客积分与能量体数值（过滤 ViewPager 离屏缓存页）。"""
 
         def _is_on_screen(node: MatchedNode) -> bool:
             if not screen_size:
@@ -433,7 +433,7 @@ class UIWorkflowRunner:
         return metrics
 
     def _read_mine_metrics(self) -> dict[str, str]:
-        """在当前页面只读提取 Co 积分与能量体数值（未匹配时返回空 dict）。"""
+        """在当前页面只读提取 Co客积分与能量体数值（未匹配时返回空 dict）。"""
         xml_text = self.device.dump_hierarchy(compressed=False)
         return self._extract_mine_metrics_from_xml(xml_text)
 
@@ -448,7 +448,7 @@ class UIWorkflowRunner:
         max_refresh_attempts: int = 3,
     ) -> dict[str, str]:
         """
-        结算阶段返回「我的」页并执行下拉刷新，等待领克 App 延迟到账的 Co 积分与能量体更新后读取最终数值。
+        结算阶段返回「我的」页并执行下拉刷新，等待领克 App 延迟到账的 Co客积分与能量体更新后读取最终数值。
         仅作非致命结算采集：任意异常均记录日志并回退基线，不影响已完成的签到与分享结果。
         """
         base = dict(baseline or {})
@@ -549,7 +549,7 @@ class UIWorkflowRunner:
                 0.5,
                 0.78,
                 duration_ms=450,
-                reason=f"结算下拉刷新积分与能量体 ({pull}/{max_pulls})",
+                reason=f"结算下拉刷新 Co客积分与能量体 ({pull}/{max_pulls})",
             )
             if refresh_wait_sec > 0:
                 self.sleep(refresh_wait_sec)
@@ -557,7 +557,7 @@ class UIWorkflowRunner:
             cur = self._extract_mine_metrics_from_xml(refreshed_xml, screen_size=screen_size)
             latest.update(cur)
             logger.info(
-                "结算刷新第 {} 次读取：Co积分={} 能量体={}",
+                "结算刷新第 {} 次读取：Co客积分={} 能量体={}",
                 pull,
                 latest.get("co_points", "-"),
                 latest.get("energy", "-"),
@@ -578,7 +578,7 @@ class UIWorkflowRunner:
                 )
                 no_base_stabilized = not base_co and not base_en and bool(cur_co or cur_en)
                 if same_as_prev and (all_tracked_changed or no_base_stabilized):
-                    logger.info("结算刷新：积分与能量体均已更新并连续两次稳定，提前结束刷新")
+                    logger.info("结算刷新：Co客积分与能量体均已更新并连续两次稳定，提前结束刷新")
                     break
             prev_metrics = dict(latest)
 
@@ -1155,7 +1155,7 @@ class UIWorkflowRunner:
                     expect_reward=expect_reward,
                 )
             except Exception as exc:
-                logger.warning("结算刷新积分/能量体异常（不影响主任务结果，保留基线）: {}", exc)
+                logger.warning("结算刷新 Co客积分/能量体异常（不影响主任务结果，保留基线）: {}", exc)
                 result["metrics_after"] = baseline_metrics
             result["status"] = "success"
         except DeviceUnlockFailedError as exc:

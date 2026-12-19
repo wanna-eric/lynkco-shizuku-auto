@@ -3,18 +3,25 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta
 import hmac
-import secrets as std_secrets
+import math
 import sqlite3
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request, Response
 
-from server.config import now_shanghai, today_shanghai_str
+from server.config import SHANGHAI_TZ, now_shanghai, today_shanghai_str
+from server.invite_crypto import (
+    PLAN_LABELS,
+    format_invite_code,
+    normalize_invite_code,
+)
 from server.models import (
     AdminAccountPatchRequest,
+    AdminAlertChannelsUpdateRequest,
     AdminInviteCreateRequest,
+    AdminInviteInspectRequest,
     AdminInvitePatchRequest,
     AdminLoginRequest,
     AdminSecretsManualRequest,
@@ -35,7 +42,13 @@ router = APIRouter(prefix="/api/admin", tags=["admin"])
 _ADMIN_ACCOUNT_COLUMNS = (
     "id, display_label, login_type, mobile_verified, status, "
     "schedule_window, assigned_minute_of_day, last_success_date, "
-    "last_run_at, last_run_status, last_point, last_continue_days, created_at"
+    "last_run_at, last_run_status, last_point, last_growth_level, last_growth_value, "
+    "last_continue_days, plan_type, subscription_expires_at, created_at"
+)
+
+_INVITE_SELECT_COLUMNS = (
+    "id, code, note, max_uses, used_count, expires_at, enabled, "
+    "plan_type, duration_days, issued_at, signature_b64, key_id, is_encrypted, created_at"
 )
 
 
@@ -44,7 +57,22 @@ def _format_minute(minute_of_day: int) -> str:
     return f"{clamped // 60:02d}:{clamped % 60:02d}"
 
 
-def _serialize_admin_account(row: sqlite3.Row) -> dict[str, Any]:
+def _serialize_admin_account(row: sqlite3.Row, *, now_dt: datetime | None = None) -> dict[str, Any]:
+    ref_dt = now_dt if now_dt is not None else now_shanghai()
+    plan_type = str(row["plan_type"] or "legacy")
+    sub_exp = row["subscription_expires_at"]
+    sub_expired = False
+    sub_remaining_days: int | None = None
+    if sub_exp:
+        try:
+            exp_dt = datetime.fromisoformat(str(sub_exp).strip())
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=SHANGHAI_TZ)
+            rem = (exp_dt - ref_dt).total_seconds()
+            sub_expired = rem <= 0
+            sub_remaining_days = 0 if sub_expired else int(math.ceil(rem / 86400.0))
+        except ValueError:
+            pass
     return {
         "id": str(row["id"]),
         "display_label": str(row["display_label"]),
@@ -57,7 +85,14 @@ def _serialize_admin_account(row: sqlite3.Row) -> dict[str, Any]:
         "last_run_at": row["last_run_at"],
         "last_run_status": row["last_run_status"],
         "last_point": row["last_point"],
+        "last_growth_level": row["last_growth_level"],
+        "last_growth_value": row["last_growth_value"],
         "last_continue_days": row["last_continue_days"],
+        "plan_type": plan_type,
+        "plan_label": PLAN_LABELS.get(plan_type, plan_type),
+        "subscription_expires_at": sub_exp,
+        "subscription_remaining_days": sub_remaining_days,
+        "subscription_expired": sub_expired,
         "created_at": str(row["created_at"]),
     }
 
@@ -65,15 +100,24 @@ def _serialize_admin_account(row: sqlite3.Row) -> dict[str, Any]:
 def _serialize_invite(row: sqlite3.Row) -> dict[str, Any]:
     max_uses = int(row["max_uses"])
     used_count = int(row["used_count"])
+    code_str = str(row["code"])
+    plan_type = str(row["plan_type"] or "custom")
     return {
         "id": int(row["id"]),
-        "code": str(row["code"]),
+        "code": code_str,
+        "formatted_code": format_invite_code(code_str),
         "note": str(row["note"] or ""),
         "max_uses": max_uses,
         "used_count": used_count,
         "remaining": max(0, max_uses - used_count),
         "expires_at": row["expires_at"],
         "enabled": bool(row["enabled"]),
+        "plan_type": plan_type,
+        "plan_label": PLAN_LABELS.get(plan_type, plan_type),
+        "duration_days": int(row["duration_days"] or 0),
+        "issued_at": str(row["issued_at"] or ""),
+        "key_id": str(row["key_id"] or ""),
+        "is_encrypted": bool(int(row["is_encrypted"] or 0)),
         "created_at": str(row["created_at"]),
     }
 
@@ -121,8 +165,8 @@ def admin_login(
         raise ServiceError(401, "invalid_admin_token", "管理员令牌错误")
 
     st.limiter.clear_failures(lock_bucket)
-    set_admin_session_cookie(response, st)
-    return {"ok": True}
+    ttl_sec = set_admin_session_cookie(response, st, remember_me=bool(req.remember_me))
+    return {"ok": True, "session_ttl_sec": ttl_sec, "remember_me": bool(req.remember_me)}
 
 
 @router.post("/logout")
@@ -175,7 +219,14 @@ def admin_overview(
         )
         pause_reason = redact_text(st.db.get_setting("scheduler_pause_reason", "", conn=conn))
         announcement = st.db.get_setting("announcement", "", conn=conn)
+        total_invites = int(conn.execute("SELECT COUNT(*) FROM invite_codes").fetchone()[0])
+        active_invites = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM invite_codes WHERE enabled = 1 AND used_count < max_uses"
+            ).fetchone()[0]
+        )
 
+    pub_info = st.invite_crypto.get_public_key_info()
     return {
         "today_cst": today_cst,
         "quota": {
@@ -191,6 +242,8 @@ def admin_overview(
             "today_success": today_success,
             "today_partial_failed": today_partial_failed,
             "today_failed": today_failed,
+            "total_invites": total_invites,
+            "active_invites": active_invites,
         },
         "scheduler": {
             "running": st.scheduler.is_running(),
@@ -198,6 +251,8 @@ def admin_overview(
             "pause_reason": pause_reason,
         },
         "secrets": st.secrets_svc.get_status(),
+        "invite_crypto": pub_info,
+        "admin_alert": st.admin_alert.get_status(),
         "settings": {
             "run_mode": st.config.run_mode,
             "max_accounts": max_accounts,
@@ -237,16 +292,88 @@ def save_secrets_manual(
         raise ServiceError(400, "invalid_secrets", redact_text(str(exc))) from None
 
 
+@router.get("/invites/public-key")
+def get_invite_public_key(
+    request: Request,
+    _: dict[str, Any] = Depends(require_admin_session),
+) -> dict[str, Any]:
+    """导出注册码系统 Ed25519 公钥（PEM / Hex）与指纹。"""
+    return request.app.state.invite_crypto.get_public_key_info()
+
+
+@router.post("/invites/inspect")
+def inspect_invite_code(
+    req: AdminInviteInspectRequest,
+    request: Request,
+    _: dict[str, Any] = Depends(require_admin_session),
+) -> dict[str, Any]:
+    """解码并验签任意 20 位加密注册码，展示时间戳、套餐、有效天数与库内状态。"""
+    st = request.app.state
+    now_dt = now_shanghai(st.clock)
+    cleaned = normalize_invite_code(req.code)
+    result: dict[str, Any] = {
+        "input": req.code,
+        "normalized_code": cleaned,
+        "formatted_code": format_invite_code(cleaned),
+        "in_database": False,
+        "is_encrypted": False,
+        "decoded": None,
+        "signature_valid": False,
+        "record": None,
+        "error": "",
+    }
+    try:
+        dec = st.invite_crypto.decode_code(cleaned, now_dt=now_dt)
+        result["is_encrypted"] = True
+        result["decoded"] = {
+            "version": dec.version,
+            "plan_type": dec.plan_type,
+            "plan_label": dec.plan_label,
+            "issued_at": dec.issued_at.isoformat(),
+            "duration_days": dec.duration_days,
+            "nonce": dec.nonce,
+        }
+    except ValueError as exc:
+        result["error"] = str(exc)
+
+    with st.db.connect() as conn:
+        row = conn.execute(
+            f"SELECT {_INVITE_SELECT_COLUMNS} FROM invite_codes WHERE code = ?",
+            (cleaned,),
+        ).fetchone()
+    if row is not None:
+        result["in_database"] = True
+        result["record"] = _serialize_invite(row)
+        if int(row["is_encrypted"] or 0) == 1:
+            try:
+                st.invite_crypto.verify_stored_code(
+                    str(row["code"]),
+                    signature_b64=str(row["signature_b64"] or ""),
+                    key_id=str(row["key_id"] or ""),
+                    expected_plan_type=str(row["plan_type"] or "custom"),
+                    expected_duration_days=int(row["duration_days"] or 0),
+                    now_dt=now_dt,
+                )
+                result["signature_valid"] = True
+                result["error"] = ""
+            except ValueError as exc:
+                result["signature_valid"] = False
+                result["error"] = str(exc)
+        else:
+            result["error"] = ""
+    return result
+
+
 @router.get("/invites")
 def list_invites(
     request: Request,
     _: dict[str, Any] = Depends(require_admin_session),
 ) -> dict[str, Any]:
-    """列出全部邀请码及其使用余量。"""
+    """列出全部注册码及其套餐、加密标识与使用余量。"""
     with request.app.state.db.connect() as conn:
         rows = conn.execute(
-            """
-            SELECT id, code, note, max_uses, used_count, expires_at, enabled, created_at
+            f"""
+            SELECT {_INVITE_SELECT_COLUMNS}
             FROM invite_codes
             ORDER BY id DESC
             """
@@ -260,39 +387,86 @@ def create_invite(
     request: Request,
     _: dict[str, Any] = Depends(require_admin_session),
 ) -> dict[str, Any]:
-    """生成新邀请码（支持自定义前缀/编码、有效期天数与使用上限）。"""
+    """签发 20 位 Ed25519 + 时间戳加密注册码（支持批量签发，保留自定义编码兼容）。"""
     st = request.app.state
     now_dt = now_shanghai(st.clock)
     now_iso = now_dt.isoformat()
-    code = req.code or f"LKY-{std_secrets.token_hex(5).upper()}"
     expires_at = (
         (now_dt + timedelta(days=int(req.expires_in_days))).isoformat()
         if req.expires_in_days is not None
         else None
     )
 
+    created_items: list[dict[str, Any]] = []
     try:
         with st.db.transaction() as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO invite_codes (code, note, max_uses, used_count, expires_at, enabled, created_at)
-                VALUES (?, ?, ?, 0, ?, 1, ?)
-                """,
-                (code, req.note, int(req.max_uses), expires_at, now_iso),
-            )
-            row = conn.execute(
-                """
-                SELECT id, code, note, max_uses, used_count, expires_at, enabled, created_at
-                FROM invite_codes
-                WHERE id = ?
-                """,
-                (cur.lastrowid,),
-            ).fetchone()
+            if req.code:
+                days = int(req.duration_days) if req.duration_days is not None else 0
+                cur = conn.execute(
+                    """
+                    INSERT INTO invite_codes (
+                        code, note, max_uses, used_count, expires_at, enabled,
+                        plan_type, duration_days, issued_at, signature_b64, key_id, is_encrypted,
+                        created_at
+                    ) VALUES (?, ?, ?, 0, ?, 1, ?, ?, ?, '', '', 0, ?)
+                    """,
+                    (
+                        req.code,
+                        req.note,
+                        int(req.max_uses),
+                        expires_at,
+                        req.plan_type,
+                        days,
+                        now_iso,
+                        now_iso,
+                    ),
+                )
+                row = conn.execute(
+                    f"SELECT {_INVITE_SELECT_COLUMNS} FROM invite_codes WHERE id = ?",
+                    (cur.lastrowid,),
+                ).fetchone()
+                assert row is not None
+                created_items.append(_serialize_invite(row))
+            else:
+                for _ in range(int(req.count)):
+                    issued = st.invite_crypto.issue_code(
+                        plan_type=req.plan_type,
+                        duration_days=req.duration_days,
+                        issued_at=now_dt,
+                    )
+                    cur = conn.execute(
+                        """
+                        INSERT INTO invite_codes (
+                            code, note, max_uses, used_count, expires_at, enabled,
+                            plan_type, duration_days, issued_at, signature_b64, key_id, is_encrypted,
+                            created_at
+                        ) VALUES (?, ?, ?, 0, ?, 1, ?, ?, ?, ?, ?, 1, ?)
+                        """,
+                        (
+                            issued.code,
+                            req.note,
+                            int(req.max_uses),
+                            expires_at,
+                            issued.plan_type,
+                            issued.duration_days,
+                            issued.issued_at,
+                            issued.signature_b64,
+                            issued.key_id,
+                            now_iso,
+                        ),
+                    )
+                    row = conn.execute(
+                        f"SELECT {_INVITE_SELECT_COLUMNS} FROM invite_codes WHERE id = ?",
+                        (cur.lastrowid,),
+                    ).fetchone()
+                    assert row is not None
+                    created_items.append(_serialize_invite(row))
     except sqlite3.IntegrityError:
-        raise ServiceError(409, "invite_code_exists", "该邀请码已存在，请更换编码") from None
+        raise ServiceError(409, "invite_code_exists", "该注册码已存在，请更换编码或重试") from None
 
-    assert row is not None
-    return _serialize_invite(row)
+    first = dict(created_items[0])
+    first["items"] = created_items
+    return first
 
 
 @router.patch("/invites/{invite_id}")
@@ -324,11 +498,7 @@ def patch_invite(
             if cur.rowcount == 0:
                 raise ServiceError(404, "invite_not_found", "邀请码不存在")
         row = conn.execute(
-            """
-            SELECT id, code, note, max_uses, used_count, expires_at, enabled, created_at
-            FROM invite_codes
-            WHERE id = ?
-            """,
+            f"SELECT {_INVITE_SELECT_COLUMNS} FROM invite_codes WHERE id = ?",
             (invite_id,),
         ).fetchone()
     if row is None:
@@ -356,7 +526,9 @@ def list_admin_accounts(
     _: dict[str, Any] = Depends(require_admin_session),
 ) -> dict[str, Any]:
     """返回全量脱敏账号列表（绝不读取或返回任何密文、手机号、Token 或推送密钥）。"""
-    with request.app.state.db.connect() as conn:
+    st = request.app.state
+    now_dt = now_shanghai(st.clock)
+    with st.db.connect() as conn:
         rows = conn.execute(
             f"""
             SELECT {_ADMIN_ACCOUNT_COLUMNS}
@@ -364,7 +536,7 @@ def list_admin_accounts(
             ORDER BY created_at DESC
             """
         ).fetchall()
-    return {"accounts": [_serialize_admin_account(r) for r in rows]}
+    return {"accounts": [_serialize_admin_account(r, now_dt=now_dt) for r in rows]}
 
 
 @router.patch("/accounts/{account_id}")
@@ -406,7 +578,55 @@ def patch_admin_account(
             (account_id,),
         ).fetchone()
     assert row is not None
-    return _serialize_admin_account(row)
+    return _serialize_admin_account(row, now_dt=now_shanghai(st.clock))
+
+
+@router.put("/alert-channels")
+def update_admin_alert_channels(
+    req: AdminAlertChannelsUpdateRequest,
+    request: Request,
+    _: dict[str, Any] = Depends(require_admin_session),
+) -> dict[str, Any]:
+    """加密保存或清空管理员运维告警通道（Bark / 飞书 / 钉钉 / 企业微信）。"""
+    st = request.app.state
+    status_now = st.admin_alert.update_channels(
+        bark_key=req.bark_key,
+        clear_bark=req.clear_bark,
+        bark_group=req.bark_group,
+        webhook_url=req.webhook_url,
+        clear_webhook=req.clear_webhook,
+    )
+    return {"ok": True, "admin_alert": status_now}
+
+
+@router.post("/alert-channels/test")
+async def test_admin_alert_channels(
+    request: Request,
+    _: dict[str, Any] = Depends(require_admin_session),
+) -> dict[str, Any]:
+    """立即向管理员已配置的手机运维告警通道发送一条测试通知。"""
+    st = request.app.state
+    status_now = st.admin_alert.get_status()
+    if not status_now["any_configured"]:
+        raise ServiceError(
+            400,
+            "admin_alert_unconfigured",
+            "尚未配置任何管理员告警通道，请先保存 Bark Key 或群机器人 Webhook",
+        )
+    admin_url = (
+        f"{st.config.public_base_url.rstrip('/')}/admin#system"
+        if st.config.public_base_url
+        else None
+    )
+    res = await asyncio.to_thread(
+        st.admin_alert.send_alert,
+        "轻云签 · 运维告警测试",
+        "管理员手机运维告警已打通！当后台调度触发全局熔断或异常暂停时，将第一时间向您推送脱敏告警通知，点击通知可直达管理后台查看与一键恢复。",
+        open_url=admin_url,
+        level="timeSensitive",
+        session=get_http_session(request),
+    )
+    return {"ok": True, "result": res, "admin_alert": status_now}
 
 
 @router.delete("/accounts/{account_id}")

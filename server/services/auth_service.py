@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 import hmac
 import json
 import random
@@ -27,6 +27,12 @@ from loguru import logger
 from server.config import SHANGHAI_TZ, ServerConfig, now_shanghai
 from server.crypto import CryptoBox
 from server.db import Database
+from server.invite_crypto import (
+    PLAN_LABELS,
+    InviteCryptoManager,
+    format_invite_code,
+    normalize_invite_code,
+)
 from server.legal import LEGAL_VERSION
 from server.models import (
     GeetestInitRequest,
@@ -125,6 +131,7 @@ class AuthService:
         secrets_svc: AppSecretsService,
         limiter: SlidingWindowLimiter,
         *,
+        invite_crypto: InviteCryptoManager | None = None,
         clock: Callable[[], datetime | float | int] | None = None,
         rng: random.Random | None = None,
     ) -> None:
@@ -133,6 +140,15 @@ class AuthService:
         self.crypto = crypto
         self.secrets_svc = secrets_svc
         self.limiter = limiter
+        self.invite_crypto = (
+            invite_crypto
+            if invite_crypto is not None
+            else InviteCryptoManager(
+                db,
+                crypto,
+                env_private_key=getattr(config, "invite_ed25519_private_key", ""),
+            )
+        )
         self.clock = clock
         self._rng = rng
         self._sessions_lock = threading.Lock()
@@ -212,33 +228,50 @@ class AuthService:
         code: str,
         now_dt: datetime,
     ) -> sqlite3.Row:
-        cleaned = str(code or "").strip()
+        cleaned = normalize_invite_code(code)
         if not cleaned:
-            raise ServiceError(403, "invite_required", "当前站点需凭有效邀请码注册")
+            raise ServiceError(403, "invite_required", "当前站点需凭有效注册码注册")
         row = conn.execute(
             """
-            SELECT id, code, note, max_uses, used_count, expires_at, enabled
+            SELECT id, code, note, max_uses, used_count, expires_at, enabled,
+                   plan_type, duration_days, issued_at, signature_b64, key_id, is_encrypted
             FROM invite_codes
             WHERE code = ?
             """,
             (cleaned,),
         ).fetchone()
         if row is None:
-            raise ServiceError(403, "invalid_invite_code", "邀请码不存在或无效")
+            raise ServiceError(403, "invalid_invite_code", "注册码不存在或无效")
+        if int(row["is_encrypted"] or 0) == 1:
+            try:
+                self.invite_crypto.verify_stored_code(
+                    str(row["code"]),
+                    signature_b64=str(row["signature_b64"] or ""),
+                    key_id=str(row["key_id"] or ""),
+                    expected_plan_type=str(row["plan_type"] or "custom"),
+                    expected_duration_days=int(row["duration_days"] or 0),
+                    now_dt=now_dt,
+                )
+            except ValueError as exc:
+                raise ServiceError(
+                    403,
+                    "invalid_invite_signature",
+                    f"注册码加密验签失败：{exc}",
+                ) from None
         if int(row["enabled"]) != 1:
-            raise ServiceError(403, "invite_disabled", "该邀请码已停用")
+            raise ServiceError(403, "invite_disabled", "该注册码已停用")
         if _is_invite_expired(row["expires_at"], now_dt):
-            raise ServiceError(403, "invite_expired", "该邀请码已过期")
+            raise ServiceError(403, "invite_expired", "该注册码已过期")
         if int(row["used_count"]) >= int(row["max_uses"]):
-            raise ServiceError(409, "invite_exhausted", "该邀请码使用次数已耗尽")
+            raise ServiceError(409, "invite_exhausted", "该注册码使用次数已耗尽")
         return row
 
-    def _claim_invite_code_tx(
+    def _claim_invite_details_tx(
         self,
         conn: sqlite3.Connection,
         code: str,
         now_dt: datetime,
-    ) -> int:
+    ) -> tuple[int, str, int]:
         row = self._validate_invite_row(conn, code, now_dt)
         cur = conn.execute(
             """
@@ -249,8 +282,33 @@ class AuthService:
             (int(row["id"]),),
         )
         if cur.rowcount != 1:
-            raise ServiceError(409, "invite_exhausted", "该邀请码使用次数已耗尽")
-        return int(row["id"])
+            raise ServiceError(409, "invite_exhausted", "该注册码使用次数已耗尽")
+        return (
+            int(row["id"]),
+            str(row["plan_type"] or "custom"),
+            int(row["duration_days"] or 0),
+        )
+
+    def _claim_invite_code_tx(
+        self,
+        conn: sqlite3.Connection,
+        code: str,
+        now_dt: datetime,
+    ) -> int:
+        invite_id, _, _ = self._claim_invite_details_tx(conn, code, now_dt)
+        return invite_id
+
+    @staticmethod
+    def _compute_subscription_fields(
+        plan_type: str | None,
+        duration_days: int,
+        now_dt: datetime,
+    ) -> tuple[str, str | None]:
+        if not plan_type or duration_days <= 0:
+            resolved_plan = plan_type if plan_type in PLAN_LABELS else "lifetime"
+            return resolved_plan, None
+        expires_iso = (now_dt + timedelta(days=int(duration_days))).isoformat()
+        return plan_type, expires_iso
 
     def _preflight_quota_and_invite(self, invite_code: str) -> None:
         now_dt = self._now_dt()
@@ -275,22 +333,36 @@ class AuthService:
         return secrets
 
     def check_invite(self, code: str, client_ip: str) -> dict[str, Any]:
-        """带 IP 限流的邀请码状态预检。"""
+        """带 IP 限流的 20 位加密注册码 / 邀请码预检与 Ed25519 公钥验签。"""
         self._enforce_rate_limit(
             f"invite_check:ip:{client_ip}",
             limit=30,
             window_sec=3600,
-            message="邀请码校验过于频繁，请稍后再试",
+            message="注册码校验过于频繁，请稍后再试",
         )
-        cleaned = str(code or "").strip()
+        cleaned = normalize_invite_code(code)
         if not cleaned:
-            return {"valid": False, "remaining": 0, "note": "", "expires_at": None}
+            return {
+                "valid": False,
+                "remaining": 0,
+                "note": "",
+                "expires_at": None,
+                "plan_type": "",
+                "plan_label": "",
+                "duration_days": 0,
+                "issued_at": "",
+                "formatted_code": "",
+                "is_encrypted": False,
+                "crypto_verified": False,
+                "reason": "请输入注册码",
+            }
 
         now_dt = self._now_dt()
         with self.db.connect() as conn:
             row = conn.execute(
                 """
-                SELECT note, max_uses, used_count, expires_at, enabled
+                SELECT code, note, max_uses, used_count, expires_at, enabled,
+                       plan_type, duration_days, issued_at, signature_b64, key_id, is_encrypted
                 FROM invite_codes
                 WHERE code = ?
                 """,
@@ -298,19 +370,69 @@ class AuthService:
             ).fetchone()
 
         if row is None:
-            return {"valid": False, "remaining": 0, "note": "", "expires_at": None}
+            return {
+                "valid": False,
+                "remaining": 0,
+                "note": "",
+                "expires_at": None,
+                "plan_type": "",
+                "plan_label": "",
+                "duration_days": 0,
+                "issued_at": "",
+                "formatted_code": format_invite_code(cleaned),
+                "is_encrypted": False,
+                "crypto_verified": False,
+                "reason": "注册码不存在或无效",
+            }
+
+        is_encrypted = int(row["is_encrypted"] or 0) == 1
+        plan_type = str(row["plan_type"] or "custom")
+        duration_days = int(row["duration_days"] or 0)
+        issued_at = str(row["issued_at"] or "")
+        crypto_verified = not is_encrypted
+        reason = ""
+
+        if is_encrypted:
+            try:
+                decoded = self.invite_crypto.verify_stored_code(
+                    str(row["code"]),
+                    signature_b64=str(row["signature_b64"] or ""),
+                    key_id=str(row["key_id"] or ""),
+                    expected_plan_type=plan_type,
+                    expected_duration_days=duration_days,
+                    now_dt=now_dt,
+                )
+                crypto_verified = True
+                issued_at = decoded.issued_at.isoformat()
+            except ValueError as exc:
+                crypto_verified = False
+                reason = f"公私钥加密验签未通过：{exc}"
 
         remaining = max(0, int(row["max_uses"]) - int(row["used_count"]))
-        valid = (
-            int(row["enabled"]) == 1
-            and not _is_invite_expired(row["expires_at"], now_dt)
-            and remaining > 0
-        )
+        enabled = int(row["enabled"]) == 1
+        expired = _is_invite_expired(row["expires_at"], now_dt)
+        if not reason:
+            if not enabled:
+                reason = "该注册码已停用"
+            elif expired:
+                reason = "该注册码已超过兑换有效期"
+            elif remaining <= 0:
+                reason = "该注册码可用次数已耗尽"
+
+        valid = crypto_verified and enabled and not expired and remaining > 0
         return {
             "valid": valid,
             "remaining": remaining if valid else 0,
             "note": str(row["note"] or ""),
             "expires_at": row["expires_at"],
+            "plan_type": plan_type,
+            "plan_label": PLAN_LABELS.get(plan_type, plan_type),
+            "duration_days": duration_days,
+            "issued_at": issued_at,
+            "formatted_code": format_invite_code(str(row["code"])),
+            "is_encrypted": is_encrypted,
+            "crypto_verified": crypto_verified,
+            "reason": "" if valid else (reason or "注册码无效"),
         }
 
     def init_geetest(
@@ -746,8 +868,15 @@ class AuthService:
                     raise ServiceError(409, "quota_exceeded", "当前托管名额已满，请联系管理员或稍后再试")
 
                 invite_id: int | None = None
+                inv_plan: str | None = None
+                inv_days = 0
                 if invite_required or gs.invite_code:
-                    invite_id = self._claim_invite_code_tx(conn, gs.invite_code, now_dt)
+                    invite_id, inv_plan, inv_days = self._claim_invite_details_tx(
+                        conn, gs.invite_code, now_dt
+                    )
+                acct_plan, sub_expires_at = self._compute_subscription_fields(
+                    inv_plan, inv_days, now_dt
+                )
 
                 account_id = str(uuid.uuid4())
                 token_enc, rt_enc, dev_enc = encrypt_account_credentials(
@@ -766,9 +895,10 @@ class AuthService:
                         token_expire_at, refresh_expire_at, notify_config_enc,
                         do_share, energy_delay_sec, schedule_window, assigned_minute_of_day,
                         status, auth_invalid_reason, auth_invalid_notified,
-                        invite_code_id, legal_accepted_version, legal_accepted_at,
+                        invite_code_id, plan_type, subscription_expires_at,
+                        legal_accepted_version, legal_accepted_at,
                         created_at, updated_at
-                    ) VALUES (?, 'mobile', ?, ?, 1, ?, ?, 1, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, 'active', '', 0, ?, ?, ?, ?, ?)
+                    ) VALUES (?, 'mobile', ?, ?, 1, ?, ?, 1, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, 'active', '', 0, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         account_id,
@@ -786,6 +916,8 @@ class AuthService:
                         req.schedule_window,
                         assigned_minute,
                         invite_id,
+                        acct_plan,
+                        sub_expires_at,
                         LEGAL_VERSION,
                         now_iso,
                         now_iso,
@@ -888,8 +1020,15 @@ class AuthService:
                 raise ServiceError(409, "quota_exceeded", "当前托管名额已满，请联系管理员或稍后再试")
 
             invite_id: int | None = None
+            inv_plan: str | None = None
+            inv_days = 0
             if invite_required or cleaned_invite:
-                invite_id = self._claim_invite_code_tx(conn, cleaned_invite, now_dt)
+                invite_id, inv_plan, inv_days = self._claim_invite_details_tx(
+                    conn, cleaned_invite, now_dt
+                )
+            acct_plan, sub_expires_at = self._compute_subscription_fields(
+                inv_plan, inv_days, now_dt
+            )
 
             account_id = str(uuid.uuid4())
             token_enc, rt_enc, dev_enc = encrypt_account_credentials(
@@ -919,9 +1058,10 @@ class AuthService:
                     token_expire_at, refresh_expire_at, notify_config_enc,
                     do_share, energy_delay_sec, schedule_window, assigned_minute_of_day,
                     status, auth_invalid_reason, auth_invalid_notified,
-                    invite_code_id, legal_accepted_version, legal_accepted_at,
+                    invite_code_id, plan_type, subscription_expires_at,
+                    legal_accepted_version, legal_accepted_at,
                     created_at, updated_at
-                ) VALUES (?, 'username', ?, ?, 0, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', '', 0, ?, ?, ?, ?, ?)
+                ) VALUES (?, 'username', ?, ?, 0, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', '', 0, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     account_id,
@@ -940,6 +1080,8 @@ class AuthService:
                     req.schedule_window,
                     assigned_minute,
                     invite_id,
+                    acct_plan,
+                    sub_expires_at,
                     LEGAL_VERSION,
                     now_iso,
                     now_iso,
