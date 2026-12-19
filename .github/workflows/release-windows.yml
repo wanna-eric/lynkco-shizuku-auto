@@ -75,25 +75,24 @@ jobs:
           $PreFlag = if ($env:INPUT_PRE -eq "true") { "--prerelease" } else { "--latest=false" }
 
           $NotesPath = Join-Path $env:RUNNER_TEMP "release_notes.md"
-          $Template = @'
-## 轻云签 · CloudCheck Windows 64 位桌面托盘版 (__TAG__)
-
-无黑框单文件便携版（PyInstaller `--onefile --noconsole`），双击即可在后台运行并自动打开浏览器控制台，适合个人电脑或家庭组局域网常驻挂机。
-
-### 核心特性
-- **零配置开箱即用**：首次启动自动在同级目录（不可写时回退 `%LOCALAPPDATA%\CloudCheck`）生成高熵 `.env.server`（绝不覆盖已有配置）并在后台静默提取官方 CDN 应用签名密钥。
-- **原生系统托盘常驻**：配备蓝色双线云签 `.ico` 图标，右键支持：打开主控制台 / 管理后台（`/admin`）、一键复制管理员令牌、局域网/家庭组访问热切换、复制局域网地址、免 UAC 开机自启、刷新签名密钥、打开配置/日志目录。
-- **纯净开源 · 零商业模块**：保留 20 位 Ed25519 加密邀请码、AES-256-GCM 字段加密与详尽跳秒诊断日志，无任何支付模块。
-
-### 下载与校验
-| 文件 | 大小 | SHA-256 |
-| --- | --- | --- |
-| `__EXE_NAME__` | __SIZE_BYTES__ bytes | `__SHA256__` |
-
-> 提示：首次运行如遇到 Windows SmartScreen「未知发布者」提示（因个人开源项目未购买付费 EV 代码签名证书），可自行核对 SHA-256 或点击「更多信息 → 仍要运行」；亦可参考 `scripts/windows/build_exe.ps1` 在本机自行构建。
-'@
-          $NotesContent = $Template.Replace("__TAG__", $env:TAG).Replace("__EXE_NAME__", $ExeName).Replace("__SIZE_BYTES__", "$SizeBytes").Replace("__SHA256__", $Sha256)
-          [System.IO.File]::WriteAllText($NotesPath, $NotesContent, [System.Text.UTF8Encoding]::new($false))
+          $Lines = @(
+            "## 轻云签 · CloudCheck Windows 64 位桌面托盘版 ($($env:TAG))",
+            "",
+            '无黑框单文件便携版（PyInstaller `--onefile --noconsole`），双击即可在后台运行并自动打开浏览器控制台，适合个人电脑或家庭组局域网常驻挂机。',
+            "",
+            "### 核心特性",
+            '- **零配置开箱即用**：首次启动自动在同级目录（不可写时回退 `%LOCALAPPDATA%\CloudCheck`）生成高熵 `.env.server`（绝不覆盖已有配置）并在后台静默提取官方 CDN 应用签名密钥。',
+            '- **原生系统托盘常驻**：配备蓝色双线云签 `.ico` 图标，右键支持：打开主控制台 / 管理后台（`/admin`）、一键复制管理员令牌、局域网/家庭组访问热切换、复制局域网地址、免 UAC 开机自启、刷新签名密钥、打开配置/日志目录。',
+            '- **纯净开源 · 零商业模块**：保留 20 位 Ed25519 加密邀请码、AES-256-GCM 字段加密与详尽跳秒诊断日志，无任何支付模块。',
+            "",
+            "### 下载与校验",
+            "| 文件 | 大小 | SHA-256 |",
+            "| --- | --- | --- |",
+            ("| ``{0}`` | {1} bytes | ``{2}`` |" -f $ExeName, $SizeBytes, $Sha256),
+            "",
+            '> 提示：首次运行如遇到 Windows SmartScreen「未知发布者」提示（因个人开源项目未购买付费 EV 代码签名证书），可自行核对 SHA-256 或点击「更多信息 → 仍要运行」；亦可参考 `scripts/windows/build_exe.ps1` 在本机自行构建。'
+          )
+          [System.IO.File]::WriteAllText($NotesPath, ($Lines -join "`n"), [System.Text.UTF8Encoding]::new($false))
 
           gh release view $env:TAG *> $null
           if ($LASTEXITCODE -eq 0) {
